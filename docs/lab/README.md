@@ -119,7 +119,7 @@ differences of about ten percent or less are noise unless they come from one pai
 
 1. **K-vector verification lanes.** Accept 8 to 16 activation vectors per weight pass, so one read of the FPGA's
    rows serves every token being checked. This is the structure that made the CPU win in software, and it fits the
-   XCKU5P's DSP budget. It only pays if the CPU side is equally flat (proposal 1 of the bottleneck list) and if
+   XCKU5P's DSP budget. It only pays if the CPU side is equally flat (item 1 of the ranked bottlenecks) and if
    attention is shared across the K queries or lives on the GPU.
 2. **Grow the FPGA's share during verify passes.** At K above 1 the CPU, not the FPGA, sets the pass time, so the
    row split between CPU and FPGA should depend on K.
