@@ -96,15 +96,33 @@ Two details in the server matter a lot on this model:
 | T(K)/T(1) | 1.00 | 1.44 | 1.96 | 2.48 | 3.65 | 4.02 | 4.16 | 4.27 | 7.66 | 4.81 |
 | T(K) ms, ngl 22 | 225 | 327 | 495 | 695 | 1005 | 1091 | 1116 | 1142 | 1917 | 1062 |
 
-(fine sweep and profile: see Result 5.)
+Second sweep, 50 minutes later, while another lab ran a 4-thread CPU job (`pp_fine.csv`, ms):
+
+| K | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10–16 | 20–31 | 32 | 40–64 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| T(K) | 247 | 357 | 600 | 768 | 933 | 1114 | 1283 | 1229 | 1215–1263 | 2043–2187 | 1179 | 1201–1241 |
+| T(K)/T(1) | 1.00 | 1.45 | 2.43 | 3.12 | 3.78 | 4.52 | 5.21 | 4.98 | 4.9–5.1 | 8.3–8.9 | 4.78 | 4.9–5.0 |
 
 Speculative decoding only pays when checking K drafted tokens costs much less than K plain steps. Here a pass of 2
-tokens costs 1.44 plain steps and a pass of 4 costs 2.5. The CPU's share of the weights is the cause: its IQ4_XS
-dot product is close to compute-bound already at K = 1, so each extra column costs nearly a full extra pass over
-the CPU share of the weights (details in Result 5). Two jumps stand out: around K = 8–16 the per-token cost falls
-(the cost curve flattens at ~1 s), and at K = 32 the pass gets *cheaper* than at K = 24, because ggml's CUDA
-backend takes over CPU-resident matmuls for batches of 32 or more and streams those weights to the GPU over PCIe
-(~1.1 s for the CPU share), instead of computing them on the CPU.
+tokens costs ~1.45 plain steps and a pass of 4 costs 2.5–3.1. The shape has three regimes:
+
+- **K = 2–7: each extra token costs ~0.5–0.7 of a plain step.** The CPU holds 47 of 65 layers. Its IQ4_XS dot
+  product is close to compute-bound already at K = 1 (*estimate*: the memory floor for one step is ~180 ms, ~9.7
+  GB of CPU-side weights at ~62 GB/s plus the GPU share; a step takes ~245 ms), so every extra column is nearly another pass over the CPU share of the weights, at compute speed
+  rather than memory speed. This regime is also **sensitive to other CPU load**: K = 1 slowed 3% between the two
+  sweeps, K = 3 slowed 28%, because a memory-bound pass leaves idle cores and a compute-bound one does not.
+- **K = 8–16: flat at ~1.0–1.25 s.** Past 8 columns the per-column cost drops (the generic CPU matmul tiles 16 rows ×
+  16 columns, and the CUDA side switches from its vector kernel to the matrix kernel above 8 columns,
+  `MMVQ_MAX_BATCH_SIZE`); the profile in Result 6 splits CPU from GPU time, so the whole range costs about the same.
+- **K ≥ 32: ~1.15–1.25 s, cheaper than K = 20–31.** ggml's CUDA backend takes over CPU-resident matmuls for
+  batches ≥ `GGML_OP_OFFLOAD_MIN_BATCH` (default 32) and streams those weights to the GPU over PCIe. With the
+  threshold forced to 2 (`pp_offload.csv`) every pass of 2–64 tokens costs 1.12–1.25 s (96: 1.32 s, 128: 1.41 s):
+  **PCIe streaming is a flat-cost K-verifier already in the box**, at ~8.7 GB/s effective for the ~9.7 GB CPU
+  share, i.e. ~4.6 plain steps per pass regardless of K. It beats the CPU for K ≥ ~8 and is worse below.
+
+A local env-gated CPU kernel experiment in the tree (`GGML_G53C_DENSE=1`, AVX-VNNI row dots for ≤ 8 columns) did not
+change the shape (K = 2: 382 ms, 4: 682, 8: 1197; `pp_dense.csv`): it still runs the dequantize + dot once per
+column.
 
 ## Result 2: measured on the box
 
@@ -137,9 +155,14 @@ What the logs show:
   yields 49 tokens: 37 tok/s while copying. The 53 tokens that the model had to write itself at the edit points
   took plain steps, ~13 s of the 34 s.
 - **MTP alone is a wash on this box.** Mean accepted length 2.7–3.0 (acceptance 85–100% on code, 62% on prose), yet
-  a 3-token MTP step costs ~690 ms against 245 ms for a plain step, so 2.9 tokens per 690 ms ≈ plain speed. On
-  prose it is slower than plain. The step is ~220 ms more expensive than a bench pass of 3 tokens (468 ms); the
-  synthetic-acceptance runs below separate that overhead.
+  a 3-token MTP step took ~690 ms in that run against ~245 ms for a plain step, so 2.9 tokens per 690 ms ≈ plain
+  speed. On prose it is slower than plain. Synthetic-acceptance runs (`--spec-synth-len`, MTP drafts always
+  accepted, so every step verifies exactly k+1 tokens) give the server's real step cost: 427, 599, 770, 949 and
+  1309 ms for 2, 3, 4, 5 and 7 tokens, within 0–70 ms of the bench T(K) measured in the same hour. So the MTP draft
+  itself and the server add little; the step is expensive because T(3) is 2–2.4 plain steps, and more so when
+  other jobs load the CPU. Even with every draft accepted, MTP tops out at 5.35 tok/s (k = 6) here.
+- **Tool calls are MTP's best case.** E_tool / E_shell: plain 3.74 / 3.96 tok/s, MTP 4.40 / 4.72 (+18–19%,
+  acceptance 84%, output identical), ngram-simple 3.31 / 3.48 (65 tokens drafted, 3 accepted: slower).
 - **Output equivalence at temperature 0.** Every n-gram run produced token-identical output to plain decoding (all
   prompts, including runs with partial accepts and checkpoint replays). MTP changed the output in 2 of 6 prompts
   (A_new at token 23: "A token-bucket rate limiter" vs "A thread-safe token-bucket rate limiter"; D_prose at token
@@ -148,6 +171,22 @@ What the logs show:
   target's batch invariance; the n-gram runs were identical because their batched passes fell on copied text,
   where the model is never close to a tie. (The fork has an "exact speculation" mode, `LLAMA_SPEC_EXACT`, not
   tested here.)
+
+### The PCIe offload threshold decides half of the copy speed
+
+Same drafter (ngram-simple defaults), same drafts and outputs, only `GGML_OP_OFFLOAD_MIN_BATCH` changed:
+
+| threshold | B_doc tok/s | B_edit tok/s | C_tests tok/s | what runs where |
+|---|---|---|---|---|
+| never (100000) | 8.45 | 8.15 | – | 49-token passes on the CPU, ~3 s each |
+| 32 (default) | 15.34 | 14.87 | 3.30 | 49-token passes streamed to the GPU over PCIe, ~1.3 s |
+| 12 | **16.86** | **16.56** | 3.62 | also the 12–31-token replays and partial drafts |
+
+Without offload, copying is half as fast: the CPU computes a 49-column pass in ~3 s, the GPU does it in ~1.2 s by
+pulling the CPU's weights over PCIe. Moving the threshold down to 12 gains another ~10%. From the two T(K) sweeps
+the break-even is K ≈ 12–16 on an idle box and K ≈ 6–8 when other jobs load the CPU, because the CPU path slows
+under load and the PCIe path does not. This is a one-environment-variable win for anyone using lookup decoding on
+a CPU+GPU split; ideally the threshold would follow measured pass times.
 
 ## Result 3: parameter sweeps (simulator, validated above)
 
@@ -191,6 +230,19 @@ The acceptance structure behind this (longest-suffix drafter, `suffix.py`): when
 current suffix is 1–3 tokens, the first drafted token is right 15–23% of the time; at 4+ tokens it is right
 50–100% of the time, and the mean accepted run is ~50 tokens. Copying is bimodal: either the model is reprinting
 (long matches, long acceptance) or it is writing (short matches, near-zero acceptance).
+
+**Upper bound with a perfect confidence estimate.** An oracle that knows how many tokens of the longest-suffix
+continuation will be accepted, and drafts exactly the number that pays under the cost model:
+
+| cost model | A_new | B_doc | B_edit | C_boiler | C_tests | D_prose |
+|---|---|---|---|---|---|---|
+| measured T(K) | 1.04x | 4.94x | 5.21x | 1.01x | 1.17x | 1.02x |
+| flat | 1.07x | 16.5x | 28.4x | 1.03x | 1.36x | 1.03x |
+| flat + 8% | 1.07x | 7.4x | 8.9x | 1.02x | 1.32x | 1.03x |
+
+So the gated n-gram drafter (4.2x) already gets ~80% of what lookup can ever get on the edit prompts on this box,
+and on new code, boilerplate and prose the *context does not contain the next tokens*: even a perfect lookup
+drafter yields at most 1.03–1.36 tokens per pass. Those prompts need a model-based drafter.
 
 ## Result 4: the ceiling if verification read the weights once for K tokens
 
@@ -245,4 +297,44 @@ through the CPU's kernel, so the system's T(K) is set by the CPU kernel, not by 
 2. During verification passes the FPGA's rows are cheaper than the CPU's (flat vs steep), so the row split that
    balances the two sides moves toward the FPGA as K grows. Capacity (2 GB) caps that; the split per matrix could
    still be chosen per pass size if the FPGA holds a larger slice than the K = 1 balance needs.
+
+## Result 5: agent tool calls, and drafting from outside the context
+
+### Tool-call turns (E_tool, E_shell)
+
+After a `read_file` tool result holding the whole file, the model's next turn is short: one `edit_file` call with a
+3-line `old_string` (87 tokens), or one `run_shell` call (27 tokens). The default n-gram drafters drew no drafts at
+all on either (map-k run). The simulator (exact replay of the same token streams) gives 1.05–1.35 tokens per pass
+for the n-gram drafters; on this box that is 0.66–0.92x (slower than plain), with a flat verifier 1.05–1.5x.
+
+Two reasons:
+
+1. **The model keeps edits small.** It is trained to send a minimal unique `old_string`, so a tool call copies
+   a few lines, not the file. Reprinting the whole file (B_edit) is what lookup is good at; agent-style edits avoid
+   reprinting by design. Most of what an agent turn copies is the JSON boilerplate (`<tool_call>\n{"name": ...,
+   "arguments": {"path": "...`), which also appears in the system prompt and earlier turns.
+2. **Arguments are JSON-escaped copies.** `old_string` holds the file text with newlines as `\n` and quotes as
+   `\"`, which tokenizes differently from the raw file in the tool result, so long n-gram keys never match. Adding
+   a JSON-escaped tokenization of the tool result to the lookup index (index only, not the KV cache; tokenized with
+   `bpe.py`, an offline tokenizer checked token-for-token against the server) raised E_tool from 1.26 to 1.36
+   tokens per pass (n = 6 drafter). Small here because the copied string is short; it is the right fix for agents
+   that do send large `old_string`/`content` arguments (whole-file writes).
+
+### A corpus prior instead of the context (REST / static-cache idea)
+
+`retrieval.py` and `ngramlm.py` draft from 1.75 M tokens of Python standard-library source (tokenized offline)
+when the context has no ≥ 6-token match: either the continuation of the most recent corpus match (REST-like), or a
+5-gram count model with backoff that chains while the top continuation has ≥ 50–90% of the counts (the `-lcs`
+static cache taken further).
+
+Result: almost nothing. On the non-copy prompts the corpus drafts add 0–6% tokens per pass (A_new 1.05, C_boiler
+1.06, C_tests 1.04 at the loosest setting), with first-token acceptance of 4–43%. On this box every setting that
+drafts at all is slower than plain decoding (0.75–0.96x); with a flat verifier the best is 1.06x. MTP, by
+contrast, accepts 85–95% of its first draft token on the same prompts. Surface statistics of other people's
+code do not predict what this model writes next at a useful rate; a model-based drafter does.
+
+What would have to change for a corpus prior to pay: a much larger, closer corpus (the user's own repositories,
+not the stdlib; REST used gigabytes) and a flat verifier that makes low-acceptance drafts free. Even then, it
+competes with MTP for the same tokens. The FPGA's DDR4 could hold a large suffix-array datastore (2 GB is ~500 M
+tokens), and one lookup per pass is microseconds, but that memory is wanted for weights; low priority.
 
