@@ -324,14 +324,24 @@ copy is strongly attended), so this shows code edits are robust, not that genera
   is simpler and does as well, so this is a second choice.
 - **Do not build a Deja Vu predictor for this model.**
 
-## What would change the picture
+## What would change the picture (and what to try next)
 
-- **A ReLU-fied model** (ProSparse/TurboSparse-style fine-tune with ReLU or dReLU): the sign test above shows the
-  potential, 58 to 88% of neurons per layer would be exact zeros, and the active set becomes the sign of g, which a
-  low-rank predictor can learn far better than magnitudes. This model breaks without fine-tuning (KLD 7.8), so it
-  needs a training run, which is outside this box.
-- **More calibration data for linear predictors**: section 3 shows the in-context subspace is small; whether a
-  population subspace exists is the open question tested by the long calibration run.
+- **A ReLU-fied model** (ProSparse / TurboSparse-style fine-tune with ReLU or dReLU). The sign test shows the
+  potential: 58 to 88% of neurons per layer would be exact zeros and the active set would be the sign of g, which is
+  much easier to predict than a magnitude ranking. This model breaks without fine-tuning (KLD 7.8), so it needs a
+  training run, which is not for this box. If such a checkpoint of a model this size appears, rerun section 3: that
+  is where predictors (and skipping gate/up rows, not just columns) would come back.
+- **A cheaper in-context predictor.** The least-squares reuse of recent activations is the only weight-free signal
+  that beat the static bias, and it improves with k and depth. It gets cheaper if the cache is compressed (the g, u
+  of recent tokens are themselves low-rank within a context, see the in-sample rank result) or shared between
+  layers. Worth revisiting for long agent sessions where the same files are re-read many times.
+- **Requantization along the output axis.** The FPGA layout needs quant blocks along the other dimension. Measure
+  KLD of IQ4_XS-style blocks along n_out vs n_in before building anything (it is a quantize-and-compare job, no
+  hardware). If it costs, input-channel sparsity would need a format whose blocks can be skipped independently, for
+  example blocks of 32 input channels spanning all outputs, which then reintroduces the block-granularity problem.
+- **Measure the top-k unit's effect on the FPGA pipeline.** The current FPGA design streams rows; an input-skip
+  design streams columns and accumulates into a 5120- or 17408-wide output buffer in BRAM/URAM (the full output
+  vector must live on chip: 17408 fp32 = 68 KB, fine). This is a different dataflow from M1 and should be simulated.
 - **Block-structured sparsity for the CPU path does not work by permutation alone.** ggml stores `ffn_down` rows
   along n_ff in quant blocks, so the CPU saves bytes only if whole blocks of consecutive neurons drop. Choosing whole
   blocks per token (`blocks.py`, `blocks_code.csv`, 6 layers) keeps far less energy than choosing neurons: at keep
@@ -339,13 +349,30 @@ copy is strongly attended), so this shows code edits are robust, not that genera
   calibration hotness (0.86 / 0.81) or by co-activation (0.85 / 0.79) recovers only 1 to 6 points. 0.85 energy is the
   level where KLD was 0.05 to 0.2 above, so block skipping is not viable; neuron granularity, and therefore a
   neuron-major layout, is required. That is an argument for doing this in the FPGA, where the layout is ours.
-- **Quality bar per use**: code tolerates 2 to 3x more sparsity than prose for the same KLD; an adaptive keep driven
-  by the model's own confidence (entropy of the previous token) could spend density where it matters.
+- **Per-layer and per-token budgets.** Middle layers are 5x more sensitive than the ends and code tolerates 2 to 3x
+  more than prose. A shaped schedule helped on code and prose but not on wikitext; a budget driven by the model's
+  own confidence (entropy of the previous token) is untested.
+- **The remaining matmul inputs.** `ssm_out` and `attn_output` (1.1 GB/token) and the output head were not touched
+  here; their inputs are known at matmul time too.
+
+## Notes on method and caveats
+
+- Teacher forcing on ~520-token texts; KLD differences under about 0.003 are noise between configs (for example
+  the a 0.35 + x 0.5 run came out below a 0.5 + x 0.5).
+- The quant KLD table is against Q6_K on 20k wikitext tokens; the sparsity KLDs are against dense IQ4_XS on 667
+  wikitext tokens. Same scale, not the same experiment.
+- Every policy here zeroes values; an engine that skips reads computes the same result up to summation order.
+- No timing was taken. All speed numbers are byte-count bounds.
+- The box's numpy uses reference BLAS (no OpenBLAS), which made the offline linear algebra slow; installing a
+  faster numpy was not done.
 
 ## Reproduce
 
 All under `~/lab/ffn-sparsity` on the box; scripts in `tools/ffn-sparsity/`:
 `gentexts.sh` (texts), `build.sh` (tool), `run.sh` and `batch*.sh` (model runs, each inside the
 `flock /tmp/llm.lock sudo systemd-run ... MemoryMax=22G` wrapper), `weights.py` (byte table, column norms, low-rank
-factors), `analyze.py` (distributions, offline predictors), `ranksweep*.py`, `pastls.py`. Raw CSVs in
-`data/ffn-sparsity/`.
+factors), `analyze.py` (distributions, offline predictors), `ranksweep.py` / `ranksweep2.py` (rank and calibration
+sweeps), `pastls.py` (in-context reuse predictor), `blocks.py` (block granularity), `gen_score.py` (generation
+checks). `ffnsparse` modes: teacher-forced sweep (default), `FS_GEN=n` free generation, `FS_COV=dir` covariance
+calibration, `FS_DUMP=dir` activation dumps. Raw CSVs in `data/ffn-sparsity/` (':' in config names replaced by
+'_' in file names).
