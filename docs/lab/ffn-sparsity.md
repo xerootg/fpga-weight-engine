@@ -5,20 +5,28 @@ does that save, can the skipped set be known *before* the weights are read, and 
 
 Short answer, measured below:
 
-- **Post-hoc skipping is real and cheap.** Zeroing the smallest half of the SwiGLU output `a = silu(gate)*up` in
-  every layer (so half of `ffn_down`'s input columns are never read) costs KLD 0.004 to 0.015 depending on the text,
-  less than the IQ4_XS-vs-Q6_K quant gap (0.019 on wikitext). Keeping 35% costs 0.015 to 0.047.
-- **The same trick on the FFN input** (TEAL style: drop the smallest `|x|` before `gate`/`up`) works at mild levels:
-  keeping 75% of `x` costs KLD 0.004 to 0.007 and saves a quarter of `gate`+`up` bytes.
-- **Predicting the active set without reading the weights does not work in this model.** Temporal reuse (token t-1's
-  set), a static "hot neuron" set, k-NN and SimHash lookups on the layer input, and rank-128 low-rank predictors all
-  recall 53 to 57% of the top-half set, against 50% for a random guess. End to end, a rank-128 predictor keeping half
-  the neurons costs KLD 0.27 (70x the oracle). The reasons are structural to SwiGLU, see "Why SwiGLU resists
-  prediction".
-- **Byte accounting is the catch for this project:** skipping a neuron saves bytes only if the weights are stored
-  neuron-major (for `ffn_down`) or input-channel-major (for `gate`/`up` input sparsity). ggml's layout is the
-  opposite in both cases. An FPGA that owns its DDR layout can choose; the host CPU path cannot without new
-  kernels and re-quantization along the other axis.
+- **Input sparsity is the form that works: drop the smallest elements of each matmul's input vector and skip the
+  matching weight columns.** No predictor is needed because the input is known when the matmul runs. Spread
+  thinly over every input (40% of a, 20% of the FFN input x, 20% of the attention-block input dropped) it removes
+  21% of per-token weight bytes for KLD 0.004 (code) / 0.014 (wikitext), less than the IQ4_XS-vs-Q6_K quant gap
+  (0.019) and less than half of a quant step's cost per GB saved. 32% of bytes costs about what IQ4_XS to IQ3_XXS
+  costs. Free generation on the owner's tool-call and file-edit prompts kept tool-call JSON and edited code
+  identical to the dense run at every level tried so far.
+- **Post-hoc skipping of `ffn_down` columns** (zero the smallest half of `a = silu(gate)*up`) costs KLD 0.004 to
+  0.015; keeping 35% costs 0.015 to 0.047. Once x is sparsified, a-sparsity on top costs almost nothing extra.
+- **Predicting the active set before reading the weights (Deja Vu style) does not work in this model.** Temporal
+  reuse, a static hot-neuron set, k-NN and SimHash on the layer input, and low-rank predictors recall 53 to 57% of the
+  top-half set against 50% for chance; end to end a rank-128 predictor at keep 0.5 costs KLD 0.27 (70x the oracle).
+  A 23k-token calibration does not help: the FFN input is high-dimensional and its subspace moves with the content.
+  The best weight-free predictor found (least-squares reuse of the context's own recent activations) reaches 0.70,
+  the level of reading all of `ffn_gate`, but its cache costs about what it saves.
+- **Why: SwiGLU.** Keeping only neurons with positive gate (what a ReLU model would give for free, 58 to 88% zeros)
+  breaks the model (KLD 7.8): the negative SiLU lobe times an unbounded up-projection carries 41% of the energy.
+  Of the two-phase schemes, up-first beats gate-first (CATS) by 3x in KLD.
+- **Byte accounting is the catch:** all of this saves bytes only with weights stored input-channel-major (and
+  `ffn_down` neuron-major). ggml blocks run the other way, and choosing whole 32- or 256-neuron blocks instead of
+  neurons keeps only 75 to 86% of the energy even after permuting neurons. The CPU path cannot collect it; an FPGA
+  that owns its DDR layout can.
 
 Everything here is CPU-only teacher forcing on the IQ4_XS model with an eval callback that edits activations in
 place, so "skipping" is simulated exactly (zeroing an input element is what skipping its weight column computes).
@@ -186,7 +194,13 @@ End to end (code text):
    (`rank_code.csv`, layers 8/24/40/56) leaves 47 to 71% relative error in g even at rank 1024 and recalls 57 to 60%
    of the top half. Fitted on the test text itself it reaches 0.86 recall at rank 256: within one context, x lives
    in a low-dimensional subspace, but that subspace does not carry over from other text.
-   [LONG CALIBRATION RESULT GOES HERE]
+   A long calibration settles it (`rank2_code.csv`): x x^T accumulated over 23,204 wikitext tokens (layers
+   8/24/40/56), predictor = W projected onto the top-r principal directions. On the code text's layer 8, the top 128
+   directions of wikitext capture **9%** of the code tokens' x energy, the top 2048 only 49%. Recall at 50% keep goes
+   0.52 (r=64), 0.52 (128), 0.54 (512), 0.56 (1024), 0.61 (2048). A rank-2048 predictor costs 40% of the gate/up
+   bytes and still recalls less than reading `ffn_gate` alone. The FFN input is high-dimensional and its subspace
+   moves with the content; more calibration data does not fix it.
+   [CSVD/OTHER LAYERS]
 
 ### The best weight-free predictor: reuse the context's own activations
 
@@ -256,28 +270,59 @@ stores weights input-channel-major can.
 
 ## 5. Free generation on agent prompts
 
-[BATCH 9 TABLE]
+The owner's use is code and tool calls. Free greedy generation with the policy active during decode only (prompt
+processed dense), compared with the dense continuation (`g_tool_gen*.csv`, `g_edit_gen*.csv`, scored by
+`gen_score.py`):
+
+Tool-call turn (`E_tool`, 2216-token prompt with tool schemas and two earlier tool results, 90-token dense answer):
+
+| policy | first divergence (token) | text similarity | tool-call JSON valid | tool call identical |
+|---|---|---|---|---|
+| a top 0.75 | 10 | 0.953 | yes | yes |
+| a top 0.5 | 10 | 0.953 | yes | yes |
+| a top 0.35 | 10 | 0.953 | yes | yes |
+| up first 0.75 | 10 | 0.952 | yes | yes |
+| up first 0.5 | 7 | 0.931 | yes | yes |
+| x 0.75 | 10 | 0.943 | yes | yes |
+| a 0.5 : x 0.75 : attn 0.75 | none | 1.000 | yes | yes |
+
+Every run kept the tool call byte-identical. The divergence at token 10 is a near-tie in the prose preamble
+("SCHEMA, dataclass" vs "SCHEMA, the dataclass"); the sparsest run happened to land on the dense side of it. This is
+one prompt, so it shows the JSON is not fragile, not that it never breaks.
+
+File edit (`B_edit`, a 1.9k-token Python file plus an instruction to add a priority field; the answer re-emits the
+updated file, 160 tokens generated): all seven policies above produced the dense run's 160 tokens exactly. The
+first 160 tokens of that answer mostly copy the given file, which is the easiest case for a perturbed model (the
+copy is strongly attended), so this shows code edits are robust, not that generation in general is.
+
+[STRESS TABLE]
 
 ## What it means for the FPGA engine
 
-- **Down sparsity is a natural FPGA feature.** The host already sends the activation vector; for `ffn_down` that
-  vector is a. The FPGA can take the top-k (a bitonic partial sort or a threshold from a running histogram is cheap
-  in fabric) and fetch only those columns. This needs `ffn_down` stored neuron-major: one neuron's column is
-  5120 weights, 2720 bytes at IQ4_XS, a good DDR burst. Re-quantizing with blocks along the output dimension is
-  required (ggml blocks run along the input dimension) and its quality cost must be measured.
-- **What it buys:** at keep 0.5 the FPGA's effective bandwidth on down doubles. With 9 GB/s of FPGA DDR that turns
-  into 18 GB/s of dense-equivalent weights. The balance point of a split moves: with the host at about 63 GB/s
-  effective, a dense FPGA can take about 1.7 GB/token (the README's 13 to 15%); a 50%-sparse down slice could take
-  about 3 GB, i.e. all of `ffn_down`. **The next bottleneck is then FPGA DDR capacity (2 GB on this board), not its
-  bandwidth**: 2 GB of down slices at keep 0.5 need only 1 GB/token of reads, so the link and fabric idle half the
-  time. Options that follow: put denser-but-smaller tensors next to it (gate/up slices with x-sparsity at 0.75),
-  or a board with more DDR.
-- **Input-channel layout for gate/up** makes TEAL-style x sparsity work in the same engine: send x, the FPGA skips
-  the columns for the smallest |x|. At keep 0.75 that is 25% fewer bytes for 0.004 to 0.007 KLD.
-- **Up-first two-phase FFN** is the most bytes for the quality if a slice holds a whole layer's FFN: read `up`
-  fully, rank |u|, read only kept rows of `gate` and kept columns of `down`. Needs the whole layer on one device
-  (the ranking spans all 17408 neurons) and a round trip inside the FPGA only.
-- **Do not build a Deja Vu predictor for this model.** Every cheap predictor sits at the static-bias level.
+- **Make input top-k a standard stage of the engine.** The host already sends the input vector for every matmul it
+  offloads. The FPGA keeps the top-k elements by magnitude (a partial sort over 5120 or 17408 values, or a threshold
+  from a small histogram of the previous vector, both cheap in fabric and fixed-latency) and fetches only those
+  weight columns. This needs weights stored input-channel-major: one input channel of `ffn_gate` is 17408 weights
+  (about 9.2 KB at IQ4_XS), one neuron's column of `ffn_down` is 5120 weights (2.7 KB). Both are long DDR bursts, so
+  skipping does not cost burst efficiency. Quant blocks must then run along the output dimension, which means
+  re-quantizing; the quality of IQ4_XS-style blocks along that axis has to be measured before relying on it.
+- **What it buys on this board.** At 0.6 : 0.8 : 0.8 the FPGA reads about 21% fewer bytes for the same work, so its
+  9 GB/s acts like about 11.5 GB/s of dense weights; for an FPGA slice that is mostly `ffn_down` at keep 0.5, like
+  18 GB/s. The README estimates a dense FPGA can take about 1.7 GB/token at balance (13 to 15% faster decode). With
+  down at keep 0.5 the balance point is about 3 GB, all of `ffn_down`.
+- **The next bottleneck is FPGA DDR capacity, not bandwidth.** The board has 2 GB. With sparse reads, 2 GB of slices
+  need only about 1 to 1.6 GB of reads per token, so at 9 GB/s the FPGA finishes early and idles. From there the
+  useful moves are: pick the tensors with the highest skippable fraction for the FPGA (down first, then gate/up),
+  put more bytes per GB of DDR in it with a denser quant decoded in fabric (the README's trellis idea), or a board
+  with more DDR. Sparsity and denser quants stack, so the FPGA's capacity, not its link, decides how much it helps.
+- **The host side could use the same trick only with new kernels.** A CPU kernel over input-channel-major weights
+  with a gathered index list is possible (it is a sparse-times-dense product), but its memory access becomes 5120 or
+  17408 independent streams per matrix instead of one, which CPUs prefetch poorly. Untested; the block test shows
+  the stock layout cannot be made to work by permuting neurons.
+- **Up-first two-phase FFN** fits an engine that holds a whole layer's FFN: read `up` fully, rank |u|, then only kept
+  rows of `gate` and kept columns of `down`. At keep 0.75 it matches oracle down skipping per byte. Input sparsity
+  is simpler and does as well, so this is a second choice.
+- **Do not build a Deja Vu predictor for this model.**
 
 ## What would change the picture
 
