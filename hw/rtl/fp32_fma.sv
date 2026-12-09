@@ -5,16 +5,26 @@
 // IEEE: an exact zero sum of opposite-signed terms is +0. Any NaN input, Inf*0 or Inf-Inf gives the canonical
 // quiet NaN 0x7fc00000; Inf inputs and overflow give Inf. `special` is raised with any NaN or Inf output.
 //
-// Fully pipelined, one operation per cycle, no backpressure. Latency LAT cycles from in_valid to out_valid
-// (LAT >= 3). Three functional stages (multiply, align+add, normalize+round), then LAT-3 plain registers that
-// synthesis retiming can spread into the stages.
+// Fully pipelined, one operation per cycle, no backpressure. Latency LAT cycles from in_valid to out_valid.
+// The datapath is split by hand into NST = 13 register stages sized for 333 MHz on UltraScale+ -2 (no retiming
+// needed); LAT > NST adds plain output registers.
+//
+//   1      unpack, specials, exponents; multiplier operands registered (DSP A/B registers)
+//   2..4   24x24 multiply (DSP M and P registers plus the cascade stage); exponent max and shift amounts;
+//          the addend is aligned in parallel (coarse shift in 3, fine shift in 4)
+//   5, 6   product alignment: coarse shift by multiples of 16, then fine shift 0..15, each with its sticky
+//   7      add, or both subtractions and a select on the borrow
+//   8, 9   leading-one search: per 8-bit group, then across groups
+//   10     exponent, subnormal decision, normalization shift amount
+//   11, 12 normalization shift (coarse, fine), guard and sticky, round decision
+//   13     round increment, pack, overflow and special cases
 //
 // Method: the exact 48-bit product P and the 24-bit addend C are placed in a 77-bit field anchored at the
 // larger of their top bit positions. The smaller operand is shifted right; bits shifted out of the field are
 // ORed into field bit 0 (sticky). The field leaves at least 28 bits below the larger operand's leading one,
 // enough that this approximation never changes the rounded result, including for subnormal operands.
 module fp32_fma #(
-    parameter int LAT = 10
+    parameter int LAT = 13
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -27,9 +37,45 @@ module fp32_fma #(
     output logic        special
 );
 
-  localparam int FW = 77;  // alignment field width
+  localparam int NST = 13;  // datapath register stages
+  localparam int FW  = 77;  // alignment field width
+  localparam int SW  = 78;  // sum width
+  localparam int VW  = SW + 26;
 
-  // ---------------- stage 1: unpack, specials, 24x24 multiply ----------------
+  // Right shift with sticky, split in two register stages: coarse (multiples of 16) then fine (0..15).
+  // Bits shifted below bit 0 are ORed into `lost`; the caller folds `lost` into its sticky bit.
+  function automatic logic [VW-1:0] shr16(input logic [VW-1:0] v, input logic [2:0] hi);
+    shr16 = v >> {hi, 4'd0};
+  endfunction
+  function automatic logic lost16(input logic [VW-1:0] v, input logic [2:0] hi);
+    logic [7:0] gnz;
+    gnz = '0;
+    for (int g = 0; g < 7; g++)
+      for (int k = 0; k < 16; k++) if (16 * g + k < VW) gnz[g] = gnz[g] | v[16*g+k];
+    lost16 = 1'b0;
+    for (int g = 0; g < 7; g++) if (3'(g) < hi) lost16 = lost16 | gnz[g];
+  endfunction
+  function automatic logic lost_lo(input logic [VW-1:0] v, input logic [3:0] lo);
+    lost_lo = 1'b0;
+    for (int i = 0; i < 15; i++) if (4'(i) < lo) lost_lo = lost_lo | v[i];
+  endfunction
+
+  // Control fields that ride along to the last stage.
+  typedef struct packed {
+    logic        nan, inf, inf_s, pzero, czero, ps, cs;
+    logic [31:0] c;
+  } ctl_t;
+
+  logic [NST:1] vld;  // valid per stage
+  ctl_t         ctl [1:12];
+
+  always_ff @(posedge clk) begin
+    vld[1] <= rst ? 1'b0 : in_valid;
+    for (int i = 2; i <= NST; i++) vld[i] <= rst ? 1'b0 : vld[i-1];
+    for (int i = 2; i <= 12; i++) ctl[i] <= ctl[i-1];
+  end
+
+  // ---------------- stage 1: unpack, specials, exponents ----------------
   logic        a_s, b_s, c_s;
   logic [7:0]  a_e, b_e, c_e;
   logic [22:0] a_f, b_f, c_f;
@@ -48,163 +94,263 @@ module fp32_fma #(
   wire c_nan  = (c_e == 8'hff) && (c_f != 23'd0);
   wire p_s    = a_s ^ b_s;
 
-  wire s1_nan = a_nan | b_nan | c_nan | (a_inf & b_zero) | (b_inf & a_zero) |
-                ((a_inf | b_inf) & c_inf & (p_s != c_s));
-  wire s1_inf = ~s1_nan & (a_inf | b_inf | c_inf);
-  wire s1_inf_s = (a_inf | b_inf) ? p_s : c_s;
-
-  wire [23:0] a_m = {a_e != 8'd0, a_f};
-  wire [23:0] b_m = {b_e != 8'd0, b_f};
-  wire [23:0] c_m = {c_e != 8'd0, c_f};
   wire signed [11:0] a_ee = (a_e == 8'd0) ? 12'sd1 : $signed({4'd0, a_e});
   wire signed [11:0] b_ee = (b_e == 8'd0) ? 12'sd1 : $signed({4'd0, b_e});
   wire signed [11:0] c_ee = (c_e == 8'd0) ? 12'sd1 : $signed({4'd0, c_e});
 
   // Value of P = a_m*b_m is P * 2^(a_ee + b_ee - 300); its top position (exponent of bit 48) is a_ee+b_ee-252.
   // Value of C is c_m * 2^(c_ee - 150); top position (bit 24) is c_ee - 126.
-  logic               r1_v, r1_nan, r1_inf, r1_inf_s, r1_pzero, r1_czero, r1_ps, r1_cs;
-  logic [47:0]        r1_p;
-  logic [23:0]        r1_cm;
-  logic [31:0]        r1_c;
-  logic signed [11:0] r1_ptop, r1_ctop;
+  logic [23:0]        q1_am, q1_bm, q1_cm;
+  logic signed [11:0] q1_ptop, q1_ctop;
 
   always_ff @(posedge clk) begin
-    r1_v     <= rst ? 1'b0 : in_valid;
-    r1_nan   <= s1_nan;
-    r1_inf   <= s1_inf;
-    r1_inf_s <= s1_inf_s;
-    r1_pzero <= a_zero | b_zero;
-    r1_czero <= c_zero;
-    r1_ps    <= p_s;
-    r1_cs    <= c_s;
-    r1_p     <= a_m * b_m;
-    r1_cm    <= c_m;
-    r1_c     <= c;
-    r1_ptop  <= a_ee + b_ee - 12'sd252;
-    r1_ctop  <= c_zero ? -12'sd1024 : (c_ee - 12'sd126);
+    ctl[1].nan   <= a_nan | b_nan | c_nan | (a_inf & b_zero) | (b_inf & a_zero) |
+                    ((a_inf | b_inf) & c_inf & (p_s != c_s));
+    ctl[1].inf   <= ~(a_nan | b_nan | c_nan) & (a_inf | b_inf | c_inf);  // masked by nan at the end
+    ctl[1].inf_s <= (a_inf | b_inf) ? p_s : c_s;
+    ctl[1].pzero <= a_zero | b_zero;
+    ctl[1].czero <= c_zero;
+    ctl[1].ps    <= p_s;
+    ctl[1].cs    <= c_s;
+    ctl[1].c     <= c;
+    q1_am   <= {a_e != 8'd0, a_f};
+    q1_bm   <= {b_e != 8'd0, b_f};
+    q1_cm   <= {c_e != 8'd0, c_f};
+    q1_ptop <= a_ee + b_ee - 12'sd252;
+    q1_ctop <= c_zero ? -12'sd1024 : (c_ee - 12'sd126);
   end
 
-  // ---------------- stage 2: align and add ----------------
-  function automatic logic [FW-1:0] align(input logic [FW-1:0] v, input logic [11:0] sh);
-    logic [2*FW-1:0] w;
-    logic [7:0]      s;
-    s = (sh > 12'd127) ? 8'd127 : sh[7:0];
-    w = {v, {FW{1'b0}}} >> s;
-    align = {w[2*FW-1:FW+1], w[FW] | (|w[FW-1:0])};
-  endfunction
+  // ---------------- stages 2..4: multiply; exponent compare; addend alignment ----------------
+  logic [47:0]        m2, m3, m4;
+  logic [23:0]        q2_cm;
+  logic signed [11:0] q2_e, q3_e, q4_e, q5_e, q6_e, q7_e, q8_e, q9_e;
+  logic [6:0]         q2_shp, q2_shc, q3_shp, q4_shp, q5_shp;
+  logic [3:0]         q3_shc_lo;
+  logic [VW-1:0]      q3_cf;
+  logic               q3_cl;
+  logic [FW-1:0]      q4_cf, q5_cf, q6_cf;
 
-  wire signed [11:0] s2_e  = (r1_ptop > r1_ctop) ? r1_ptop : r1_ctop;
-  wire [11:0]        s2_shp = 12'(s2_e - r1_ptop);
-  wire [11:0]        s2_shc = 12'(s2_e - r1_ctop);
-  wire [FW-1:0]      s2_pf = align({r1_p, {(FW - 48) {1'b0}}}, s2_shp);
-  wire [FW-1:0]      s2_cf = align({r1_cm, {(FW - 24) {1'b0}}}, s2_shc);
-  wire               s2_p_ge = (s2_pf >= s2_cf);
-  wire [FW:0]        s2_sum = (r1_ps == r1_cs) ? ({1'b0, s2_pf} + {1'b0, s2_cf}) :
-                               s2_p_ge ? ({1'b0, s2_pf} - {1'b0, s2_cf}) : ({1'b0, s2_cf} - {1'b0, s2_pf});
-  wire               s2_sign = (r1_ps == r1_cs) ? r1_ps : (s2_p_ge ? r1_ps : r1_cs);
-
-  logic               r2_v, r2_nan, r2_inf, r2_inf_s, r2_pzero, r2_czero, r2_ps, r2_cs, r2_sign;
-  logic [31:0]        r2_c;
-  logic [FW:0]        r2_sum;
-  logic signed [11:0] r2_e;
+  wire signed [11:0] s2_e   = (q1_ptop > q1_ctop) ? q1_ptop : q1_ctop;
+  wire [11:0]        s2_shp = 12'(s2_e - q1_ptop);
+  wire [11:0]        s2_shc = 12'(s2_e - q1_ctop);
 
   always_ff @(posedge clk) begin
-    r2_v     <= rst ? 1'b0 : r1_v;
-    r2_nan   <= r1_nan;
-    r2_inf   <= r1_inf;
-    r2_inf_s <= r1_inf_s;
-    r2_pzero <= r1_pzero;
-    r2_czero <= r1_czero;
-    r2_ps    <= r1_ps;
-    r2_cs    <= r1_cs;
-    r2_c     <= r1_c;
-    r2_sum   <= s2_sum;
-    r2_sign  <= s2_sign;
-    r2_e     <= s2_e;
+    m2 <= q1_am * q1_bm;
+    m3 <= m2;
+    m4 <= m3;
+    q2_cm  <= q1_cm;
+    q2_e   <= s2_e;
+    q2_shp <= (s2_shp > 12'd127) ? 7'd127 : s2_shp[6:0];
+    q2_shc <= (s2_shc > 12'd127) ? 7'd127 : s2_shc[6:0];
+    // stage 3: addend coarse shift (field in the top FW bits of a VW-bit word)
+    q3_cf     <= shr16({q2_cm, {(VW - 24) {1'b0}}}, q2_shc[6:4]);
+    q3_cl     <= lost16({q2_cm, {(VW - 24) {1'b0}}}, q2_shc[6:4]);
+    q3_shc_lo <= q2_shc[3:0];
+    q3_shp    <= q2_shp;
+    q3_e      <= q2_e;
+    // stage 4: addend fine shift; bits below the field go to its sticky bit
+    begin
+      logic [VW-1:0] f;
+      f = q3_cf >> q3_shc_lo;
+      q4_cf <= {f[VW-1 -: FW-1], f[VW-FW] | (|f[VW-FW-1:0]) | lost_lo(q3_cf, q3_shc_lo) | q3_cl};
+    end
+    q4_shp <= q3_shp;
+    q4_e   <= q3_e;
   end
 
-  // ---------------- stage 3: normalize and round ----------------
+  // ---------------- stages 5, 6: product alignment ----------------
+  logic [VW-1:0] q5_pf;
+  logic          q5_pl;
+  logic [3:0]    q5_shp_lo;
+  logic [FW-1:0] q6_pf;
+
+  always_ff @(posedge clk) begin
+    q5_pf     <= shr16({m4, {(VW - 48) {1'b0}}}, q4_shp[6:4]);
+    q5_pl     <= lost16({m4, {(VW - 48) {1'b0}}}, q4_shp[6:4]);
+    q5_shp_lo <= q4_shp[3:0];
+    q5_cf     <= q4_cf;
+    q5_e      <= q4_e;
+    begin
+      logic [VW-1:0] f;
+      f = q5_pf >> q5_shp_lo;
+      q6_pf <= {f[VW-1 -: FW-1], f[VW-FW] | (|f[VW-FW-1:0]) | lost_lo(q5_pf, q5_shp_lo) | q5_pl};
+    end
+    q6_cf <= q5_cf;
+    q6_e  <= q5_e;
+  end
+
+  // ---------------- stage 7: add / subtract ----------------
+  wire [SW-1:0] s7_add = {1'b0, q6_pf} + {1'b0, q6_cf};
+  wire [SW-1:0] s7_dpc = {1'b0, q6_pf} - {1'b0, q6_cf};
+  wire [SW-1:0] s7_dcp = {1'b0, q6_cf} - {1'b0, q6_pf};
+  wire          s7_same = (ctl[6].ps == ctl[6].cs);
+  wire          s7_p_ge = ~s7_dpc[SW-1];  // borrow clear: pf >= cf
+
+  logic [SW-1:0] q7_sum, q8_sum, q9_sum, q10_sum;
+  logic          q7_sign, q8_sign, q9_sign, q10_sign, q11_sign, q12_sign;
+
+  always_ff @(posedge clk) begin
+    q7_sum  <= s7_same ? s7_add : (s7_p_ge ? s7_dpc : s7_dcp);
+    q7_sign <= s7_same ? ctl[6].ps : (s7_p_ge ? ctl[6].ps : ctl[6].cs);
+    q7_e    <= q6_e;
+  end
+
+  // ---------------- stages 8, 9: leading-one position ----------------
+  localparam int NG = (SW + 7) / 8;
+  logic [NG-1:0]      q8_gnz;
+  logic [NG-1:0][2:0] q8_gidx;
+  logic [6:0]         q9_msb;
+  logic               q9_zero;
+
+  always_ff @(posedge clk) begin
+    for (int g = 0; g < NG; g++) begin
+      logic [7:0] grp;
+      grp = '0;
+      for (int k = 0; k < 8; k++) if (8 * g + k < SW) grp[k] = q7_sum[8*g+k];
+      q8_gnz[g]  <= |grp;
+      q8_gidx[g] <= 3'd0;
+      for (int k = 0; k < 8; k++) if (grp[k]) q8_gidx[g] <= 3'(k);
+    end
+    q8_sum  <= q7_sum;
+    q8_sign <= q7_sign;
+    q8_e    <= q7_e;
+
+    begin
+      logic [6:0] msb;
+      msb = 7'd0;
+      for (int g = 0; g < NG; g++) if (q8_gnz[g]) msb = {4'(g), q8_gidx[g]};
+      q9_msb <= msb;
+    end
+    q9_zero <= ~|q8_gnz;
+    q9_sum  <= q8_sum;
+    q9_sign <= q8_sign;
+    q9_e    <= q8_e;
+  end
+
+  // ---------------- stage 10: exponent and normalization shift ----------------
   // Sum bit k has weight 2^(E - 77 + k). Leading one at bit msb gives unbiased exponent E - 77 + msb.
   // The mantissa LSB sits at bit kl = max(msb - 23, -72 - E) (the second term is the 2^-149 subnormal grid).
-  localparam int VW = FW + 1 + 26;
-  logic [31:0] s3_y;
-  logic        s3_special;
+  // Shifting {sum, 26 zeros} right by sh = kl + 24 leaves mant (25 bits), guard and the first sticky bit.
+  logic [6:0]  q10_sh;
+  logic        q10_normal;
+  logic [8:0]  q10_bexp;  // biased exponent, valid when normal (1..383 fits; >= 255 overflows)
+
+  always_ff @(posedge clk) begin
+    logic signed [12:0] em, ssub;
+    em   = 13'(q9_e) + 13'(q9_msb);            // E + msb
+    ssub = -13'sd48 - 13'(q9_e);               // subnormal sh = -72 - E + 24
+    q10_normal <= (em >= -13'sd49);            // msb - 23 >= -72 - E
+    q10_sh     <= (em >= -13'sd49) ? (q9_msb + 7'd1) : ((ssub > 13'sd104) ? 7'd104 : 7'(ssub));
+    q10_bexp   <= 9'(em + 13'sd50);
+    q10_sum    <= q9_sum;
+    q10_sign   <= q9_sign;
+  end
+
+  // ---------------- stages 11, 12: normalization shift, round decision ----------------
+  logic [VW-1:0] q11_x;
+  logic          q11_l, q11_normal, q12_normal;
+  logic [3:0]    q11_sh_lo;
+  logic [7:0]    q11_ef0, q11_ef1, q12_ef0, q12_ef1;
+  logic          q11_ovf0, q11_ovf1, q12_ovf0, q12_ovf1;
+  logic          q11_zero, q12_zero;
+  logic          q10_zero;
+  logic [24:0]   q12_mant;
+  logic          q12_rnd;
+
+  always_ff @(posedge clk) begin
+    q10_zero <= q9_zero;
+
+    q11_x      <= shr16({q10_sum, 26'd0}, q10_sh[6:4]);
+    q11_l      <= lost16({q10_sum, 26'd0}, q10_sh[6:4]);
+    q11_sh_lo  <= q10_sh[3:0];
+    q11_normal <= q10_normal;
+    q11_ef0    <= q10_bexp[7:0];
+    q11_ef1    <= q10_bexp[7:0] + 8'd1;
+    q11_ovf0   <= (q10_bexp >= 9'd255);
+    q11_ovf1   <= (q10_bexp >= 9'd254);
+    q11_zero   <= q10_zero;
+    q11_sign   <= q10_sign;
+
+    begin
+      logic [VW-1:0] w;
+      logic          sticky;
+      w      = q11_x >> q11_sh_lo;
+      sticky = w[0] | lost_lo(q11_x, q11_sh_lo) | q11_l;
+      q12_mant <= w[26:2];
+      q12_rnd  <= w[1] & (sticky | w[2]);
+    end
+    q12_normal <= q11_normal;
+    q12_ef0    <= q11_ef0;
+    q12_ef1    <= q11_ef1;
+    q12_ovf0   <= q11_ovf0;
+    q12_ovf1   <= q11_ovf1;
+    q12_zero   <= q11_zero;
+    q12_sign   <= q11_sign;
+  end
+
+  // ---------------- stage 13: round, pack, special cases ----------------
+  // Normal: mant has its leading one at bit 23; the rounded mantissa may carry to bit 24, which bumps the
+  // exponent by one and leaves the fraction zero. Subnormal: mant < 2^23 and the rounded value is the encoding
+  // itself (a carry to bit 23 becomes the smallest normal).
+  logic [31:0] s13_y;
+  logic        s13_special;
 
   always_comb begin
-    int          msb;
-    int          kl_n, kl_s, kl, sh;
-    logic        normal;
-    logic [VW-1:0] v, w, lowmask;
-    logic [24:0] mant;
-    logic        guard, sticky, rnd;
-    logic [25:0] mant_r;
-    logic [35:0] val;
-    int          bexp;
+    logic [24:0] mr;
+    logic [7:0]  ef;
+    logic        ovf;
+    ctl_t        k;
+    k   = ctl[12];
+    mr  = q12_mant + 25'(q12_rnd);
+    ef  = mr[24] ? q12_ef1 : q12_ef0;
+    ovf = q12_normal & (mr[24] ? q12_ovf1 : q12_ovf0);
 
-    msb = 0;
-    for (int i = 0; i <= FW; i++) if (r2_sum[i]) msb = i;
-    kl_n   = msb - 23;
-    kl_s   = -72 - int'(r2_e);
-    normal = (kl_n >= kl_s);
-    kl     = normal ? kl_n : kl_s;
-    // kl >= -23, so shifting {sum, 26 zeros} right by kl + 26 - 2 leaves mant, guard and one sticky bit.
-    sh = kl + 24;
-    if (sh > VW) sh = VW;
-    v       = {r2_sum, 26'd0};
-    w       = v >> sh;
-    lowmask = ~({VW{1'b1}} << sh);
-    mant    = w[26:2];
-    guard   = w[1];
-    sticky  = w[0] | (|(v & lowmask));
-    rnd     = guard & (sticky | mant[0]);
-    mant_r  = {1'b0, mant} + 26'(rnd);
-    bexp    = int'(r2_e) + msb + 50;
-    if (normal) val = (36'(bexp - 1) << 23) + 36'(mant_r);
-    else        val = 36'(mant_r);
-
-    s3_special = 1'b0;
-    if (r2_nan) begin
-      s3_y = 32'h7fc00000;
-      s3_special = 1'b1;
-    end else if (r2_inf) begin
-      s3_y = {r2_inf_s, 31'h7f800000};
-      s3_special = 1'b1;
-    end else if (r2_pzero) begin
+    s13_special = 1'b0;
+    if (k.nan) begin
+      s13_y = 32'h7fc00000;
+      s13_special = 1'b1;
+    end else if (k.inf) begin
+      s13_y = {k.inf_s, 31'h7f800000};
+      s13_special = 1'b1;
+    end else if (k.pzero) begin
       // Exact zero product: the result is c, except that +0 + -0 = +0 and -0 + -0 = -0.
-      if (r2_czero) s3_y = {r2_ps & r2_cs, 31'd0};
-      else          s3_y = r2_c;
-    end else if (r2_sum == '0) begin
-      s3_y = 32'd0;  // exact cancellation: +0 in round-to-nearest
-    end else if (val >= 36'h07f800000) begin
-      s3_y = {r2_sign, 31'h7f800000};  // overflow rounds to Inf under RN
-      s3_special = 1'b1;
+      if (k.czero) s13_y = {k.ps & k.cs, 31'd0};
+      else         s13_y = k.c;
+    end else if (q12_zero) begin
+      s13_y = 32'd0;  // exact cancellation: +0 in round-to-nearest
+    end else if (ovf) begin
+      s13_y = {q12_sign, 31'h7f800000};  // overflow rounds to Inf under RN
+      s13_special = 1'b1;
+    end else if (q12_normal) begin
+      s13_y = {q12_sign, ef, mr[22:0]};
     end else begin
-      s3_y = {r2_sign, val[30:0]};
+      s13_y = {q12_sign, 7'd0, mr[23:0]};
     end
   end
 
-  // ---------------- output delay ----------------
-  logic [LAT-3:0] vpipe;
-  logic [31:0]    ypipe [LAT-2];
-  logic           spipe [LAT-2];
+  // ---------------- stage 13 register and optional output delay ----------------
+  localparam int XD = LAT - NST;  // extra delay registers
+  logic         vpipe [XD+1];
+  logic [31:0]  ypipe [XD+1];
+  logic         spipe [XD+1];
 
+  always_comb vpipe[0] = vld[NST];
   always_ff @(posedge clk) begin
-    vpipe[0] <= rst ? 1'b0 : r2_v;
-    ypipe[0] <= s3_y;
-    spipe[0] <= s3_special;
-    for (int i = 1; i < LAT - 2; i++) begin
+    ypipe[0] <= s13_y;
+    spipe[0] <= s13_special;
+    for (int i = 1; i <= XD; i++) begin
       vpipe[i] <= rst ? 1'b0 : vpipe[i-1];
       ypipe[i] <= ypipe[i-1];
       spipe[i] <= spipe[i-1];
     end
   end
 
-  assign out_valid = vpipe[LAT-3];
-  assign y         = ypipe[LAT-3];
-  assign special   = spipe[LAT-3] & vpipe[LAT-3];
+  assign out_valid = vpipe[XD];
+  assign y         = ypipe[XD];
+  assign special   = spipe[XD] & vpipe[XD];
 
   initial begin
-    if (LAT < 3) $fatal(1, "fp32_fma: LAT must be >= 3");
+    if (LAT < NST) $fatal(1, "fp32_fma: LAT (%0d) must be >= %0d", LAT, NST);
   end
 
 endmodule

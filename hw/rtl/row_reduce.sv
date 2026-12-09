@@ -7,7 +7,7 @@
 // issues s0 = r0 + r2 and s1 = r1 + r3 as r2 and r3 come out, level 3 issues s0 + s1. Rows arrive at most every
 // 4 cycles, and each level is busy at most 4 cycles per row, so no stalls are needed.
 module row_reduce #(
-    parameter int LAT = 10
+    parameter int LAT = 13
 ) (
     input  logic        clk,
     input  logic        rst,

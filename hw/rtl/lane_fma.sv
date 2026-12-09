@@ -8,7 +8,7 @@
 // On the last super-block the FMA results are also sent out as row lanes (pairs, idx 0..3).
 module lane_fma #(
     parameter int R   = 4,
-    parameter int LAT = 10
+    parameter int LAT = 13
 ) (
     input  logic               clk,
     input  logic               rst,
