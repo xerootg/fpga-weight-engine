@@ -1,0 +1,8 @@
+start 05:06:38 8.06 7.45 8.24
+99.9 python3
+ 2.5 kubelet
+ 2.1 containerd
+end 05:10:34 8.44 7.37 7.97
+ 487 llama-server
+99.9 python3
+ 2.5 kubelet

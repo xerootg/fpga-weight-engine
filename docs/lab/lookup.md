@@ -19,9 +19,10 @@ parts) or *estimate*.
    matches and are slower than plain decoding. Even a perfect-confidence lookup drafter gets at most 1.03–1.36
    tokens per pass on those prompts: the next tokens are simply not in the context. A corpus prior (1.75 M tokens
    of Python) adds ≤ 6%.
-3. **The best config on this box is the chain `--spec-type ngram-simple,draft-mtp --spec-draft-n-max 2`**: n-gram
-   copies, MTP fills the gaps. B_edit 17.4 tok/s (15 tokens per pass), new code 4.5, tests 4.6 tok/s against 3.8–4.2
-   plain; prose is no better than plain.
+3. **Best config found for this box** (paired run, same hour): `GGML_OP_OFFLOAD_MIN_BATCH=8` with `--spec-type
+   ngram-simple,draft-mtp --spec-ngram-simple-size-n 6 --spec-draft-n-max 2`. Edits that reprint the file:
+   **21.4–23.6 tok/s vs 4.06 plain (5.3–5.8x)**; boilerplate 1.25x, new code 1.16x, tests and tool calls
+   1.08–1.09x, prose 0.97x. n-gram copies, MTP fills the gaps.
 4. **The reason the gains are not larger is the cost of verifying K tokens, not the drafts.** On this box a pass
    over 2 tokens costs 1.45 plain steps and 3 tokens 2–2.4, because the CPU's share of the weights is compute-bound
    per extra token (profiled: the CPU matmuls are all of the growth, at ~0.3 T int8 MAC/s even in their best
@@ -39,6 +40,30 @@ parts) or *estimate*.
    statistics: measured 0.53–0.83x of plain, reproduced exactly offline. And `GGML_OP_OFFLOAD_MIN_BATCH` (default
    32) decides half the copy speed: 12 is ~10% faster here, "never" is 2x slower.
 
+
+## Recommended config, paired measurement
+
+Both runs in one lock hold, one after the other, same prompts, 512 greedy tokens (`results.csv`: `final_base`,
+`final_best`; `passes.csv`). The plain run started with another lab's single-thread job still running (load 11.6
+at start, gone by the end); the speculative run had the box to itself, so the small ratios (≤ 1.1x) are within
+load noise.
+
+| prompt | plain tok/s | best tok/s | ratio | tok/pass | output vs plain |
+|---|---|---|---|---|---|
+| A_new (new Rust code) | 4.10 | 4.77 | 1.16x | 2.71 | differs from token 23 (MTP near-tie) |
+| B_doc (reprint with docstrings) | 4.06 | **21.37** | **5.27x** | 17.7 | identical |
+| B_edit (reprint with a new column) | 4.06 | **23.64** | **5.83x** | 20.5 | identical |
+| C_boiler (C VM boilerplate) | 4.21 | 5.24 | 1.25x | 2.88 | identical |
+| C_tests (pytest for the pasted file) | 4.06 | 4.41 | 1.09x | 2.84 | identical |
+| D_prose | 4.19 | 4.06 | 0.97x | 2.25 | differs (MTP near-tie) |
+| E_shell (tool call) | 4.33 | 4.66 | 1.08x | 2.70 | identical |
+| E_tool (tool call) | 4.13 | 4.44 | 1.08x | 2.77 | preamble sentence differs; the `edit_file` call is identical and valid JSON |
+
+Versus ngram-simple defaults (14.9–15.3 tok/s on the edits), the gain comes from the 6-token key (copies start
+sooner; 25–29 passes instead of 66–67), MTP between copies, and the lower offload threshold. The 6-token key costs
+something on C_tests: it fired on 179 steps with 36% acceptance and 17 checkpoint replays (with the 12-token key in the
+chain run C_tests was 4.57 tok/s, 1.13–1.22x depending on which plain run it is compared with). A per-prompt-type key length, or the confidence gate discussed in Result 4,
+would recover that.
 
 ## Setup
 
@@ -466,6 +491,12 @@ The chain of bottlenecks:
 On the box, with the lock: `./run.sh 22G 2700 "./bench.sh TAG 18 512 all --spec-type ngram-simple"` runs the suite
 for one config (results appended to `results.csv`, logs in `logs/`, outputs in `out/`). `parse_log.py logs/TAG.log
 NAMES` gives passes and tokens per pass. Offline: `sim.py out base > sim.csv`, `simsum.py sim.csv`,
-`suffix.py out base`, `retrieval.py` / `ngramlm.py out base corpus.i32`; `bpe.py vocab.json out` checks the offline
-tokenizer against the server. `vocab.json` is dumped from the GGUF (see `bpe.py`) and not committed.
+`suffix.py out base`, `retrieval.py` / `ngramlm.py out base corpus.i32`, `cache_state.py out base`; `bpe.py
+vocab.json out` checks the offline tokenizer against the server. `vocab.json` is dumped from the GGUF (see
+`bpe.py`), the corpus is not committed. The baseline token streams are in `streams/` (`sim.py streams base` reproduces
+`sim_base.csv` exactly).
+
+Data files: `results.csv` (one row per run and prompt), `passes.csv` (passes, drafts, restores per run and prompt),
+`steps.csv.gz` (every verification step: accepted/drafted, restore flag, log time), `loads/` (box load at the start
+and end of each run), `pp_*.csv` (T(K) sweeps), `prof_*.csv` (per-op profile), `sim_base.csv` (simulator sweep).
 
