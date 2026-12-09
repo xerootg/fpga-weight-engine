@@ -426,6 +426,25 @@ query gains 1.0–1.4x at 32k. So the K-lane engine needs a K-query attention pa
 dotted with K queries, the same trick as for weights), or attention must stay on a device that already batches
 it (the GPU: measured next, `pp_p2.csv`).
 
+**Attention on the GPU** (P2 placement: `-ngl 99 -ot "ffn_=CPU;output\.weight=CPU"`, i.e. FFNs and lm_head on the
+CPU, every attention and DeltaNet projection plus the KV cache on the GPU; `pp_p2.csv`, ms):
+
+| depth | KV | K=1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|---|
+| 1k | q8_0 | 217 | 312 | 570 | 1060 | 1047 |
+| 8k | q8_0 | 226 | 316 | 533 | 856 | 871 |
+| 8k | f16 | 219 | 308 | 521 | 857 | 927 |
+
+- **Depth stops mattering at 8k**: T(1) 226 vs 266 ms and T(16) 871 vs 1229 ms with CPU attention. The weights
+  (FFNs on the CPU) are again the whole cost, so the decode-once kernels apply unchanged.
+- Plain decode with this placement: **4.53 tok/s at depth 0 and 4.52 at 2k** (`tg_base.csv`, row `p2`), the
+  best plain number measured on this box.
+- **32k did not fit** in 6 GB: attention + DeltaNet weights (3.8 GB) + the 32k KV + the compute buffer
+  (1.0–1.4 GB even at ubatch 64) ran out of VRAM. A slimmer placement (only the 16 full-attention layers' weights
+  and the KV on the GPU) was queued and then cancelled when the shared lock stayed busy for over an hour; it is
+  the first thing to run next round. Until then the 32k row of the table above (CPU attention) is the measured
+  case, and the GPU-attention 32k case is open.
+
 ### Round 1: the "~4.7 tok/s" baseline
 
 No configuration reproduces it. `llama-bench -n 64`, 3 repeats, idle box (`tg_base.csv`):
