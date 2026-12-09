@@ -350,3 +350,26 @@ Findings:
    UD-Q4_K_M file (0.0103) shows the range.
 4. Still not done: the requantization with blocks along the output axis that the input-major layout needs. See
    "Not done".
+
+## Placement: attention on the GPU, FFN on the CPU (`data/round2/place8k.csv`, lookup's `pp_p2.csv`, `tg_base.csv`)
+
+The hashing lab's "CPU decode past a few thousand tokens is held back by attention compute" was measured at
+`-ngl 12`, with 13 full-attention layers and their KV on the CPU. The usual small-VRAM layout instead keeps every
+attention and DeltaNet layer (3.9 GB) and its KV on the GPU and sends only the FFN weights (8.9 GB) to the CPU:
+`-ngl 99 -ot 'blk\.[0-9]+\.ffn_(gate|up|down)\.weight=CPU'`.
+
+- **It fits, barely.** With the output head (0.87 GB) also on the GPU, decode at depth 0 ran at **5.03 tok/s**
+  (f16 KV, 8 threads, `-n 32 -r 3`), but the 8k-depth context then failed to allocate its 525 MB prompt compute
+  buffer, so the rest of that sweep did not run. The lookup lab ran the same layout with the output head on the
+  CPU (`-ot "ffn_=CPU;output\.weight=CPU"`): 4.53 tok/s at depth 0 and 4.52 at 2k (`tg_base.csv`), and K = 1 passes
+  of 217–226 ms at 1k and 8k depth with q8_0 or f16 KV (`pp_p2.csv`).
+- **The depth penalty largely disappears.** At 8k the plain step is 4.4–4.6 tok/s in that layout against
+  2.70–2.77 at `-ngl 12` (hashing lab) and 3.75 at `-ngl 18` (lookup's depth sweep). With attention on the GPU,
+  the CPU's split-KV kernel is no longer on the decode path, so the GQA-grouped CPU kernel (hashing's ~2.1 tok/s at
+  32k *estimate*) and the CPU-side sparse KV index only matter for layouts that keep attention on the CPU.
+  *Correction to `hashing.md`: the bottleneck is real for `-ngl 12`, but placement removes it without kernel work
+  up to at least 8k; 32k in this layout was not measured (the 32k runs here and in the lookup lab did not
+  complete before the box was reclaimed).*
+- This layout (FFN on the CPU, attention + DeltaNet + KV on the GPU, output head on the CPU) is the one to use as
+  the common baseline for all labs from now on. It also matches the FPGA plan: the FPGA would take FFN rows, the
+  part that stays on the CPU here.
