@@ -105,6 +105,40 @@ removes the restore cost from long-draft speculation entirely; worth ~7–10% on
 for drafters with lower acceptance. The same applies to an FPGA K-lane verifier: it keeps the per-lane recurrent
 inputs, not K state copies.
 
+### Round 1: agent sessions with a cached prefix, and what MTP does to prefill
+
+`agent_session.py` (driven by `sess.sh`, `holdS.sh`): the E_tool prompt (2216 tokens: system prompt, three tool
+schemas, a `read_file` result with the whole file), then a 6-turn tool-use session with `cache_prompt: true`. The
+tool results are canned and depend only on the tool name (`edit_file` → "OK", `run_shell` → a fixed pytest
+failure, `read_file` → the file), so a config's transcript is deterministic. Before the session, three cold
+prefill probes of the same 2216 tokens (`cache_prompt: false`, `n_predict 1`). Four configs, two repeats each,
+interleaved, one lock hold, idle box (`agent.csv`).
+
+| config | cold prefill, 2216 tok | session wall (6 turns) | per-turn new prompt | its prefill time | transcript |
+|---|---|---|---|---|---|
+| plain | 11.78 s | 170.5–170.7 s | 26–65 tok | 2.7–2.8 s (1.9 s for 65) | A |
+| `MIN_BATCH=8` | 11.78 s | 160.9–161.3 s | 28–65 tok | 1.8–1.9 s | B |
+| MTP n2 | **12.78 s (+8.5%)** | 145.0–145.2 s | 26–64 tok | 2.7–2.8 s | A (identical to plain) |
+| best (ngram-simple 6 + MTP n2, `MIN_BATCH=8`) | 12.75 s | 134.4–134.7 s | 26–64 tok | 1.9–2.0 s | B (identical to MIN_BATCH=8) |
+
+- **In a cached session MTP is 1.18x end to end** (plain 170.6 s → MTP 145.1 s, same transcript, prefill
+  included), and the best config 1.20x against its own baseline (161.1 → 134.5 s). The cold-turn regression the
+  review found is real but only for the first turn: MTP's prefill costs ~1 s more per 2.2k new prompt tokens,
+  which a cached session pays once.
+- **Why MTP slows prefill:** with `draft-mtp` the speculative state's `process()` hook runs on every prefill
+  ubatch: the target has to output its hidden state for every prompt position, and the MTP head does a catch-up
+  decode over all of them (its own KV cache needs every position). That is ~0.45 ms per prompt token here,
+  ~8.5%. `GGML_OP_OFFLOAD_MIN_BATCH=8` costs nothing on cold prefill (big ubatches go to the GPU either way).
+- **The small prefills between turns are in T(K)'s bad zone.** A 28-token tool result takes **2.7–2.8 s** to
+  prefill with the default offload threshold (28 < 32: the CPU's tiled-wide path), 1.8–1.9 s with the threshold
+  at 8 (PCIe), and 65 tokens take 1.9 s either way. That is ~10–15 tokens/s of prefill for short tool results,
+  about as long as writing 8–12 tokens. `MIN_BATCH=8` alone is 1.06x end to end on this session for that reason.
+- **The offload threshold changes the transcript.** plain and `MIN_BATCH=8` diverge in turn 0 (86 vs 93 tokens
+  of preamble), then both make the same calls; MTP does not change either transcript. Batch-dependent numerics
+  again: which device and kernel prefill a span decides near-ties later.
+- Prefill is 7–9% of this session's wall time with cached prefixes (6 turns, ~12 s of ~145–170 s). Decode
+  dominates once the prefix is cached, which is where drafting helps.
+
 ### Round 1: which kernel runs at which K
 
 Read from the source, then measured. `ggml_compute_forward_mul_mat` (ggml-cpu.c) tries, in order: the Hadamard
@@ -459,6 +493,10 @@ What the logs show:
   other jobs load the CPU. Even with every draft accepted, MTP tops out at 5.35 tok/s (k = 6) here.
 - **Tool calls are MTP's best case.** E_tool / E_shell: plain 3.74 / 3.96 tok/s, MTP 4.40 / 4.72 (+18–19%,
   acceptance 84%, output identical), ngram-simple 3.31 / 3.48 (65 tokens drafted, 3 accepted: slower).
+  **Corrected (round 1):** decode-only numbers. End to end, a cold single tool-call turn was slower in the best
+  config (E_shell 17.9 → 18.3 s, E_tool 32.8 → 33.8 s), because MTP makes prefill ~8% slower and prefill
+  dominates a short turn. In a cached multi-turn session MTP wins 15–18% end to end; see "Round 1: agent
+  sessions".
 - **Output equivalence at temperature 0.** ngram-simple, map-k and mod produced token-identical output to plain
   decoding on every prompt, including runs with partial accepts and checkpoint replays. ngram-cache changed A_new
   and D_prose; MTP changed 2 of 6 prompts (A_new at token 23: "A token-bucket rate limiter" vs "A thread-safe
