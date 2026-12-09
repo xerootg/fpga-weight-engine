@@ -405,7 +405,11 @@ tokens costs ~1.45 plain steps and a pass of 4 costs 2.5–3.1. The shape has th
 - **K = 2–7: each extra token costs ~0.5–0.7 of a plain step.** The CPU holds 47 of the 65 blocks (64 + MTP).
   Its IQ4_XS dot product is close to compute-bound already at K = 1 (*estimate*: the memory floor for one step is
   ~180 ms, ~9.7 GB of CPU-side weights at ~62 GB/s plus the GPU share; a step takes ~245 ms), so every extra
-  column is nearly another pass over the CPU share of the weights, at compute speed rather than memory speed. This regime is also **sensitive to other CPU load**: K = 1 slowed 3% between the two
+  column is nearly another pass over the CPU share of the weights, at compute speed rather than memory speed.
+  **Corrected (round 2, `round2.md` P1):** the IQ4_XS kernel itself is memory-bound at K = 1 (one gate matrix
+  streams at 71 GB/s on 8 threads). The gap to the byte floor comes from the UD mix's IQ3_S / IQ3_XXS / IQ2_S
+  tensors (15% of the bytes, 32–45 GB/s, ~10% of decode time) and non-matmul work. What is compute-bound is each
+  *extra* column: `vec_dot` decodes every block again per column. This regime is also **sensitive to other CPU load**: K = 1 slowed 3% between the two
   sweeps, K = 3 slowed 28%, because a memory-bound pass leaves idle cores and a compute-bound one does not.
 - **K = 8–16: flat at ~1.0–1.25 s.** Past 8 columns the per-column cost drops and the whole range costs about the
   same. The per-op profile below shows this is the CPU matmul itself: the same tensors take the same time at 8 and 16
