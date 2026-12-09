@@ -194,6 +194,46 @@ Even with the 64 newest keys always included, the previous token's best keys are
 token's. In code, consecutive tokens look at different definitions. **The scan therefore sits on the critical
 path:** layer L's query → scan → fetch → attention → layer L+1.
 
+### Sparse attention on the CPU, measured (`hashing/sparse_attn_bench.cpp`, `data/hashing/sparse_attn_bench.txt`)
+
+This is a C++ model of one full-attention layer's decode step on the real dumped K/V/Q of the last query
+(AVX2/F16C, OpenMP split-K with log-sum-exp merge, 8 threads; run under the model lock on a quiet box). Three
+kernels:
+- **A, per-head dense:** the shape of ggml's CPU decode path.
+- **B, GQA-grouped dense:** each K/V row is loaded once and used for its 6 query heads.
+- **C, sparse:** an int8 r=32 low-rank index scan, a per-head top-k by `nth_element`, the union, then
+  grouped exact attention over the union.
+
+Keys beyond the 30,488 dumped are tiled copies (timing only).
+
+| keys | A per-head dense | B grouped dense | C sparse, 5%/head (union 11%) | C split: scan / select / attend | head-output error of C |
+|---|---|---|---|---|---|
+| 8,192 | 4.8 ms | 3.7 ms | 1.7 ms | 0.9 / 0.5 / 0.4 | – (tiled) |
+| 30,488 | 31.7 ms | 13.8 ms | 6.2 ms | 3.1 / 1.4 / 1.9 | 5.8% (layer 31) |
+| 131,072 | 140.6 ms | 55.5 ms | 25.8 ms | 13.8 / 5.9 / 7.1 | – (tiled) |
+
+- **A reproduces ggml:** 4.8 ms per layer at 8k against 5.1–5.4 ms in the real profile. At 30k, 13 CPU layers ×
+  31.7 ms = 412 ms, which is the whole 410 ms gap between 3.48 and 1.43 tok/s. The benchmark is a faithful model of
+  the bottleneck.
+- More threads help A (16 threads: 23 ms vs 31.7 ms at 30k): compute-bound, as the profile said.
+- **B alone (no approximation, plain kernel restructuring) is 2.3–2.5× faster.** Per-key overhead is shared six ways
+  and each row is read once.
+- **C is 5.1–5.5× faster than A** and 2.2× faster than B. Per layer at 30k: 5% per head → 5.8% error (layer 31),
+  7.4% (layer 3), 2.5% (layer 55), 1.7% (layer 63). At 2% per head the time drops to 5.7 ms (8.5% error); at 10%
+  it is 8.8 ms (3.8% error).
+- **Next bottleneck inside C: the scan and the select, not the attention.** The scan is scalar int8→float
+  (~7 GMAC/s on 8 threads), and `nth_element` over 6 × N scores takes 1.4 ms at 30k. A VNNI int8 scan (the
+  i7-12700 has AVX-VNNI) should be ~5–10× faster. Replacing `nth_element` with a score histogram and threshold
+  (exactly what the RTL sketch below does) makes selection a single linear pass. *Estimate:* with both, C gets to
+  ~3 ms per layer at 30k and ~12 ms at 128k.
+
+What this means per token at 32k (13 CPU full-attention layers, measured 697 ms/token = 1.43 tok/s):
+- A → B: ~484 ms → **~2.1 tok/s** (*estimate*, exact math).
+- A → C as benchmarked: ~387 ms → **~2.6 tok/s** (*estimate*, ~4–6% head-output error).
+- A → C with the faster scan and select: ~350 ms → **~2.9 tok/s** (*estimate*).
+
+At 128k, attention alone would be ~1.8 s per token with A, ~0.34 s with C as benchmarked.
+
 ### Where the scan should run: numbers
 
 Per full-attention layer, per decoded token, low-rank r=32 index, 4 KV heads: 34 B × 4 × context.
@@ -323,7 +363,7 @@ The 2 GB of FPGA DDR could hold a ~1.7 G-entry filter at 1% false positives, but
 
 | rank | idea | bytes saved per token | where it should run | FPGA feasibility | what it exposes next |
 |---|---|---|---|---|---|
-| 1 | low-rank KV index plus sparse attention (CPU) | KV bytes ×0.15–0.25 *and* key visits ×0.2; at 8k, ~55 of 68 ms of attention per token; at 32k, most of the ~400 ms (see "Sparse attention on the CPU, measured") | CPU | fabric trivial, but the serial scan is 7× slower on FPGA DDR and cannot be overlapped | GQA union (×2.7), end-to-end quality (KLD, JSON) not yet measured, then weights again |
+| 1 | low-rank KV index plus sparse attention (CPU) | KV bytes ×0.15–0.25 *and* attention time ÷5 (measured kernel: 31.7 → 6.2 ms per layer at 30k); ~1.43 → ~2.6 tok/s at 32k *estimate* | CPU | fabric trivial, but the serial scan is 7× slower on FPGA DDR and cannot be overlapped | GQA union (×2.7), end-to-end quality (KLD, JSON) not yet measured, then weights again |
 | 2 | draft-only lm_head restriction (context ∪ frequent ids) | ~1.5 GB per MTP step of ~15.6 GB | CPU | – | draft acceptance; needs a test in the MTP path |
 | 3 | exact ffn_down column skip after SwiGLU | up to ~1.5 GB (half of ffn_down) *estimate* | CPU, or FPGA with a transposed layout | layout is free on the FPGA | quality vs threshold; the ffn-sparsity lab |
 | 4 | FPGA as split-K KV partner (not hashing) | ~13% of KV bytes moved off the host bus | FPGA + CPU in parallel | needs an exp/softmax unit and per-token KV writes; DDR shared with the weight slice | competes with the M1 weight slice; pointless while the CPU attention kernel is compute-bound |
@@ -336,7 +376,7 @@ The 2 GB of FPGA DDR could hold a ~1.7 G-entry filter at 1% false positives, but
 1. The lab set out to remove *bytes*. At long context it found that bytes are not the limit: the CPU attention
    kernel runs at about a tenth of its byte bound.
 2. So the first win is cutting *key visits*: sparse selection (this lab) and a GQA-grouped kernel (a plain kernel
-   fix; 2.5× in the benchmark below).
+   fix; 2.3–2.5× in the attention benchmark).
 3. Once those land, long-context decode is weight-bound again, and the milestone 1 row split is the lever.
 4. The row split is capped by the FPGA's 9 GB/s against the host's 62 GB/s.
 
