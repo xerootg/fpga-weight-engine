@@ -46,6 +46,28 @@ parts) or *estimate*.
    statistics: measured 0.53–0.83x of plain, reproduced exactly offline. And `GGML_OP_OFFLOAD_MIN_BATCH` (default
    32) decides half the copy speed: 12 is ~10% faster here, "never" is 2x slower.
 
+## Round 1 (2026-12-09) in short
+
+A review of this notebook raised ten points; each was measured again. What changed, in order of consequence:
+
+1. **The flat-verifier ceiling (~20x on edits) was sized at a 1k context.** At 32k each extra verify token costs
+   ~240 ms of CPU attention (more than a plain step at 1k); with flat weights but per-query attention the edit
+   ceiling falls to ~1.25x and MTP to ~1.4x. The K-lane design needs K-query attention (KV read once per pass), or
+   attention on the GPU, where measured T(K) at 8k is flat (226 ms → 871 ms at K = 16, as at 1k).
+2. **The K = 8–16 plateau is a different kernel**, ggml's tiled k-quant matmul, which always computes 16 columns.
+   The jump past 16 is its wide path. The threshold of 8 is ~right (crossover K ≈ 6–7).
+3. **A decode-once IQ4_XS kernel, bit-identical to stock, makes MTP 1.35–1.46x on code and tool calls**
+   (stock MTP 1.16–1.26x on an idle box). The per-column cost that remains is dominated by the UD mix's IQ3_S /
+   IQ3_XXS tensors (4.5x / 3.3x IQ4_XS's cost per byte per column): the next bottleneck.
+4. **Full-length reprints: 4.53x decode / 4.18x wall on B_edit, 3.12x / 2.98x on B_doc**, not 5.3–5.8x;
+   B_doc's output differs from plain at token 802 (an MTP near-tie).
+5. **Agent sessions with a cached prefix: MTP 1.18x end to end**, prefill included; MTP adds ~8.5% to cold
+   prefill (its head's catch-up pass over every prompt token). Short tool results prefill at only ~10–15 tok/s.
+6. **Restores are long-tail rejections**; covering them with recurrent snapshots would need ~7 GB and cost more
+   per long pass than it saves. A recurrence-only replay (keep per-token DeltaNet inputs) is the design that would.
+7. `LLAMA_SPEC_EXACT` does nothing for qwen35 (only glm5-next reads `exact_verify`); 4.7 tok/s baseline not
+   reproduced (4.45 at depth 0).
+
 ## Round 1 (2026-12-09): full-length reprints, paired and repeated
 
 The 512-token numbers above covered only the copy-heavy top of `jobqueue.py`. The reprint is 1797 tokens (B_edit)
