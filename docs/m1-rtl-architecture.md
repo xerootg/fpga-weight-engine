@@ -1,6 +1,6 @@
 # Milestone 1 RTL architecture: IQ4_XS x Q8_K dot-product pipeline
 
-Status: design, before RTL. This is step 3 of `docs/m1-design.md`. It defines the streaming pipeline that turns
+Status: RTL written and passing simulation (section 10). This is step 3 of `docs/m1-design.md`. It defines the streaming pipeline that turns
 256-bit DDR4 read beats of IQ4_XS weight rows into fp32 row results, and the exact arithmetic it must reproduce.
 
 ## 1. What the pipeline must compute
@@ -30,7 +30,7 @@ both sides start from identical integers.
 
 ### 1.2 Which reference order (assumption, stated explicitly)
 
-`docs/iq4xs-q8k-reference.md` does not exist yet. Until it does, this document fixes the reference as follows.
+`docs/iq4xs-q8k-reference.md` is the byte-level reference; this section states the same choice of order.
 
 ggml has two different summation orders for `ggml_vec_dot_iq4_xs_q8_K`, and they do not give bit-identical results:
 
@@ -271,9 +271,103 @@ If all five hold, the FPGA result equals `ggml_vec_dot_iq4_xs_q8_K` (AVX2 build)
 
 ## 9. Open points
 
-- Write `docs/iq4xs-q8k-reference.md` (or fold section 1 into it) so the reference order has one home, with the
-  portable C model.
+- Done: `docs/iq4xs-q8k-reference.md` holds the reference order; the portable C model lives in
+  `host/refgen/refgen.cpp` and is checked against the AVX2 kernel on every vector run.
+- Arm64 hosts (for example a GH200) run the NEON order and will match only to within float rounding. Milestone 1
+  targets the x86 AVX2 host only.
 - `fp32_fma` latency: if timing at 333 MHz needs more than about 12 stages, raise R to 5 or 6 (repack change only).
 - Clock crossing for activation writes: the XDMA side runs on its own clock. Plan: dual-clock BRAM ports (write on
   the XDMA clock, read on `ui_clk`) and a synchronized ping-pong select. Simulation starts single-clock.
 - The streaming DDR reader (step 2) supplies `s_axis_w`; AXI bursts must not cross 4 KiB, so 128-beat bursts.
+
+## 10. Implementation and simulation results (step 3)
+
+RTL is in `hw/rtl/`, benches and scripts in `hw/sim/`, the reference generator in `host/refgen/`.
+
+### 10.1 Changes from the plan above
+
+- **Custom `fp32_fma`, no Floating-Point Operator IP.** The pipeline does not depend on what the Vivado IP offers
+  (fused or not, subnormal flushing). `fp32_fma.sv` is a single-rounding binary32 FMA with subnormals kept and
+  IEEE signed zeros: the exact 48-bit product and the addend are aligned in a 77-bit field with a sticky bit, then
+  normalized and rounded to nearest even. NaN results are the canonical quiet NaN and raise `special` (the host
+  recomputes those rows); x86 would propagate a payload instead, which does not matter because such rows are
+  flagged.
+- **`row_reduce` uses three `fp32_fma` units, one per tree level, not one.** With `nb = 1` (K = 256) a row
+  finishes every 4 cycles and needs 7 adds, which one unit cannot issue. One unit per level is busy at most 4
+  cycles per row, so the reduction never stalls. Total: 6 `fp32_fma` (scale, 2 lane, 3 reduce).
+- **`D` is formed when the block's last word (`cidx` 3) passes decode**, not with the header. Input gaps between
+  the words of one block would otherwise let `D` and the lane sums drift apart in time. Both now have a fixed
+  latency from that word (`t0 + 2 + LAT`); the lane sums go through a `LAT - 4` register delay. `LAT` must be in
+  5..15 for R = 4 (`lane_fma` checks `LAT < 4R`).
+- **Lane values are converted int25 to fp32 before the FMA** (exact, one register stage) rather than feeding the
+  integer into the FMA's multiplier; this keeps one plain binary32 FMA for every use.
+- `result_fifo` reads asynchronously (LUTRAM, about 33 x 8 LUTs per 64 entries); a RAMB18 version with a
+  registered read is a later timing change. `act_buf` is single-clock, as planned for simulation.
+- `iq4xs_realign` is a 12-lane (3-beat) buffer of 64-bit lanes instead of a 2-beat window: simpler to get right,
+  same throughput (it accepts a beat whenever at most 8 lanes remain after this cycle's output).
+
+### 10.2 Reference vectors
+
+`host/refgen/refgen.cpp` links the fork's `libggml-cpu` and `libggml-base` (x86 build box, `GGML_NATIVE=ON`:
+AVX2, FMA, F16C). Weights are quantized with `ggml_quantize_chunk(GGML_TYPE_IQ4_XS, ...)` or are raw edge-case
+blocks; activations with `quantize_row_q8_K`. Expected values come from `ggml_vec_dot_iq4_xs_q8_K` (the
+dispatched AVX2 kernel) and `ggml_vec_dot_iq4_xs_q8_K_generic`; both symbols are exported from `libggml-cpu.so`, so
+the harness calls them directly. It also checks the portable C model of `iq4xs-q8k-reference.md` section 7 against
+the AVX2 kernel (0 mismatches in every run so far).
+
+| Job | K | Rows (padded) | Content |
+|---|---|---|---|
+| `k256` | 256 | 18 (20) | ggml-quantized gaussian weights, gaussian activations; 2 padding rows |
+| `k4096` | 4,096 | 16 (16) | same |
+| `k5120` | 5,120 | 17 (20) | same, 20 super-blocks per row |
+| `edge` | 512 | 14 (16) | activations all -127 then an all-zero super-block (`d8 = 0`); rows at the lane bound (scale -32 and +31, kvalue -127 and 113), `d = +0`, `d = -0`, smallest subnormal and largest finite fp16 `d`, random raw blocks |
+| `tiny` | 512 | 12 (12) | activations near 1e-36 and small fp16 `d`, so `D` and partial sums are subnormal |
+| `rand` | 1,024 | 61 (64) | random raw blocks: every scale and nibble pattern, both signs of `d` |
+
+`host/refgen/fmagen.c` writes `fp32_fma` vectors checked against glibc `fmaf` (correctly rounded): all 5,832
+combinations of 18 special values (zeros, subnormals, min normal, one, max, Inf, NaN), plus random cases: full
+random bits, near-exact cancellation, subnormal-heavy, products underflowing, the pipeline's own `D * L + acc`
+shape, overflow, and large exponent gaps.
+
+### 10.3 Results (XSIM 2026.1, batch, 4 GiB memory cap)
+
+- `fp32_fma`: 205,832 vectors (seed 12345) and 1,005,832 vectors (seed 777): **0 mismatches**.
+- Full pipeline, 148 rows per vector set, two vector sets (seeds 12345 and 777), input idle 0 to 80% of cycles,
+  result `tready` low 10 to 95% of cycles, and a run with an 8-entry result FIFO to exercise the credit
+  backpressure: **every row bit-identical to `ggml_vec_dot_iq4_xs_q8_K` (AVX2)**, including the padding rows,
+  `tlast` on the last row, no error flags.
+- Against the generic C kernel the same outputs differ in 93 of 148 rows (seed 12345); the largest relative
+  difference is 5.0e-6 (a few ulps). This is the expected order difference of `iq4xs-q8k-reference.md` section 6,
+  not an error: the generic kernel rounds 25 times per super-block in one serial chain, the AVX2 kernel 9 times in
+  8 lanes. Matching the generic order bit for bit would need a dependent chain of 8 rounded float adds per
+  super-block into one scalar (about 80 cycles of adder latency against 4 cycles of input, so R of about 20
+  instead of 4), and would then disagree with the x86 host instead. The bench reports the difference to the generic kernel but does not gate on it.
+- With no input gaps the pipeline accepted 4,199 beats in 4,577 cycles (91%, including job start and drain on
+  short jobs).
+
+### 10.4 Not yet verified
+
+- **Timing at 333 MHz.** No synthesis has been run yet. `fp32_fma` has three functional stages followed by
+  `LAT - 3` plain registers, so it relies on synthesis retiming (or a hand split) to meet timing; the alignment
+  shifter and the 78-bit leading-one search are the long paths. `iq4xs_realign`'s lane muxes are the other
+  candidate.
+- Resource use against section 5.
+- Clock crossing for activation writes (section 9).
+
+### 10.5 Reproducing
+
+On an x86 Linux box with the llama.cpp fork built (`build/bin/libggml-cpu.so`) and Vivado 2026.1:
+
+```
+source <Vivado install>/settings64.sh
+hw/sim/run_all.sh <llama.cpp dir> hw/sim/vectors 12345
+# or step by step:
+host/refgen/build.sh <llama.cpp dir> hw/sim/work/refgen
+hw/sim/work/refgen/refgen hw/sim/vectors 12345
+hw/sim/work/refgen/fmagen 200000 12345 > hw/sim/vectors/fma.hex
+hw/sim/run_sim.sh hw/sim/vectors all SEED=1 GAP=30 STALL=30
+FDEPTH=8 hw/sim/run_sim.sh hw/sim/vectors dot SEED=6 GAP=20 STALL=90
+```
+
+`run_sim.sh` prints `FMA PASS` / `PASS` or `FAIL` with the first mismatching rows; `+TRACE=<n>` prints internal
+block and row events.

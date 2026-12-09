@@ -389,7 +389,9 @@ Hardware notes:
 - If the FP IP has no fused FMA, a custom fp32 FMA is small: `L[m]` is a 25-bit integer, so `D * L` is an exact
   48-bit product before the single rounding.
 
-## 8. Reference vector generation (plan for step 3)
+## 8. Reference vector generation
+
+Implemented in `host/refgen/` (see `docs/m1-rtl-architecture.md` section 10). The original plan:
 
 - Generate random IQ4_XS rows (random bytes are valid IQ4_XS: every nibble and every 6-bit scale is legal; pick
   `d` from a realistic fp16 range) and random float activations, quantized with ggml's `quantize_row_q8_K`.
