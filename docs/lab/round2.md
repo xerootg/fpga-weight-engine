@@ -135,3 +135,42 @@ So the answer to P1: **yes, a different weight format makes T(3)/T(1) ≤ 1.3 on
 no new kernel: pure K-quants on 16–20 threads (Q4_K 1.21, Q6_K 1.17), or a repacked Q4_K/Q4_0 pass of exactly 4
 tokens (1.07–1.26). Not for the UD-IQ4_XS file the labs used: 60% of its bytes are IQ4_XS (steep) and only 7% are
 repackable. The pure-Q4_K requant test below checks this at model level, including quality.
+
+## Does skipping input columns turn into time on this CPU? (`tools/round2/maskgemv.c`, `data/round2/maskgemv.csv`)
+
+Round 1 (ffn-sparsity) gave byte-bound ceilings of 1.24× (21% of bytes skipped) and 1.42× (32%) and noted that the
+savings need input-channel-major weights. Round 1 (lookup) had suggested the CPU side is compute-bound, which would
+make byte savings worthless. `maskgemv` is a small AVX2 int8 GEMV (Q4_0-like 4-bit blocks with an fp32 scale, 5
+bits per weight, and Q8_0-like 8-bit blocks) in two layouts, on the real FFN shapes, with a random mask that keeps
+a fraction of the 32-wide input blocks (same mask for every output row, as input sparsity gives):
+
+- `row`: ggml's layout, each output row holds all its input blocks; skipping = jumping over blocks inside each row.
+- `col`: input-block-major, block j of every row stored together; skipping = not reading whole chunks.
+
+Median ms per matrix (400 MB working set, so DRAM-bound), gate/up shape (5120→17408); the down shape agrees:
+
+| format, layout | threads | keep 1.0 | 0.79 | 0.68 | 0.50 | 0.25 |
+|---|---|---|---|---|---|---|
+| 4-bit, col | 8 | 0.85 | 0.66 (78%) | 0.60 (71%) | 0.46 (54%) | 0.39 (46%) |
+| 4-bit, col | 16 | 0.91 | 0.75 (82%) | 0.64 (71%) | 0.48 (53%) | 0.24 (26%) |
+| 4-bit, row | 16 | 0.89 | 0.84 (94%) | 0.81 (91%) | 0.81 (91%) | 0.81 (92%) |
+| 8-bit, col | 16 | 1.46 | 1.15 (79%) | 0.99 (68%) | 0.73 (50%) | 0.33 (23%) |
+| 8-bit, row | 16 | 1.46 | 1.43 (98%) | 1.45 (99%) | 1.46 (100%) | 1.36 (93%) |
+
+Findings:
+
+1. **With the input-major layout, the byte saving turns into time almost one for one** (8-bit: exactly; 4-bit:
+   within a few percent, the simple 4-bit kernel runs at ~60 GB/s instead of ~70). Keeping 79% of the blocks takes
+   78–82% of the time. Together with P1 (every ggml format is memory-bound at K = 1), the ffn-sparsity ceilings
+   of 1.24× and 1.42× for the FFN-and-attention matmuls stand as K = 1 ceilings on this CPU, if the weights are
+   stored input-major. *Correction to `lookup.md`'s "compute-bound at K = 1" reasoning, which `ffn-sparsity.md`
+   was asked to check.*
+2. **In ggml's row layout, skipping blocks saves nothing** (91–100% of the time at any keep). A 20- or 36-byte
+   block is smaller than a 64-byte cache line, and the hardware prefetcher streams whole rows anyway. This
+   confirms round 1's layout caveat with a measurement: the stock CPU path cannot collect input sparsity at all.
+3. Not measured here: the cost of choosing the kept set (a top-k over 5120 or 17408 values per token and layer,
+   microseconds), a real IQ4_XS kernel in input-major layout (P1 says IQ4_XS is memory-bound at K = 1, so it
+   should behave like the 4-bit row above), and the quality of IQ4_XS blocks laid along the output axis (see the
+   requantization item under "Not done").
+4. Together with P3: these savings exist for K = 1 passes only. In a K ≥ 4 verify pass the union is the whole
+   matrix, so the input-major layout then reads everything, and the speed it then needs is P1's per-column cost.
