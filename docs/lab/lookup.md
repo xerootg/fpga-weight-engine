@@ -26,7 +26,9 @@ parts) or *estimate*.
    **Corrected (round 1):** those runs stopped at 512 tokens, inside the first 28% of the file, before any
    edit site. Run to the end of the file (3 alternating repeats each, idle box), the same config gives
    **4.53x decode / 4.18x wall on B_edit and 3.12x / 2.96x on B_doc**, not 5.3–5.8x. See "Round 1" below.
-4. **The reason the gains are not larger is the cost of verifying K tokens, not the drafts.** On this box a pass
+4. **Round 1 update:** a 60-line decode-once IQ4_XS kernel (bit-identical results) makes MTP **1.35–1.46x** on
+   code and tool calls (from 1.16–1.26x stock on an idle box). See "Round 1: the decode-once kernel".
+   **The reason the gains are not larger is the cost of verifying K tokens, not the drafts.** On this box a pass
    over 2 tokens costs 1.45 plain steps and 3 tokens 2–2.4, because the CPU's share of the weights is compute-bound
    per extra token (profiled: the CPU matmuls are all of the growth, at ~0.3 T int8 MAC/s even in their best
    regime). That is also why MTP (85–100% acceptance on code) is a wash here (±10%, +18% on tool calls).
@@ -221,6 +223,60 @@ ms per matrix (unpinned, two repeats; pinned to one thread per P-core gives the 
 Scaled to the CPU's share of the model (~9.7 GB, 205 such matrices), *estimate*: an extra column costs ~20–35 ms
 instead of ~155 ms (vec_dot) or a fixed ~720 ms (tiled, padded to 16). That would put T(3), MTP's pass, near
 ~290 ms instead of 528 ms. The next section puts the kernel into ggml and measures it.
+
+### Round 1: the decode-once kernel inside ggml (`GGML_KCOL`), and MTP with it
+
+The `decode_once` kernel went into a private copy of the fork's CPU backend (`kcol/kcol_patch.py`,
+`kcol/kcol_patch2.py`; built CUDA-off as `libggml-cpu.so` only and loaded with `LD_LIBRARY_PATH`, the shared tree
+untouched). It hooks `ggml_compute_forward_mul_mat_one_chunk`: for IQ4_XS weights and 2..N columns
+(`GGML_KCOL=N`) each thread's rows are dotted into all columns in groups of up to 8. The arithmetic and the
+float summation order per column are exactly those of `ggml_vec_dot_iq4_xs_q8_K` (int32 per-block sums, one
+`fma` per block, same horizontal sum), so **results are bit-identical to the stock K < 8 path**. Other weight
+types (37% of the CPU-side bytes in this UD mix: IQ3_S, Q4_K, IQ3_XXS, ...) still run vec_dot per column.
+
+T(K), CPU matmuls only (offload off), depth 1024, two interleaved repeats (`pp_kcol.csv`; `libonly` = the private
+library without the env var, to check the build itself changes nothing):
+
+| K | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|---|
+| stock | 227–232 | 376–377 | 524–529 | 679–686 | 985–988 | 1005–1010 | 1036–1039 | 1058–1075 |
+| libonly | 221–229 | 378–379 | 527–538 | 682–692 | 992–1000 | 1016–1059 | 1021–1069 | 1069–1088 |
+| `GGML_KCOL=16` | 224–226 | **334–338** | **447–448** | **564–571** | **799–807** | 1059–1063 | 1555–1570 | 2043–2055 |
+| stock, depth 8192 | 266 | 444 | 617 | 796 | – | 1273 | – | 1562 |
+| `GGML_KCOL=16`, depth 8192 | 268 | 408 | 551 | 696 | – | 1299 | – | 2548 |
+
+- **K = 2–6 passes are 11–19% cheaper**; the extra column costs ~110 ms instead of ~150 ms. That is less than the
+  3x the microbenchmark promised, for a measurable reason: only the IQ4_XS tensors (63% of CPU bytes) use the
+  new kernel. If the IQ4_XS part of the per-column cost dropped 3x, the saved ~40 ms says it was ~55–60 ms of the
+  ~150 ms; the other ~90–95 ms per column is the IQ3_S / IQ3_XXS / IQ2 / K-quant tensors, whose vec_dots (grid
+  gathers for the IQ3/IQ2 types) are slower per byte. **The next bottleneck for short passes is the low-bit IQ
+  tensors of the "UD" mix**, not IQ4_XS.
+- From 8 columns the tiled kernel is better (K = 16: 1.06 s against 2.05 s), so the right setting is
+  `GGML_KCOL=7`: decode-once below 8, tiled from 8.
+
+Server, 512 greedy tokens, one lock hold, idle box (`results.csv` rows `k_*`):
+
+| prompt | plain | MTP n2 (stock) | MTP n2 + KCOL | MTP n3 + KCOL | output |
+|---|---|---|---|---|---|
+| A_new | 4.22 | 4.89 (1.16x) | **5.69 (1.35x)** | 5.74 (1.36x) | KCOL = stock MTP (md5); n3 differs (near-tie) |
+| C_tests | 4.07 | 5.13 (1.26x) | **5.95 (1.46x)** | 6.09 (1.50x) | all identical to plain |
+| D_prose | 4.20 | 4.05 (0.96x) | 4.72 (1.12x) | 4.16 (0.99x) | MTP differs from plain (known near-tie) |
+| E_shell | 4.35 | 5.22 (1.20x) | **6.27 (1.44x)** | 5.49 (1.26x) | identical |
+| E_tool | 4.13 | 4.85 (1.18x) | 5.69 (1.38x) | **6.12 (1.48x)** | identical |
+
+- **MTP goes from 1.16–1.26x to 1.35–1.46x on code and tool calls** with a bit-identical kernel. Outputs match
+  stock MTP exactly (same md5 on every prompt), so the gain is free of quality questions beyond the ones MTP
+  already has. End to end with a cold 2.2k prefill: E_tool 32.7 → 27.9 s (1.17x), E_shell 17.8 → 16.8 s.
+- n3 helps where acceptance is high (C_tests, E_tool) and hurts prose; with T(4)/T(3) now 1.26 instead of
+  1.30, the third draft token pays only above ~80% acceptance.
+- (Stock MTP here, 1.16–1.26x, is better than the "wash" of the earlier runs: those ran next to other labs' CPU
+  jobs, and the K = 2–4 regime is the most load-sensitive one, see Result 1.)
+
+What this means for the bottleneck chain: on this CPU the cost of a K-token pass is set by the per-column
+arithmetic of whichever quant types sit on the CPU. Decoding once per weight fixes IQ4_XS; the low-bit IQ types
+need the same treatment (decode the grid entries once, dot K columns), or a quant mix without them on the CPU side.
+For an FPGA weight engine the lesson carries over directly: the decode stage should run once per weight and fan
+out to K MAC lanes, and the expensive decoders (grid lookups) are the ones that most need it.
 
 ### Round 1: verification cost at agent context lengths (depth sweep)
 
