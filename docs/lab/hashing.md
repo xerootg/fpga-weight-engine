@@ -47,6 +47,13 @@ Everything below is measured unless marked *estimate*.
    - Restricting the draft's lm_head to tokens seen in the context plus the first 32k ids reads 13% of the rows
      and keeps top-1 97% of the time, with no index at all.
    - With 2 MTP drafts per step that saves ~1.5 GB of the ~15.6 GB read per step (*estimate*).
+   - **Caveats (round 1 review, not re-measured):** the 97% was measured on the target's final hidden states at
+     256 teacher-forced prompt positions, not on MTP-head outputs or generated text, and special tokens were
+     excluded although agent turns emit them (`<tool_call>`, `<|im_end|>`). On this box the draft step is not
+     what limits MTP: the lookup lab's round 1 shows a 3-token MTP step is bound by the CPU's per-column matmul
+     work, and with decode-once kernels MTP reaches 1.75–2.1x without touching the draft head. The restriction
+     was not implemented; its speed gain here is unproven and probably small (the 834 MiB lm_head is on the GPU
+     side of the split at -ngl 18 only if `output.weight` is offloaded).
 6. **The pattern behind all of this:** the FPGA helps only with work that can run *alongside* the CPU inside one
    operation (row split of weights, or a split-K share of attention). A serial lookup in front of the next
    operation must be fast, and the FPGA's memory is the slowest in the box.

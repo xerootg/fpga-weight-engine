@@ -380,7 +380,7 @@ Server, 512 greedy tokens (rows `k2_*`; plain from the `k_plain` run of the same
   fires on accidental matches and sends 7–49-token passes, which still cost ~1 s (tiled or PCIe) against ~0.34 s
   for an MTP pass. The chain should only send long drafts when the n-gram is confident (the gate in Result 4), or
   pass long drafts through the decode-once path in groups of 8 (T(16) would be ~2x T(8), not a flat 1 s).
-- **What is left per extra column** (~55 ms): the IQ4_XS decode-once arithmetic (~25 ms), the types still on
+- **What is left per extra column** (~55 ms; split is an *estimate* from the per-type profile): the IQ4_XS decode-once arithmetic (~25 ms), the types still on
   vec_dot (Q4_K, IQ2_S, IQ2_XS, Q3_K, Q5_K, ~15 ms), the DeltaNet recurrence, attention and the GPU's 18 layers.
   The next steps are the remaining types and a better inner loop (e.g. 2 rows x K columns per weight load so the
   activation loads are shared too).

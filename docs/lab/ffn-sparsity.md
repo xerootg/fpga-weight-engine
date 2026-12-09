@@ -13,6 +13,12 @@ Short answer, measured below:
   costs. In free generation on the owner's tool-call and file-edit prompts, spread-out skipping of up to 41% of the
   bytes kept the tool call and the edited code identical to the dense run; concentrating skipping on `ffn_down`
   alone (keep 25% or 15%) was the first thing to change an edit decision.
+  **Corrected (round 1 review, no new runs):** at 41% (0.3 : 0.6 : 0.6) the tool turn is *not* identical: its
+  preamble diverges at token 7 (99 tokens vs 90, `g10_tool_gen.csv` identical = 0); only the embedded JSON call
+  matched. The 160-token edit check holds one edit decision (token 151), so "edited code identical" tests one
+  decision. Only 0.4 : 0.7 : 0.7 (32%) kept both outputs whole. Two prompts cannot support a quality claim for
+  either point; the 20+-turn exact-match / JSON-validity set and full-length B_edit at both points were not run
+  in round 1.
 - **Post-hoc skipping of `ffn_down` columns** (zero the smallest half of `a = silu(gate)*up`) costs KLD 0.004 to
   0.015; keeping 35% costs 0.015 to 0.047. Once x is sparsified, a-sparsity on top costs almost nothing extra.
 - **Predicting the active set before reading the weights (Deja Vu style) does not work in this model.** Temporal
@@ -324,7 +330,8 @@ Pushing further until something changes (`g10_*`):
 - The file edit diverges at token 151, exactly where the dense run inserts the requested `priority` column; the
   sparse run keeps copying the original file instead. Copying survives sparsity; the decision tokens are what move.
 - Spreading the same or more skipping over all three inputs (0.4 : 0.7 : 0.7 and 0.3 : 0.6 : 0.6) kept both agent
-  outputs identical at 32% and 41% of per-token bytes skipped. That matches the teacher-forced frontier: thin and
+  outputs identical at 32% and 41% of per-token bytes skipped. **Corrected (round 1):** at 41% the tool
+  preamble diverges at token 7 (table above); the call itself matched. Identical outputs hold at 32% only. That matches the teacher-forced frontier: thin and
   wide beats deep and narrow. Two prompts are not a quality claim; the next check is a larger set of agent turns
   with exact-match and JSON-validity counts, and KLD for the 41% point.
 
