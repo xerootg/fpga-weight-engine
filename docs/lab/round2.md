@@ -77,3 +77,61 @@ Findings:
 
 What would change this: a model whose active set is stable across tokens (ReLU-fied and fine-tuned models report
 more reuse), or verify passes with K ≤ 2, where the union still saves a third of the down-projection bytes.
+
+## P1: what one more verified token costs, per quant type and kernel path (`tools/tk/tk_bench.cpp`, `data/round2/tk*.csv`)
+
+Round 1 measured T(K) only for the IQ4_XS file on 8 threads and concluded that "the CPU per-column cost is the
+bottleneck". `tk_bench` times one ggml CPU `MUL_MAT` on the real FFN shapes (5120→17408 for gate/up, 17408→5120
+for down) for n = 1..16 activation columns, through ggml's own CPU backend, with the weight either in the plain CPU
+buffer or in the CPU "repack" buffer. Each pass runs enough copies of the matrix to exceed 400 MB, so every pass
+streams from DRAM like real decode; median of 7. Whole box under the lock, load average 2.3–2.6 (system daemons).
+
+T(n)/T(1) for the gate/up shape (the down shape agrees within ±0.1 except where noted); T(1) in ms and the DRAM
+rate it implies:
+
+| type, path | threads | T(1) ms | GB/s | n=2 | 3 | 4 | 5 | 6 | 8 | 16 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| IQ4_XS | 8 | 0.665 | 71 | 1.41 | 1.92 | 2.46 | 3.02 | 3.56 | 5.67 | 5.58 |
+| IQ4_XS | 16 | 0.680 | 70 | 1.14 | 1.58 | 1.96 | 2.41 | 2.84 | 4.71 | 5.84 |
+| IQ4_XS | 20 | 0.679 | 70 | 1.10 | 1.48 | 1.95 | 2.33 | 2.85 | 4.16 | 4.09 |
+| Q4_K | 8 | 0.740 | 68 | 1.20 | 1.42 | 1.70 | 2.00 | 2.33 | 4.05 | 4.68 |
+| Q4_K | 20 | 0.718 | 70 | 1.05 | 1.21 | 1.41 | 1.65 | 1.92 | 3.43 | 3.57 |
+| Q4_K, repack | 8 | 0.826 | 61 | 1.52 | 1.86 | **1.21** | 1.73 | 2.07 | 2.21 | 2.69 |
+| Q4_K, repack | 20 | 0.742 | 68 | 1.30 | 1.63 | **1.26** | 1.69 | 1.96 | 2.06 | 3.33 |
+| Q6_K | 8 | 1.121 | 65 | 1.08 | 1.28 | 1.48 | 1.71 | 1.96 | 3.56 | 3.94 |
+| Q6_K | 20 | 1.063 | 69 | 1.04 | 1.17 | 1.31 | 1.46 | 1.71 | 3.16 | 3.20 |
+| Q4_0 | 8 | 0.706 | 71 | **1.09** | 2.24 | 1.58 | 2.68 | 2.27 | 2.98 | 6.31 |
+| Q4_0, repack | 8 | 0.707 | 71 | 1.55 | 1.94 | **1.17** | 1.69 | 2.07 | 2.34 | 3.44 |
+| Q4_0, repack | 20 | 0.727 | 69 | 1.34 | 1.67 | **1.07** | 1.45 | 1.78 | 1.93 | 3.20 |
+| IQ4_NL, repack | 20 | 0.721 | 70 | 1.35 | 1.68 | **1.12** | 1.46 | 1.79 | 1.97 | 3.24 |
+| Q8_0 | 8 | 1.338 | 71 | **0.98** | 2.00 | **1.19** | 2.06 | **1.24** | 1.42 | 2.86 |
+
+Findings:
+
+1. **At K = 1 every format is memory-bound, at 65–72 GB/s.** Q8_0 takes twice as long as the 4-bit types because
+   it has twice the bytes. Round 1's "the K = 1 dot is already close to compute-bound (245 ms against a ~180 ms
+   floor)" does not hold for the IQ4_XS kernel itself: one IQ4_XS gate matrix streams at 71 GB/s on 8 threads.
+   The model-level gap has other causes (the slower UD-mix kernels, see the tk2 table below, plus everything
+   that is not a weight matmul). *Correction to `lookup.md`.*
+2. **IQ4_XS is the steepest format for extra columns.** Each extra column costs 0.32 ms on 8 threads (49% of
+   T(1)), because the `vec_dot` path re-decodes every block (a 16-entry non-linear table lookup per weight) for
+   every column. This one matrix reproduces the model-level round-1 curve almost exactly (T(2)/T(1) 1.41 vs 1.44,
+   T(3) 1.92 vs 1.96, T(4) 2.46 vs 2.48): **the model's T(K) is the IQ4_XS `vec_dot` per-column cost.**
+3. **More threads help K > 1, not K = 1.** On 16 or 20 threads (hyperthreads and E-cores), IQ4_XS extra columns
+   cost 0.22 ms (32%): T(3)/T(1) falls from 1.92 to 1.48–1.58. Extra columns are compute-bound; the first is not.
+   That is exactly the regime where SMT and E-cores add throughput.
+4. **K-quants are much flatter even without repacking:** Q4_K T(3)/T(1) = 1.42 (8 threads) and 1.21 (20 threads);
+   Q6_K 1.28 and 1.17. Their decode (shift and mask with 6-bit scales) is cheaper than IQ4_XS's table lookup.
+5. **The repack GEMM is nearly flat at n = 4 (1.07–1.26), but worse than plain at n = 2–3.** It processes 4
+   activation columns per weight load, so odd counts and n < 4 fall back to a slower path. A verify pass of
+   exactly 4 tokens (MTP with 3 drafts, or a padded pass) on repacked Q4_0/Q4_K/IQ4_NL costs ~1.1–1.25 plain
+   steps.
+6. **Q4_0, IQ4_NL and Q8_0 without repacking have an even/odd pattern** (llamafile sgemm takes even column
+   counts): n = 2 costs 0.98–1.14× T(1), n = 3 costs ~2×. Padding a 3-token pass to 4 would be free.
+7. **The fork's tiled path (n ≥ 8, IQ4_XS and k-quants) is flat from 8 to 16 but starts high:** IQ4_XS
+   T(8) = 4.1–5.7× T(1), about what `vec_dot` would cost at n = 8. It amortises decoding only beyond ~12 columns.
+
+So the answer to P1: **yes, a different weight format makes T(3)/T(1) ≤ 1.3 on this CPU today**, with no FPGA and
+no new kernel: pure K-quants on 16–20 threads (Q4_K 1.21, Q6_K 1.17), or a repacked Q4_K/Q4_0 pass of exactly 4
+tokens (1.07–1.26). Not for the UD-IQ4_XS file the labs used: 60% of its bytes are IQ4_XS (steep) and only 7% are
+repackable. The pure-Q4_K requant test below checks this at model level, including quality.
