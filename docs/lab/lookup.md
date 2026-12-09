@@ -136,13 +136,32 @@ tokens costs ~1.45 plain steps and a pass of 4 costs 2.5–3.1. The shape has th
   column is nearly another pass over the CPU share of the weights, at compute speed rather than memory speed. This regime is also **sensitive to other CPU load**: K = 1 slowed 3% between the two
   sweeps, K = 3 slowed 28%, because a memory-bound pass leaves idle cores and a compute-bound one does not.
 - **K = 8–16: flat at ~1.0–1.25 s.** Past 8 columns the per-column cost drops and the whole range costs about the
-  same. Candidate causes: the generic CPU matmul works in 16-row × 16-column tiles, and the CUDA side switches from
-  its vector kernel to the matrix kernel above 8 columns (`MMVQ_MAX_BATCH_SIZE`). PROFILE_PLACEHOLDER
+  same. The per-op profile below shows this is the CPU matmul itself: the same tensors take the same time at 8 and 16
+  columns. The cause inside the generic kernel (16 × 16 tiles, no K-quant/IQ path in llamafile's sgemm) was not
+  pinned down.
 - **K ≥ 32: ~1.15–1.25 s, cheaper than K = 20–31.** ggml's CUDA backend takes over CPU-resident matmuls for
   batches ≥ `GGML_OP_OFFLOAD_MIN_BATCH` (default 32) and streams those weights to the GPU over PCIe. With the
   threshold forced to 2 (`pp_offload.csv`) every pass of 2–64 tokens costs 1.12–1.25 s (96: 1.32 s, 128: 1.41 s):
   **PCIe streaming is a flat-cost K-verifier already in the box**, at ~8.7 GB/s effective for the ~9.7 GB CPU
   share, i.e. ~4.6 plain steps per pass regardless of K. It beats the CPU for K ≥ ~8 and is worse below.
+
+Where the time goes inside one pass (`GGML_CPU_NODE_PROFILE`, thread-0 wall time per CPU graph node, at depth 0
+under the same background load; `prof_cpu_by_op.csv`):
+
+| K | pass (bench) | CPU matmuls | per extra column | CPU other ops | GPU + transfers + sync |
+|---|---|---|---|---|---|
+| 1 | 244 ms | 183 ms | – | 25 ms | 36 ms |
+| 2 | 380 ms | 302 ms | 119 ms | 29 ms | 49 ms |
+| 4 | 737 ms | 612 ms | 143 ms | 35 ms | 89 ms |
+| 8 | 1156 ms | 995 ms | 116 ms | 53 ms | 108 ms |
+| 16 | 1199 ms | 1019 ms | 56 ms | 73 ms | 107 ms |
+
+The CPU matmuls are 75–85% of every pass and all of the growth. The three FFN matrices alone go from 130 ms (K = 1)
+to 720 ms (K = 16). A CPU matmul pass at K = 16 does ~20 G MACs per column in 64 ms per column: ~0.3 T int8
+MAC/s, far below what 8 cores with AVX-VNNI can issue (*estimate* ~2 T MAC/s). The non-matmul CPU work (DeltaNet
+recurrence, norms, copies) grows from 25 to 73 ms (GATED_DELTA_NET 2.3 → 21 ms, linear in K), i.e. ~3 ms per extra
+token, ~1.3% of a plain step: smaller than the 8% assumed in the `flat+8%` model, which is therefore pessimistic
+for the CPU part (it also covers GPU-side attention and the output layer).
 
 A local env-gated CPU kernel experiment in the tree (`GGML_G53C_DENSE=1`, AVX-VNNI row dots for ≤ 8 columns) did not
 change the shape (K = 2: 382 ms, 4: 682, 8: 1197; `pp_dense.csv`): it still runs the dequantize + dot once per
@@ -201,13 +220,28 @@ What the logs show:
   acceptance 84%, output identical), ngram-simple 3.31 / 3.48 (65 tokens drafted, 3 accepted: slower).
 - **Output equivalence at temperature 0.** ngram-simple, map-k and mod produced token-identical output to plain
   decoding on every prompt, including runs with partial accepts and checkpoint replays. ngram-cache changed A_new
-  and D_prose, MTP changed 2 of 6 prompts
-  (A_new at token 23: "A token-bucket rate limiter" vs "A thread-safe token-bucket rate limiter"; D_prose at token
-  144: "occurs is critical" vs "happens is crucial"). Both are near-ties flipped by different arithmetic in a
-  multi-token pass (batched kernels sum in a different order). Speculative decoding is lossless only up to the
-  target's batch invariance: ngram-cache and MTP put short multi-token passes everywhere, including on near-ties,
-  while ngram-simple/map-k/mod only batch on copied text, where the model is never close to a tie. (The fork has an "exact speculation" mode, `LLAMA_SPEC_EXACT`, not
+  and D_prose; MTP changed 2 of 6 prompts (A_new at token 23: "A token-bucket rate limiter" vs "A thread-safe
+  token-bucket rate limiter"; D_prose at token 144: "occurs is critical" vs "happens is crucial"). These are
+  near-ties flipped by different arithmetic in a multi-token pass (batched kernels sum in a different order).
+  Speculative decoding is lossless only up to the target's batch invariance: ngram-cache and MTP put short
+  multi-token passes everywhere, including on near-ties, while ngram-simple/map-k/mod only batch on copied text,
+  where the model is never close to a tie. (The fork has an "exact speculation" mode, `LLAMA_SPEC_EXACT`, not
   tested here.)
+
+### Chaining n-gram and MTP (`--spec-type ngram-simple,draft-mtp --spec-draft-n-max 2`)
+
+| prompt | plain | MTP alone | ngram-simple alone | chain | chain tok/pass | how the chain split the work |
+|---|---|---|---|---|---|---|
+| A_new | 4.20 | 4.03 | 3.58 | **4.48** | 2.68 | MTP only |
+| B_edit | 3.92 | 4.34 | 14.87 | **17.40** | 15.06 | 13 n-gram drafts (36 tokens accepted per draft), MTP for the rest |
+| C_tests | 3.75 | 4.24 | 3.30 | **4.57** | 2.91 | MTP, plus 2 n-gram drafts |
+| D_prose | 3.94 | 3.40 | 3.49 | 3.73 | 2.25 | MTP only (62% acceptance) |
+
+(tok/s; separate runs, so ±10% load noise between columns.) The chain is the best or equal-best config on every
+prompt except prose: n-gram takes the reprinted blocks, MTP fills in the written tokens between them (B_edit went
+from 67 passes with ngram-simple alone to 34), and having a model drafter in the list switches on the per-token
+recurrent snapshots, so short partial accepts no longer need a checkpoint replay. Output matched plain decoding on
+B_edit and C_tests; A_new and D_prose show the same MTP near-tie flips as MTP alone.
 
 ### The PCIe offload threshold decides half of the copy speed
 
