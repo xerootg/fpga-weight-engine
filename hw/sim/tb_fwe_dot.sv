@@ -10,7 +10,7 @@ module tb_fwe_dot #(
     parameter int FDEPTH = 512  // result FIFO depth; small values exercise the credit backpressure
 );
   localparam int R = 4;
-  localparam int LAT = 10;
+  localparam int LAT = 13;
 
   logic clk = 0, rst = 1;
   always #1 clk = ~clk;
@@ -35,7 +35,7 @@ module tb_fwe_dot #(
   int    gap_pct = 30, stall_pct = 30;
   int    seed = 1;
   int    max_jobs = 1000;
-  int    total_rows = 0, total_bad = 0, total_jobs = 0, flag_errors = 0;
+  int    total_rows = 0, total_real_rows = 0, total_bad = 0, total_jobs = 0, flag_errors = 0, extra_rows = 0;
   real   max_abs_err_cpu = 0.0, max_abs_err_gen = 0.0, max_rel_err_gen = 0.0;
   longint cycles_total = 0, beats_total = 0;
 
@@ -134,6 +134,7 @@ module tb_fwe_dot #(
     $fclose(fd);
     total_bad += bad;
     total_rows += rows_padded;
+    total_real_rows += rows_real;
     $display("  %s: rows=%0d mismatches=%0d", name, rows_padded, bad);
   endtask
 
@@ -170,6 +171,27 @@ module tb_fwe_dot #(
       join
       cycles_total += ($time - t0) / 2;
       beats_total += beats;
+      // No result may follow the job's last row: hold tready high well past the pipeline latency.
+      begin
+        int extra;
+        extra = 0;
+        @(negedge clk);
+        m_axis_res_tready = 1;
+        repeat (400) begin
+          #0.1;
+          if (m_axis_res_tvalid) begin
+            extra++;
+            if (extra <= 3) $display("  %s: extra result %08x after the last row", name, m_axis_res_tdata);
+          end
+          @(negedge clk);
+        end
+        m_axis_res_tready = 0;
+        if (extra != 0) begin
+          $display("  %s: %0d extra result(s)", name, extra);
+          extra_rows += extra;
+          flag_errors++;
+        end
+      end
       repeat (3) @(posedge clk);
       if (busy || err_special || err_align || err_internal) begin
         $display("  %s: flags busy=%0d err_special=%0d err_align=%0d err_internal=%0d", name, busy,
@@ -180,7 +202,8 @@ module tb_fwe_dot #(
     end
     $fclose(fj);
 
-    $display("SUMMARY jobs=%0d rows=%0d mismatches=%0d flag_errors=%0d", total_jobs, total_rows, total_bad,
+    $display("SUMMARY jobs=%0d rows=%0d (real %0d, padding %0d) mismatches=%0d extra_rows=%0d flag_errors=%0d",
+             total_jobs, total_rows, total_real_rows, total_rows - total_real_rows, total_bad, extra_rows,
              flag_errors);
     $display("SUMMARY max_abs_err_vs_cpu=%g max_abs_diff_vs_generic=%g max_rel_diff_vs_generic=%g",
              max_abs_err_cpu, max_abs_err_gen, max_rel_err_gen);

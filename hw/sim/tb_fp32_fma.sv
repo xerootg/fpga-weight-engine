@@ -2,8 +2,9 @@
 // Unit bench: fp32_fma against correctly rounded fmaf vectors (host/refgen/fmagen.c).
 // Plusargs: +VEC=<file>  (lines: a b c y, hex)
 `timescale 1ns / 1ps
-module tb_fp32_fma;
-  localparam int LAT = 10;
+module tb_fp32_fma #(
+    parameter int LAT = 13
+);
   logic clk = 0, rst = 1;
   always #1 clk = ~clk;
 
