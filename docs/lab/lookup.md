@@ -1,0 +1,248 @@
+# Lab: doing less via repeated text (n-gram / lookup drafting)
+
+Question: code authoring repeats a lot of text (identifiers, edited copies of a pasted file, tool-call arguments).
+Speculative decoding with an n-gram "draft" copied from the context costs no extra model. How much does it buy on
+this box, for which kinds of prompts, why, and what would it buy if the target model could verify K tokens for the
+price of one (weights read once, K activation vectors), which is what an FPGA weight engine can do?
+
+Code and raw data: `docs/lab/data/lookup/`. Everything is measured unless marked *model* (computed from measured
+parts) or *estimate*.
+
+DRAFT — results below are being filled in as runs finish.
+
+## Short answer
+
+(filled in at the end)
+
+## Setup
+
+- Model: Qwen3.8-27B UD-IQ4_XS (`qwen35` arch: Gated DeltaNet linear attention in 3 of 4 blocks, full attention
+  every 4th block, one MTP block). llama.cpp fork at commit `74dba4ded` (uncommitted local kernel experiments in
+  the tree are env-gated and were off unless stated).
+- Box: i7-12700 (8 P-cores used, `-t 8`), DDR5 dual channel, RTX 3050 6 GB. `-ngl 18 -fa on -ctk q8_0 -ctv q8_0
+  -c 8192 -np 1` for every server run, so plain decode, MTP and n-gram runs share one layout (MTP needs the VRAM
+  that `-ngl 22` would use).
+- Greedy decoding (`temperature 0, top_k 1`), 512 generated tokens per prompt, `cache_prompt false`.
+- The box was shared with two other labs during this work. Their CPU jobs (two single-thread Python processes at
+  100%) slowed plain decode by up to ~15% in some runs. Every run logs the load (`logs/*.load`); comparisons
+  below say when they are within one run (same load) or across runs.
+
+### Prompt suite (`prompts/`)
+
+| id | kind | what the model has to write |
+|---|---|---|
+| A_new | new code from a spec | Rust token-bucket rate limiter with docs and tests |
+| B_edit | edit a pasted 214-line Python file | add a `priority` column through the file, output the whole file |
+| B_doc | edit a pasted file | add one-line docstrings, output the whole file |
+| C_tests | repeat-heavy | pytest file for the pasted module, one test per behaviour |
+| C_boiler | repeat-heavy | C stack VM: 32-opcode enum, name table, switch with one case per opcode |
+| D_prose | prose | 500-word explanation, no code |
+| E_tool | agent tool call | after a `read_file` tool result, emit `edit_file` calls (arguments copy the file) |
+| E_shell | agent tool call | after a `read_file` tool result, emit a `run_shell` call and an explanation |
+
+`jobqueue.py` (the pasted file) was written for this lab.
+
+## What the fork offers (read from `common/speculative.cpp`, `common/ngram-*.cpp`, server)
+
+`--spec-type` takes a comma list; the list is a **priority chain**: n-gram types are tried first, in the order
+simple, map-k, map-k4v, mod, cache, then model drafters (MTP etc.). The first that returns a draft wins that step,
+so `ngram-simple,draft-mtp` means "copy if the context offers a copy, else ask MTP".
+
+| type | how it drafts | default |
+|---|---|---|
+| `ngram-simple` | most recent earlier occurrence of the last n tokens; draft the m that followed (needs ≥ n of them) | n 12, m 48 |
+| `ngram-map-k` | same match, but the draft for a key is capped at what was accepted the last time this key drafted | n 12, m 48 |
+| `ngram-map-k4v` | keeps up to 4 different continuations per key, drafts the dominant one only if it has ≥ 2/3 of the hits | n 12, m 48, min hits 1 |
+| `ngram-mod` | hash table n-gram → next token (4M entries, shared), chained up to n_max; no draft if the chain is shorter than n_min | n_match 24, n_min 48, n_max 64 |
+| `ngram-cache` | the old `lookup` example: 1–4-gram counts from the context, optional static (`-lcs`) and dynamic (`-lcd`) files, chained to 8 tokens with count/percentage thresholds | 8 tokens |
+
+The standalone `llama-lookup*` tools are not built in this tree; the server types cover the same algorithms
+(`ngram-cache` is the `llama-lookup` algorithm).
+
+Two details in the server matter a lot on this model:
+
+1. **Rollback on a hybrid model.** DeltaNet layers keep a recurrent state, which cannot be "un-decoded". The fork
+   keeps `n_rs_seq` per-position recurrent snapshots so a partly rejected draft can roll back cheaply, but only
+   when a *model* drafter (MTP, EAGLE3, DFlash) is in the list: `need_n_rs_seq()` returns `draft.n_max` for those
+   and 0 for n-gram types. With n-gram drafting alone, every partly rejected draft takes the other path: restore a
+   full checkpoint of the sequence state, then re-decode the accepted tokens in one more pass ("replay"). A replay
+   costs one extra target pass; it also yields one extra token, so it is not a total loss.
+2. **`ngram-cache` barely learns from generated text.** Each draft call adds only n-grams lying wholly inside the
+   newly appended chunk (`common_ngram_cache_update(..., tokens_new, tokens_new.size())` on the chunk alone). Chunks
+   are 1 to a few tokens, so 2- to 4-grams from the output almost never enter the cache; it drafts from the prompt.
+   The simulator models both the real behaviour and a fixed variant (`cache_fixed`).
+
+## Method
+
+- `bench.sh`: start `llama-server` with a config, run the suite through `client.py` (one JSON per prompt with
+  `return_tokens`), stop the server. `LLAMA_TRACE=1 -lv 4` logs every verification step (`accepted a/k`, and
+  `(restore checkpoint)` when a replay follows). `parse_log.py` turns that into passes and tokens per pass.
+- `sim.py`: at temperature 0 the output is fixed, so a drafter's acceptance at every step is determined by the
+  baseline token stream: accepted = longest common prefix of its draft and the real continuation. The simulator
+  replays the drafters (ngram-simple, map-k, mod, cache, a longest-suffix drafter) on the baseline streams and
+  prices each step with a cost model for one target pass of K tokens, T(K). This sweeps hundreds of configs in
+  seconds; the box runs validate it.
+- Cost models: `measured` (the T(K) curve below), `flat` (T(K) = T(1): a weight engine that reads each weight once
+  for all K vectors and has free compute), `flat+8%` (T(K) = T(1)·(1 + 0.08·(K−1)): the same, but the ~8% of
+  decode that is not weight matmuls — attention, DeltaNet recurrence, norms, sampling — scales with K).
+
+## Result 1: verifying K tokens is not cheap on this box
+
+`llama-bench -p K -n 0 -d 1024` (one forward pass of K tokens at depth 1024), `pp_sweep.csv`:
+
+| K | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| T(K) ms, ngl 18 | 239 | 344 | 468 | 591 | 872 | 961 | 994 | 1019 | 1830 | 1148 |
+| T(K)/T(1) | 1.00 | 1.44 | 1.96 | 2.48 | 3.65 | 4.02 | 4.16 | 4.27 | 7.66 | 4.81 |
+| T(K) ms, ngl 22 | 225 | 327 | 495 | 695 | 1005 | 1091 | 1116 | 1142 | 1917 | 1062 |
+
+(fine sweep and profile: see Result 5.)
+
+Speculative decoding only pays when checking K drafted tokens costs much less than K plain steps. Here a pass of 2
+tokens costs 1.44 plain steps and a pass of 4 costs 2.5. The CPU's share of the weights is the cause: its IQ4_XS
+dot product is close to compute-bound already at K = 1, so each extra column costs nearly a full extra pass over
+the CPU share of the weights (details in Result 5). Two jumps stand out: around K = 8–16 the per-token cost falls
+(the cost curve flattens at ~1 s), and at K = 32 the pass gets *cheaper* than at K = 24, because ggml's CUDA
+backend takes over CPU-resident matmuls for batches of 32 or more and streams those weights to the GPU over PCIe
+(~1.1 s for the CPU share), instead of computing them on the CPU.
+
+## Result 2: measured on the box
+
+Server runs, 512 greedy tokens each (`results.csv`, logs in `logs/`). "tok/pass" is generated tokens per target
+forward pass (replays counted as passes), from `parse_log.py`.
+
+| prompt | plain tok/s | MTP n2 tok/s (mean len) | ngram-simple tok/s (tok/pass) | ngram-map-k tok/s |
+|---|---|---|---|---|
+| A_new (new code) | 4.20 | 4.03 (2.68) | 3.58 (1.00, no drafts) | – |
+| B_doc (edit, whole file) | 4.07 | 4.01 (2.96) | **15.34** (7.76) | 14.55 |
+| B_edit (edit, whole file) | 3.92 | 4.34 (2.98) | **14.87** (7.64) | 14.01 |
+| C_boiler (boilerplate) | 4.13 | 4.29 (2.89) | 3.48 (1.00, no drafts) | – |
+| C_tests (tests for pasted file) | 3.75 | 4.24 (2.89) | 3.30 (1.03) | 3.07 |
+| D_prose | 3.94 | 3.40 (2.24) | 3.49 (1.00, no drafts) | – |
+
+Plain decode varied between runs because of the other labs' CPU jobs: in the ngram-simple run the prompts that drew
+no drafts at all (A_new, C_boiler, D_prose) ran 12–17% slower than in the plain run, which is load, not drafting.
+Within the ngram-simple run, B_edit is 4.2x the speed of the undrafted prompts; against the plain run it is 3.8x.
+
+What the logs show:
+
+- **Edit-and-reprint is where lookup pays.** ngram-simple drafted 14 times in B_edit and B_doc, mostly full 48-token
+  drafts, accepted 76–82% of drafted tokens, and produced 7.6–7.8 tokens per pass. The offline simulator
+  predicted 7.76 and 7.88 tokens per pass for the same two streams (exact replay of the algorithm), so the
+  simulator can be trusted for sweeps.
+- **Everything else draws (almost) no drafts** with the default 12-token key: new code, boilerplate and prose never
+  repeat 12 tokens of earlier text. C_tests drew 8 drafts with 11% acceptance; each partly rejected one forced a
+  checkpoint restore and a replay, so the run was slightly slower than plain.
+- **One full 48-token draft costs ~1.26–1.36 s** (49-token pass plus a 150 MiB recurrent-state checkpoint) and
+  yields 49 tokens: 37 tok/s while copying. The 53 tokens that the model had to write itself at the edit points
+  took plain steps, ~13 s of the 34 s.
+- **MTP alone is a wash on this box.** Mean accepted length 2.7–3.0 (acceptance 85–100% on code, 62% on prose), yet
+  a 3-token MTP step costs ~690 ms against 245 ms for a plain step, so 2.9 tokens per 690 ms ≈ plain speed. On
+  prose it is slower than plain. The step is ~220 ms more expensive than a bench pass of 3 tokens (468 ms); the
+  synthetic-acceptance runs below separate that overhead.
+- **Output equivalence at temperature 0.** Every n-gram run produced token-identical output to plain decoding (all
+  prompts, including runs with partial accepts and checkpoint replays). MTP changed the output in 2 of 6 prompts
+  (A_new at token 23: "A token-bucket rate limiter" vs "A thread-safe token-bucket rate limiter"; D_prose at token
+  144: "occurs is critical" vs "happens is crucial"). Both are near-ties flipped by different arithmetic in a
+  multi-token pass (batched kernels sum in a different order). Speculative decoding is lossless only up to the
+  target's batch invariance; the n-gram runs were identical because their batched passes fell on copied text,
+  where the model is never close to a tie. (The fork has an "exact speculation" mode, `LLAMA_SPEC_EXACT`, not
+  tested here.)
+
+## Result 3: parameter sweeps (simulator, validated above)
+
+Speedup over plain decode, modelled from the baseline token streams (`sim_base.csv`, `simsum.py`). Measured cost
+model = the T(K) curve of Result 1; no recurrent snapshots (n-gram-only runs replay on partial accept).
+
+| drafter | A_new | B_doc | B_edit | C_boiler | C_tests | D_prose |
+|---|---|---|---|---|---|---|
+| simple n2 m4 | 0.74 | 0.96 | 0.95 | 0.77 | 0.69 | 0.81 |
+| simple n3 m8 | 0.73 | 1.54 | 1.49 | 0.71 | 0.71 | 0.94 |
+| simple n4 m16 | 0.79 | 2.64 | 2.27 | 0.71 | 0.77 | 0.99 |
+| simple n6 m48 | 0.92 | **4.05** | **4.04** | 0.97 | 0.87 | 1.00 |
+| simple n8 m48 | 0.99 | 3.87 | 3.63 | 1.00 | 0.92 | 1.00 |
+| simple n12 m48 (default) | 1.00 | 3.57 | 3.43 | 1.00 | 0.97 | 1.00 |
+| map-k n3 m8 | 0.79 | 1.56 | 1.55 | 0.92 | 0.81 | 0.94 |
+| map-k n12 m48 (default) | 1.00 | 3.57 | 3.43 | 1.00 | 0.97 | 1.00 |
+| mod n8 (chain to 64) | 0.99 | 3.95 | 3.47 | 1.00 | 0.86 | 1.00 |
+| mod n24 n_min 48 (default) | 1.00 | 2.94 | 2.61 | 1.00 | 1.00 | 1.00 |
+| cache (as implemented) | 0.92 | 1.58 | 1.73 | 0.99 | 0.69 | 0.87 |
+| cache, generated text indexed | 0.65 | 1.62 | 1.76 | 0.84 | 0.68 | 0.63 |
+| longest suffix match ≥ 6, draft 32 | 1.00 | 4.20 | 4.22 | 1.00 | 1.00 | 1.00 |
+
+Why the numbers come out this way:
+
+- **Short keys lose on this box.** A 2–4-token key matches all the time in code (identifiers, `self.`,
+  indentation), but what follows the earlier occurrence is right only 15–25% of the time. Each wrong draft costs a
+  multi-token pass (1.4x–2.5x a plain step) plus a replay, so short keys are slower than plain decoding on every
+  prompt, including the edit prompts at n = 2.
+- **Long keys are nearly free when they miss**, because they rarely fire: a 6–12-token match almost always means
+  "the model is reprinting a block". The best key is 6–8 tokens with long drafts (32–48); the default 12/48 is
+  within 15% of it. map-k's adaptive cap only helps when drafts are short and noisy, which this box can't afford
+  anyway.
+- **ngram-mod's defaults are tuned for long agentic rewrites** (it drafts nothing unless it can chain 48 tokens), so
+  it starts copying later than ngram-simple and loses ~25% on the edit prompts here.
+- **ngram-cache drafts on everything** (1–4-gram statistics with lax thresholds, up to 8 tokens), so on this
+  verification cost curve it is the worst choice; its "fixed" variant drafts even more and loses more.
+- **Draft length is all-or-nothing here.** Passes of 8 to 16 tokens cost about the same (~1 s), and passes of 32 or
+  more go through the GPU offload path (~1.15 s), so once a copy is underway the draft should be long.
+
+The acceptance structure behind this (longest-suffix drafter, `suffix.py`): when the longest earlier match of the
+current suffix is 1–3 tokens, the first drafted token is right 15–23% of the time; at 4+ tokens it is right
+50–100% of the time, and the mean accepted run is ~50 tokens. Copying is bimodal: either the model is reprinting
+(long matches, long acceptance) or it is writing (short matches, near-zero acceptance).
+
+## Result 4: the ceiling if verification read the weights once for K tokens
+
+This is what an FPGA (or any) weight engine that streams each weight once and multiplies it into K activation
+vectors would buy. *Model*, from the baseline token streams; plain decode = 4.1 tok/s.
+
+| prompt | n-gram (key ≥ 6, draft 48) | MTP n2 alone | n-gram first, MTP otherwise | tok/s at 4.1 plain |
+|---|---|---|---|---|
+| **flat** (T(K) = T(1)) | | | | |
+| A_new | 1.02x | 2.27x | 2.26x | 9.3 |
+| B_doc | 10.9x | 2.51x | 19.7x | 81 |
+| B_edit | 12.8x | 2.53x | 21.6x | 89 |
+| C_boiler | 1.01x | 2.45x | 2.44x | 10.0 |
+| C_tests | 1.18x | 2.45x | 2.71x | 11.1 |
+| D_prose | 1.00x | 1.90x | 1.90x | 7.8 |
+| **flat + 8% per extra token** | | | | |
+| A_new | 0.97x | 2.00x | 1.83x | 7.5 |
+| B_doc | 5.7x | 2.21x | 7.2x | 30 |
+| B_edit | 6.0x | 2.22x | 7.2x | 30 |
+| C_boiler | 0.99x | 2.16x | 2.09x | 8.6 |
+| C_tests | 1.03x | 2.16x | 1.86x | 7.6 |
+| D_prose | 1.00x | 1.67x | 1.67x | 6.9 |
+
+Assumptions: MTP's measured mean accepted length per prompt (2.24–2.98); one MTP draft step of 2 tokens reads the
+MTP block and the 834 MiB lm_head twice, ~18% of a pass's bytes; "flat + 8%" charges the non-matmul part of decode
+(attention, DeltaNet recurrence, norms, sampling; ~8% of a plain step) once per token in the pass.
+
+Reading it:
+
+- **Flat verification turns MTP from a wash into ~2.3x on everything**, and makes the edit prompts ~20x. The FPGA's
+  real job in speculative decoding is to make T(K) flat, not to make T(1) smaller.
+- **With a flat verifier, the n-gram and model drafters stop competing.** Copies come from the context, everything
+  else from MTP. The chain needs a confidence gate on the n-gram side: an ungated "longest suffix, draft 64"
+  drafter fires on short accidental matches, blocks MTP for that step and loses (A_new 1.81x instead of 2.26x).
+- **The next bottleneck is the per-token work that is not weights.** At 8% per extra token, a 49-token copy pass
+  costs ~4.8 plain steps, and the edit prompts drop from ~20x to ~7x. Attention over the KV cache, the DeltaNet
+  recurrence (which is sequential over the K tokens) and the 248k-entry softmax/argmax per position all scale with
+  K. Those have to be made cheap per extra token (or K kept moderate) before long copy drafts pay fully.
+- **On the edit prompts the remaining time is the new text.** In the measured ngram-simple B_edit run, 53 of 512
+  tokens were written by the model at the edit points and took ~13 of 34 s. With a flat verifier the copied 448
+  tokens cost ~17 passes, so the 53 written tokens would be ~75% of the time: MTP (or any drafter for *new*
+  tokens) is what is left to speed up.
+
+### What this box would need for a flat T(K)
+
+The CPU holds 47 of 65 layers. With an FPGA taking ~13% of their rows, 87% of the CPU-side weights still go
+through the CPU's kernel, so the system's T(K) is set by the CPU kernel, not by the FPGA. Two consequences:
+
+1. The FPGA pipeline should accept K activation vectors per weight pass (K = 8–16 lanes; the XCKU5P has ~1,800
+   DSPs against ~60 MACs/cycle per vector at full DDR4 rate, so 16 lanes fit). For the FPGA's own rows, T(K) is
+   then flat up to the DSP limit.
+2. During verification passes the FPGA's rows are cheaper than the CPU's (flat vs steep), so the row split that
+   balances the two sides moves toward the FPGA as K grows. Capacity (2 GB) caps that; the split per matrix could
+   still be chosen per pass size if the FPGA holds a larger slice than the K = 1 balance needs.
+

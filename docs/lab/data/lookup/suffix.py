@@ -91,8 +91,10 @@ if __name__ == "__main__":
         "any:2": lambda n: 2,
         "any:8": lambda n: 8,
         "any:16": lambda n: 16,
+        "any:4": lambda n: 4,
+        "n>=2:16,else4": lambda n: 16 if n >= 2 else 4,
     }
-    for tm in ("measured", "flat"):
+    for tm in ("measured", "flat", "flat+8%"):
         print(f"--- cost model {tm}: speedup vs plain decode, per prompt")
         for name, p in pols.items():
             r = evaluate(data, p, tm)

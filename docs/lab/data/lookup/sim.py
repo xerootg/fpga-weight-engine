@@ -17,8 +17,8 @@ T_MEAS = {1: 238.8, 2: 343.7, 3: 468.3, 4: 591.3, 6: 872.4, 8: 960.7, 12: 993.9,
 def T(k, model="measured"):
     if model == "flat":          # hardware that reads the weights once for all K tokens
         return T_MEAS[1]
-    if model == "flat+5%":       # same, plus 5% of a pass per extra token
-        return T_MEAS[1] * (1 + 0.05 * (k - 1))
+    if model.startswith("flat+"):  # same, plus a share of a pass per extra token (non-weight work scales with K)
+        return T_MEAS[1] * (1 + float(model[5:].rstrip("%")) / 100 * (k - 1))
     ks = sorted(T_MEAS)
     if k in T_MEAS:
         return T_MEAS[k]
