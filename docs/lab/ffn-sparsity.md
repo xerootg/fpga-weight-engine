@@ -188,6 +188,25 @@ End to end (code text):
    in a low-dimensional subspace, but that subspace does not carry over from other text.
    [LONG CALIBRATION RESULT GOES HERE]
 
+### The best weight-free predictor: reuse the context's own activations
+
+Point 3 suggests a different predictor: since x_t mostly lies in the span of the same context's recent inputs, and
+g = W_gate x is linear, write x_t as a ridge least-squares combination of the previous k inputs and apply the same
+coefficients to their cached g and u. No weights are read; the cost is k cached activation pairs per layer
+(`pastls.py`, `pastls_*.csv`, layers 8/24/40/56):
+
+| k | x residual | recall @50% | energy @50% | recall @25% | cache per layer (fp16 g,u) |
+|---|---|---|---|---|---|
+| 16 | 0.60 to 0.81 | 0.58 to 0.64 | 0.76 to 0.83 | 0.40 to 0.51 | 1.1 MB |
+| 64 | 0.53 to 0.72 | 0.61 to 0.67 | 0.81 to 0.87 | 0.46 to 0.56 | 4.5 MB |
+| 256 | 0.47 to 0.57 | 0.68 to 0.70 | 0.87 to 0.90 | 0.57 to 0.61 | 17.8 MB |
+
+(code text; prose at k=64 gives 0.61 to 0.70.) This is the only cheap predictor that clearly beats the static bias,
+and it reaches the level of reading the whole gate matrix (0.70) at k=256. It is still not good enough: gate-first
+at that recall cost KLD 0.057 at keep 0.5, and the k=256 cache is 13% of a layer's FFN bytes, which eats most of
+what skipping at keep 0.75 would save. It improves with depth (layer 56 best) and with k, so it is a direction for a
+model with longer contexts and more repetitive inputs (agent loops re-reading the same files), not a win here.
+
 ## 4. Input sparsity everywhere (TEAL style)
 
 The one form of skipping that needs no predictor for every matmul: zero the smallest elements of each matmul's
@@ -202,8 +221,11 @@ combined with a-sparsity on down (`r_code6`, `r_prose6`):
 | 0.25 | 0.442 / 84.1% | 1.174 / 63.2% | 4.26 | 78.4% |
 
 x is less heavy-tailed than a (top half holds 94.7% of x energy vs 98.6% of a energy), so it tolerates less:
-keep 0.75 is the sweet spot (0.003 to 0.005 KLD/GB). Combined with a at 0.5 and x at 0.5 the costs roughly add
-(code 0.030).
+keep 0.75 is the sweet spot (0.003 to 0.005 KLD/GB).
+
+The costs do **not** add up: x at 0.5 plus a at 0.5 costs the same as x at 0.5 alone (code 0.030 vs 0.032, prose
+0.095 vs 0.092), and a at 0.35 on top changes nothing either (0.026 code, 0.114 prose). Once x is sparsified, the
+small elements of a carry even less. Down skipping rides along almost for free.
 
 [BATCH 8 TABLE: attention input + combos]
 
@@ -240,9 +262,13 @@ keep 0.75 is the sweet spot (0.003 to 0.005 KLD/GB). Combined with a at 0.5 and 
   needs a training run, which is outside this box.
 - **More calibration data for linear predictors**: section 3 shows the in-context subspace is small; whether a
   population subspace exists is the open question tested by the long calibration run.
-- **Block-structured sparsity for the CPU path**: ggml quant blocks are 256 inputs wide; skipping helps the CPU only
-  if whole blocks drop, which magnitude top-k does not give. A permutation of neurons so that co-active ones share
-  blocks (from the static bias) would be the next experiment there.
+- **Block-structured sparsity for the CPU path does not work by permutation alone.** ggml stores `ffn_down` rows
+  along n_ff in quant blocks, so the CPU saves bytes only if whole blocks of consecutive neurons drop. Choosing whole
+  blocks per token (`blocks.py`, `blocks_code.csv`, 6 layers) keeps far less energy than choosing neurons: at keep
+  0.5, 0.989 for single neurons, 0.84 for blocks of 32 and 0.75 for blocks of 256 in stock order. Sorting neurons by
+  calibration hotness (0.86 / 0.81) or by co-activation (0.85 / 0.79) recovers only 1 to 6 points. 0.85 energy is the
+  level where KLD was 0.05 to 0.2 above, so block skipping is not viable; neuron granularity, and therefore a
+  neuron-major layout, is required. That is an argument for doing this in the FPGA, where the layout is ours.
 - **Quality bar per use**: code tolerates 2 to 3x more sparsity than prose for the same KLD; an adaptive keep driven
   by the model's own confidence (entropy of the previous token) could spend density where it matters.
 
