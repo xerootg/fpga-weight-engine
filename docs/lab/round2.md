@@ -12,7 +12,39 @@ Corrections to round-1 claims are also marked in the lab notebooks themselves (`
 
 Box conditions: the box was shared with another lab's agent the whole time. Every model or CPU-heavy run here held
 the shared lock (`flock /tmp/llm.lock`), so no other lab's model ran during a measurement, and each run logged the
-load average before it started (`data/round2/*load*`).
+load average before it started (`data/round2/*load*`; the logged load includes the run's own threads).
+
+## Short answer
+
+1. **The model's T(K) is the IQ4_XS `vec_dot` kernel decoding every weight block again for every column.** One
+   IQ4_XS FFN matrix reproduces the model-level T(2..4)/T(1) curve (1.41 / 1.92 / 2.46 against 1.44 / 1.96 /
+   2.48). At K = 1 every ggml format is memory-bound (65–72 GB/s); round 1's "compute-bound at K = 1" was wrong
+   for the kernel. The multiply itself is cheap: the fork's tiled kernel adds ~0.017 ms per column per 47 MB
+   matrix (3–4 ms per extra token for the CPU side), against ~110–195 ms per extra token today.
+2. **The weight format, not only the FPGA, decides whether speculation pays.** K-quants have much flatter curves
+   (Q4_K T(3)/T(1) 1.21–1.42, Q6_K 1.17–1.28, repacked Q4_0/Q4_K/IQ4_NL at exactly 4 columns 1.07–1.26). A pure
+   Q4_K requant decodes 10% faster than the UD-IQ4_XS file and an extra token costs 41 ms instead of 112
+   (T(3)/T(1) 1.40), for KLD 0.030 vs 0.019 against Q6_K (made without an imatrix, so an upper bound on its cost).
+3. **The UD file's IQ3_S / IQ3_XXS / IQ2_S tensors are compute-bound even at K = 1** (32–45 GB/s): 15% of the
+   bytes, ~10% of plain decode time, and a full T(1) per extra column.
+4. **Input sparsity and K-token verification compete.** Consecutive tokens' kept sets are nearly independent, so
+   the 21% byte saving of 0.6 : 0.8 : 0.8 falls to ~7% at K = 2 and ~1% at K = 4. With an input-major layout the
+   saving turns into time one for one at K = 1 (masked GEMV: 79% kept → 78–82% of the time); in ggml's row layout
+   it saves nothing.
+5. **Sparsity quality against the same Q6_K reference:** 0.6 : 0.8 : 0.8 adds KLD 0.009 (wiki) / 0.007 (human
+   code) to IQ4_XS's 0.019 / 0.017; 0.4 : 0.7 : 0.7 adds 0.042 / 0.030. Still cheaper per GB than IQ4_XS → IQ3_XXS
+   at 21%, about even at 32%. The self-generated code text had understated the code cost 1.7–2.6×.
+6. **Two free few-percent items found:** the recurrent-state `GET_ROWS` copies ~3 MB per DeltaNet layer on one
+   thread (splitting it: +2.6% decode at `-ngl 18`), and the slow IQ3/IQ2 kernels above.
+7. **Placement:** attention + DeltaNet + KV on the GPU, FFN on the CPU, keeps decode at 4.4–4.6 tok/s at 8k, so
+   the hashing lab's CPU attention bottleneck is a property of `-ngl 12`, not of the box. Use this layout as the
+   common baseline.
+
+What this means for the FPGA (next bottleneck): with a decode-once CPU kernel (lookup's `kcol`, now in ggml there),
+the CPU side's T(K) becomes nearly flat for K ≤ ~8, which is what Result 4 of `lookup.md` asked the FPGA for. The
+FPGA's contribution then is added bandwidth for the FFN rows (9 GB/s next to the CPU's ~70), at K = 1 and in
+verify passes alike, and input sparsity only for K = 1 steps. The open question moves from "can the system verify
+K tokens cheaply" to "how many plain steps remain once MTP and n-gram drafting run on a flat CPU curve".
 
 ## Weight mix: what "IQ4_XS" and "Q4_K_M" mean for these files
 
@@ -362,7 +394,7 @@ attention and DeltaNet layer (3.9 GB) and its KV on the GPU and sends only the F
   (f16 KV, 8 threads, `-n 32 -r 3`), but the 8k-depth context then failed to allocate its 525 MB prompt compute
   buffer, so the rest of that sweep did not run. The lookup lab ran the same layout with the output head on the
   CPU (`-ot "ffn_=CPU;output\.weight=CPU"`): 4.53 tok/s at depth 0 and 4.52 at 2k (`tg_base.csv`), and K = 1 passes
-  of 217–226 ms at 1k and 8k depth with q8_0 or f16 KV (`pp_p2.csv`).
+  of 217–242 ms at 1k and 8k depth with q8_0 or f16 KV (`pp_p2.csv`).
 - **The depth penalty largely disappears.** At 8k the plain step is 4.4–4.6 tok/s in that layout against
   2.70–2.77 at `-ngl 12` (hashing lab) and 3.75 at `-ngl 18` (lookup's depth sweep). With attention on the GPU,
   the CPU's split-KV kernel is no longer on the decode path, so the GQA-grouped CPU kernel (hashing's ~2.1 tok/s at
@@ -373,3 +405,45 @@ attention and DeltaNet layer (3.9 GB) and its KV on the GPU and sends only the F
 - This layout (FFN on the CPU, attention + DeltaNet + KV on the GPU, output head on the CPU) is the one to use as
   the common baseline for all labs from now on. It also matches the FPGA plan: the FPGA would take FFN rows, the
   part that stays on the CPU here.
+
+## Not done in round 2, and why
+
+The box was reclaimed for an FPGA build (all waiting lab jobs were stopped) before these ran:
+
+- **Hashing settle on an idle box:** `llama-bench -ngl 12 -fa 1 -d 8192 -n 32 -r 3 -t 8,16 -ctk/-ctv f16,q8_0`
+  and the `-d 32768` pair (`tools/tk/macro.sh` steps `hash8k`, `hash32k`). The placement result makes this less
+  urgent, but the round-1 thread and KV-type claims stay unconfirmed.
+- **Placement at 8k with the output head on the GPU** (small ubatch so the compute buffer fits; `place8kb`) and
+  at 32k; and the T(K) curve in that layout with thread counts other than 8.
+- **The UD-mix requant pair** (`tools/round2/mix.sh`): the UD-IQ4_XS type layout requantized from Q6_K with and
+  without its IQ3/IQ2 tensors mapped to Q3_K, to measure the ~10% the slow kernels cost and what dropping them costs
+  in KLD. Type lists: `types_same.txt` / `types_mapped.txt` are generated by the script's comment recipe from the
+  GGUF header.
+- **Output-axis requantization** for the input-major layout (ffn_gate/up/down at ~4.25 bpw with blocks along the
+  output axis, then the 0.6 : 0.8 : 0.8 sweep on it). Needs a quantize-dequantize pass in a tool that can write
+  the transposed block layout (or quantize Wᵀ, dequantize, transpose back and store as Q8_0 for the KLD run). No
+  ggml format holds it, so it is an offline numeric test.
+- **Repack evidence at model level:** the pure-Q4_K file did not show the repacked 4-column GEMM's flat K = 4
+  (1.74 vs 1.21 for one matrix). Rerun with stderr kept and check the `repack: repack tensor` lines.
+- **Lookup items** (held-out edit files, ABAB repeats, MTP per-step logging, ngram-cache fix on the box, MTP
+  lm_head restriction, agent session) were taken by the lookup lab's own round; see `lookup.md`.
+
+## Reproduce
+
+On the box, under the lock wrapper (`flock /tmp/llm.lock sudo systemd-run ... -p MemoryMax=22G`):
+
+- `tools/tk/tk_bench.cpp`: build with `g++ -O2 -std=c++17 tk_bench.cpp -I ~/llama.cpp/ggml/include
+  -L ~/llama.cpp/build/bin -lggml -lggml-base -lggml-cpu -Wl,-rpath,...`; `run_tk.sh` (types × shapes × threads ×
+  repack), `run_tk2.sh` (UD-mix types × tiled mode); summarise with `tksum.py`.
+- `tools/tk/macro.sh`: the llama-bench steps (`tk_threads`, `place8k`, `place8kb`, `hash8k`, `hash32k`, ...).
+- `tools/round2/union.py DUMPDIR OUT.csv`: P3 on the ffn-sparsity lab's `FS_DUMP` activation dumps.
+- `tools/round2/maskgemv.c`: `gcc -O3 -march=native -fopenmp`; `maskgemv q4|q8 K_IN M THREADS 1,0.79,0.68,0.5,0.25`.
+- `tools/round2/getrows_patch.py`: patch a copy of the fork's `ggml/src/ggml-cpu/ops.cpp`, build only the
+  `ggml-cpu` target in a CPU-only configuration, run the stock binaries with `LD_LIBRARY_PATH` pointing at it and
+  `GGML_GETROWS_SPLIT=0/1`.
+- `tools/round2/sparse_cb.h` + `kldjob.sh`: copy `tools/perplexity/perplexity.cpp`, add `#include "sparse_cb.h"` at
+  the top and set `params.cb_eval = fs_cb` before `common_init_from_params` when `FS_A`/`FS_X`/`FS_ATTN` are set;
+  link with `tools/perplexity/main.cpp`, `-lllama-common -lllama -lggml -lggml-base`. Q6_K reference logits with
+  `llama-perplexity --kl-divergence-base ... --chunks 16 -ngl 12`.
+- `tools/round2/q4k.sh`: pure Q4_K requant (`llama-quantize --allow-requantize --pure`, built from the same tree)
+  and its T(K) runs.

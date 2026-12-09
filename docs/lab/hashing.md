@@ -90,6 +90,14 @@ KV per token over the 16 full-attention layers: f16 64 KiB, q8_0 34 KiB, q4_0 18
 | `-ngl 12 -t 8`, q8_0 KV | | 2.57 | |
 | `-ngl 0 -t 8` | 2.61 | 2.21 | |
 
+**Round 2 (`round2.md`):** the thread and KV-type rows above are single samples (`-r 1`) taken while other labs'
+CPU jobs ran, and the planned idle-box repeat (`-d 8192 -n 32 -r 3 -t 8,16 -ctk/-ctv f16,q8_0`, plus 32k) did not
+run before the box was reclaimed, so "16 threads beat 8" and "q8_0 is slower than f16" remain unconfirmed. Two
+things were measured: the `-ngl 0 -t 8` depth-0 row was taken under load (idle box, same flags, q8_0 KV:
+3.61–3.63 tok/s, not 2.61); and keeping every attention/DeltaNet layer and its KV on the GPU with only the FFN on
+the CPU gives 4.4–4.6 tok/s at 8k (lookup's `pp_p2.csv`), so in that layout CPU attention is off the decode path
+and the depth penalty in this table largely disappears up to 8k (32k not measured).
+
 The byte model predicts 3.48 → 3.40 (8k) → 3.17 (32k) for this split; the measured drop is about 10× larger.
 - Per-node CPU profile (`GGML_CPU_NODE_PROFILE`, thread-0 wall time, averaged over 16 decode steps): at depth 0
   `MUL_MAT` is 245 of 276 ms. At 8k, `FLASH_ATTN_EXT` adds 68.5 ms (5.1–5.4 ms per layer, all 13 CPU
