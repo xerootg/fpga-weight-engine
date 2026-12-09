@@ -19,6 +19,11 @@ module result_fifo #(
 
   localparam int AW = $clog2(DEPTH);
 
+  // Pointers wrap by overflowing AW bits, so DEPTH must be a power of two (and at least 2 for the wrap bit).
+  initial begin
+    if (DEPTH < 2 || (DEPTH & (DEPTH - 1)) != 0) $fatal(1, "result_fifo: DEPTH must be a power of two >= 2");
+  end
+
   logic [32:0] mem [DEPTH];
   logic [AW:0] wp, rp;
 

@@ -196,7 +196,7 @@ module tb_fwe_dot #(
       if (busy || err_special || err_align || err_internal) begin
         $display("  %s: flags busy=%0d err_special=%0d err_align=%0d err_internal=%0d", name, busy,
                  err_special, err_align, err_internal);
-        if (busy || err_align || err_internal) flag_errors++;
+        flag_errors++;
       end
       total_jobs++;
     end

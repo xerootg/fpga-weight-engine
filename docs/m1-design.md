@@ -16,10 +16,16 @@ is about 13% of each matrix's rows, which fits the 2 GB DDR4 for a 13 GB CPU sha
 
 ## Weight format in FPGA DDR4
 
-Same blocks as the model file (first IQ4_XS, then others), repacked offline into FPGA-friendly row-major streams:
-one row's blocks contiguous, rows of the slice back to back, 4 KiB aligned per matrix. No re-quantization, so the
-FPGA result can be compared bit for bit with the ggml CPU dot product for the same rows (both use int8 activations,
-integer block dot products and float block scales; the summation order must match for exact equality).
+Same blocks as the model file (first IQ4_XS, then others), repacked offline into an interleaved stream, 4 KiB
+aligned per matrix. Rows of the slice are taken in groups of R = 4 and padded to a multiple of 4 with all-zero rows
+(block scale d = 0; the host discards their results). The stream order is group, then super-block, then row: for
+group g and super-block j, the four blocks of rows 4g..4g+3 follow each other, then super-block j+1 of the same four
+rows, and so on. One step is 4 x 136 bytes = 17 beats of 32 bytes. This gives each row's float accumulator 16 cycles
+between updates, which covers the fp32 FMA latency (`docs/m1-rtl-architecture.md` section 2.3);
+`host/refgen/refgen.cpp` emits exactly this order. A plain row-contiguous layout would put blocks on the wrong rows
+and activations while still passing the stream-length checks. No re-quantization, so the FPGA result can be compared
+bit for bit with the ggml CPU dot product for the same rows (both use int8 activations, integer block dot products
+and float block scales; the summation order must match for exact equality).
 
 IQ4_XS per 256 weights: fp16 super-block scale, 8 x 6-bit block scales, 128 bytes of 4-bit indices into a fixed
 16-entry int8 table. In fabric: table lookup in LUTs, int8 x int8 multiplies in DSPs, per-32 integer sums scaled

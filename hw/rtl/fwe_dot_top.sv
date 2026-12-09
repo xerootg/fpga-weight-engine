@@ -57,6 +57,9 @@ module fwe_dot_top #(
   import fwe_pkg::*;
 
   localparam int SW = (R > 1) ? $clog2(R) : 1;
+  // Credit counter width: reserved never exceeds FDEPTH and the comparison adds R; sized for FDEPTH + 2R so neither
+  // the counter nor the compare can wrap at any FDEPTH (an 11-bit counter truncated FDEPTH >= 2048 to zero).
+  localparam int CW = $clog2(FDEPTH + 2 * R + 1);
 
   // ---------------- job registers and counters ----------------
   logic [6:0]   nb_q;
@@ -66,7 +69,7 @@ module fwe_dot_top #(
   logic [1:0]   c_cnt;
   logic [SW-1:0] slot_cnt;
   logic [6:0]   j_cnt;
-  logic [10:0]  reserved;  // result FIFO entries reserved and not yet popped
+  logic [CW-1:0] reserved; // result FIFO entries reserved and not yet popped
   logic         credit_ok;  // reserved + R <= FDEPTH, registered
   logic         run;        // counters loaded, stream open
   logic [2:0]   setup;      // job start pipeline: setup[i] is high i+1 cycles after start
@@ -160,10 +163,10 @@ module fwe_dot_top #(
         end
       end
       begin
-        logic [10:0] rn;
-        rn = reserved + ((ra_fire && grp_start) ? 11'(R) : 11'd0) - (pop ? 11'd1 : 11'd0);
+        logic [CW-1:0] rn;
+        rn = reserved + ((ra_fire && grp_start) ? CW'(R) : CW'(0)) - (pop ? CW'(1) : CW'(0));
         reserved  <= rn;
-        credit_ok <= (rn + 11'(R)) <= 11'(FDEPTH);
+        credit_ok <= (rn + CW'(R)) <= CW'(FDEPTH);
       end
     end
   end
@@ -306,6 +309,7 @@ module fwe_dot_top #(
 
   initial begin
     if (LAT < 8) $fatal(1, "fwe_dot_top: LAT must be >= 8");
+    if (FDEPTH < R) $fatal(1, "fwe_dot_top: FDEPTH must be >= R");
   end
 
 endmodule
