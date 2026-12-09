@@ -141,13 +141,16 @@ module fwe_axi_top #(
   logic [6:0]   a_wd_addr;
   logic [31:0]  a_wd_data;
   wire  [10:0]  a_qs_beats = {j_act_nb, 3'd0};
-  wire          a_more = (a_cnt != j_act_beats);
-  wire          a_pop = (st == S_ACT) && f_dvalid && a_more && ((a_cnt < a_qs_beats) || !sc_busy);
+  // registered flags keep wide compares out of the FIFO pop path
+  logic         a_more;          // a_cnt != j_act_beats
+  logic         a_in_qs;         // a_cnt < 8 * act_nb
+  wire          a_pop = (st == S_ACT) && f_dvalid && a_more && (a_in_qs || !sc_busy);
 
   // ---------------- weight stream ----------------
   logic [31:0]  w_total, w_cnt;  // weight beats in the job, accepted so far
+  logic         w_more, w_last;  // w_cnt != w_total, w_cnt == w_total - 1 (registered)
   logic         w_tready;
-  wire          w_open = (st == S_RUN) && (w_cnt != w_total);
+  wire          w_open = (st == S_RUN) && w_more;
   wire          w_tvalid = w_open && f_dvalid;
   wire          w_fire = w_tvalid && w_tready;
   assign f_pop = a_pop || w_fire;
@@ -160,7 +163,7 @@ module fwe_axi_top #(
   fwe_dot_top #(.R(R), .LAT(LAT), .FDEPTH(FDEPTH)) u_dot (
     .clk(clk), .rst(rst),
     .s_axis_w_tdata(f_dout), .s_axis_w_tvalid(w_tvalid), .s_axis_w_tready(w_tready),
-    .s_axis_w_tlast(w_cnt == w_total - 32'd1),
+    .s_axis_w_tlast(w_last),
     .act_wr_en(a_wr_en), .act_wr_buf(j_sel), .act_wr_addr(a_wr_addr), .act_wr_data(a_wr_data),
     .act_wd_en(a_wd_en), .act_wd_buf(j_sel), .act_wd_addr(a_wd_addr), .act_wd_data(a_wd_data),
     .m_axis_res_tdata(res_tdata), .m_axis_res_tvalid(res_tvalid), .m_axis_res_tready(res_tready),
@@ -283,6 +286,10 @@ module fwe_axi_top #(
             wr_start <= 1'b1;
             a_cnt <= '0;
             w_cnt <= '0;
+            w_more <= 1'b1;                      // w_total >= 17 for any accepted job
+            w_last <= (w_total == 32'd1);
+            a_more <= 1'b1;
+            a_in_qs <= 1'b1;
             sc_busy <= 1'b0;
             st <= j_load ? S_ACT : S_DSTART;
           end
@@ -290,6 +297,8 @@ module fwe_axi_top #(
         S_ACT: begin
           if (a_pop) begin
             a_cnt <= a_cnt + 11'd1;
+            a_more <= (a_cnt + 11'd1 != j_act_beats);
+            a_in_qs <= (a_cnt + 11'd1 < a_qs_beats);
             if (a_cnt < a_qs_beats) begin
               if (!a_cnt[0]) a_lo <= f_dout;
               else begin
@@ -319,7 +328,11 @@ module fwe_axi_top #(
           st <= S_RUN;
         end
         S_RUN: begin
-          if (w_fire) w_cnt <= w_cnt + 32'd1;
+          if (w_fire) begin
+            w_cnt  <= w_cnt + 32'd1;
+            w_more <= !w_last;
+            w_last <= (w_cnt + 32'd2 == w_total);
+          end
           if ((d_done_seen || d_done) && wr_done && !d_start) begin
             st_done  <= 1'b1;
             done_seq <= j_seq[15:0];
@@ -337,7 +350,7 @@ module fwe_axi_top #(
   always_comb begin
     case (st)
       S_ACT, S_ACT_END:  phase = 4'd1;
-      S_DSTART, S_RUN:   phase = (w_cnt != w_total || st == S_DSTART) ? 4'd2 : 4'd3;
+      S_DSTART, S_RUN:   phase = (w_more || st == S_DSTART) ? 4'd2 : 4'd3;
       S_CHK1, S_CHK2, S_CHK3: phase = 4'd0;
       default:           phase = 4'd0;
     endcase
@@ -380,13 +393,13 @@ module fwe_axi_top #(
       if (w_fire) begin
         c_beats <= c_beats + 1;
         w_rx_seen <= 1'b1;
-        if (w_cnt == w_total - 32'd1) w_cyc_on <= 1'b0;
+        if (w_last) w_cyc_on <= 1'b0;
       end
-      if (st == S_RUN && w_cnt != w_total && w_rx_seen) begin
+      if (st == S_RUN && w_more && w_rx_seen) begin
         if (!f_dvalid) c_stall_ddr <= c_stall_ddr + 1;   // also counts cycles where both sides wait
         if (f_dvalid && !w_tready) c_stall_out <= c_stall_out + 1;
       end
-      if (st == S_RUN && w_cnt == w_total) c_drain <= c_drain + 1;
+      if (st == S_RUN && !w_more) c_drain <= c_drain + 1;
       if (rd_inflight > c_outst) c_outst <= rd_inflight;
     end
   end
