@@ -199,8 +199,9 @@ End to end (code text):
    directions of wikitext capture **9%** of the code tokens' x energy, the top 2048 only 49%. Recall at 50% keep goes
    0.52 (r=64), 0.52 (128), 0.54 (512), 0.56 (1024), 0.61 (2048). A rank-2048 predictor costs 40% of the gate/up
    bytes and still recalls less than reading `ffn_gate` alone. The FFN input is high-dimensional and its subspace
-   moves with the content; more calibration data does not fix it.
-   [CSVD/OTHER LAYERS]
+   moves with the content; more calibration data does not fix it. (The same sweep for layers 24/40/56 and the
+   data-weighted SVD fit did not finish: the box's numpy uses reference BLAS and one layer of the SVD variant ran
+   over two hours. Layer 8 is the only long-calibration data point.)
 
 ### The best weight-free predictor: reuse the context's own activations
 
@@ -295,7 +296,23 @@ updated file, 160 tokens generated): all seven policies above produced the dense
 first 160 tokens of that answer mostly copy the given file, which is the easiest case for a perturbed model (the
 copy is strongly attended), so this shows code edits are robust, not that generation in general is.
 
-[STRESS TABLE]
+Pushing further until something changes (`g10_*`):
+
+| policy (a : x : attn keep) | GB saved | tool call | tool preamble | file edit (160 tokens) |
+|---|---|---|---|---|
+| 0.25 : 1 : 1 | 2.2 | identical | diverges at 7 | diverges at 151 |
+| 0.15 : 1 : 1 | 2.5 | valid, different | diverges at 7 | diverges at 151 |
+| 0.4 : 0.7 : 0.7 | 4.3 | identical | identical | identical |
+| 0.3 : 0.6 : 0.6 | 5.5 (41%) | identical | diverges at 7 | identical |
+
+- Concentrated down sparsity breaks first. At a 0.15 the tool call is still valid JSON and a correct edit, but it
+  quotes a longer `old_string` (one more line of context), so it is no longer the dense call.
+- The file edit diverges at token 151, exactly where the dense run inserts the requested `priority` column; the
+  sparse run keeps copying the original file instead. Copying survives sparsity; the decision tokens are what move.
+- Spreading the same or more skipping over all three inputs (0.4 : 0.7 : 0.7 and 0.3 : 0.6 : 0.6) kept both agent
+  outputs identical at 32% and 41% of per-token bytes skipped. That matches the teacher-forced frontier: thin and
+  wide beats deep and narrow. Two prompts are not a quality claim; the next check is a larger set of agent turns
+  with exact-match and JSON-validity counts, and KLD for the 41% point.
 
 ## What it means for the FPGA engine
 
