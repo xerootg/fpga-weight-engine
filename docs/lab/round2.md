@@ -229,3 +229,50 @@ but this run cannot show it. A free ~2–3% for a ten-line change; a cleaner fix
 `state_copy` is the identity (single sequence, no rollback), which also saves the second pass over the state. The
 copy also sits in the speculative rollback path (the 150 MiB checkpoint per partial accept that `lookup.md`
 describes is the same state).
+
+### P1 second pass: the UD-mix types and the fork's tiled path (`data/round2/tk2.csv`)
+
+Same tool, 8 threads, the types that make up the UD files, with the fork's tiled kernel in three modes: default
+(tiled for n ≥ 8), forced for every n (`GGML_CPU_TILED_MM_FORCE=1`) and off (`GGML_CPU_TILED_MM=0`). Gate/up
+shape; T(1) in ms with its DRAM rate, then T(n)/T(1):
+
+| type | path | T(1) ms | GB/s | n=2 | 3 | 4 | 6 | 8 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| IQ4_XS | vec_dot (tiled off) | 0.656 | 72 | 1.42 | 1.95 | 3.00 | 4.89 | 6.46 | 12.78 |
+| IQ4_XS | tiled forced | 3.756 | 13 | 1.19 | 1.17 | 1.18 | 1.19 | 1.19 | 1.22 |
+| Q4_K | vec_dot | 0.738 | 68 | 1.13 | 1.55 | 2.04 | 3.10 | 4.11 | 7.98 |
+| Q5_K | vec_dot | 0.853 | 72 | 1.26 | 1.86 | 2.53 | 3.86 | 5.08 | 10.09 |
+| Q6_K | vec_dot | 1.101 | 66 | 1.09 | 1.35 | 1.72 | 2.57 | 3.24 | 6.40 |
+| Q3_K | vec_dot | 0.586 | 65 | 1.70 | 2.74 | 3.80 | 5.53 | 7.06 | 13.98 |
+| **IQ3_S** | vec_dot | 1.203 | **32** | 2.00 | 3.79 | 5.02 | 7.57 | 9.98 | 19.97 |
+| **IQ3_XXS** | vec_dot | 0.813 | **42** | 1.94 | 3.41 | 5.24 | 7.80 | 10.34 | 20.84 |
+| **IQ2_S** | vec_dot | 0.638 | **45** | 2.19 | 3.88 | 5.30 | 7.86 | 10.51 | 20.99 |
+| IQ3_S | tiled forced | 4.865 | 8 | 1.18 | 1.17 | 1.17 | 1.15 | 1.15 | 1.18 |
+
+(`tiled forced` rows for the other types: T(1) = 3.0–5.1 ms, T(16)/T(1) = 1.0–1.35.)
+
+Findings:
+
+1. **The grid-based IQ types are compute-bound already at K = 1.** IQ3_S runs at 32 GB/s, IQ3_XXS at 42, IQ2_S at
+   45: an IQ3_S matrix takes longer than an IQ4_XS matrix with 1.3× its bytes. Every extra column costs a full
+   T(1). In the UD-IQ4_XS file they are 15% of the bytes. Predicting the model's matmul time from these per-type
+   rates (bytes × 1/rate, all 13.44 GB on the CPU): 222 ms at K = 1, of which IQ3_S + IQ3_XXS + IQ2_S take 58 ms for
+   2.06 GB; at 70 GB/s they would take 29 ms. **About 10% of plain decode time on this CPU goes to the slow IQ3/IQ2
+   kernels**, which explains most of round 1's "245 ms against a 180 ms floor". The same model predicts an extra
+   column at 122 ms of matmul (IQ4_XS 52 ms, IQ3_S 40, IQ3_XXS 14); the measured model-level step is 195 ms
+   (`-ngl 0 -t 8`), so the per-matrix numbers explain about two thirds of it. *Partly unexplained.*
+2. **The fork's tiled kernel is flat, but at 5–6 plain steps.** Forced on, every type costs 3.0–5.1 ms per matrix
+   for any n from 1 to 16 (IQ4_XS 3.76 ms = 5.7× its `vec_dot` T(1)). Its slope from n = 8 to 16 is 0.01–0.02 ms
+   per column per matrix. That slope *is* the measured marginal cost of a dequantize-once kernel on this CPU:
+   **~0.017 ms per extra column per 47 MB matrix, ~3–4 ms per extra column for the CPU-side layers**, against
+   round 1's estimate of ~9 ms and today's ~105–195 ms. *Replaces the round-1 estimate in `lookup.md`.*
+3. **So the per-column cost is not the multiply; it is decoding the weights again for every column.**
+   `vec_dot` re-decodes per column: IQ4_XS decode ≈ 0.30 ms per matrix (extra-column cost minus the MAC slope),
+   IQ3_S ≈ 1.6 ms. The tiled kernel decodes once but has a large fixed cost (it unpacks into 256-wide tiles and is
+   tuned for prompt batches). The kernel that would make T(K) flat on this CPU decodes each block once into
+   registers and applies it to K columns, with a decode cost under the DRAM time (IQ4_XS: 0.30 ms decode against
+   0.66 ms of DRAM time, so it fits; IQ3_S: 1.6 ms against 0.6, it does not). Predicted T(K) ≈
+   max(DRAM time, decode + K × 0.017 ms): flat up to K ≈ 20 for IQ4_XS, Q4_K, Q5_K, Q6_K.
+4. **This also moves the FPGA question.** The FPGA's selling point in `lookup.md` (Result 4) was a flat T(K). A
+   decode-once CPU kernel would give the CPU side the same flat curve up to K ≈ 16–20 for the 4–6-bit types. The
+   FPGA's remaining edge is then bandwidth it adds (9 GB/s of DDR4 next to 70 GB/s), not the flatness.
