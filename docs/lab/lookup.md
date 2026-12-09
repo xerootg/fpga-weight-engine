@@ -15,7 +15,7 @@ parts) or *estimate*.
    the fork's default `--spec-type ngram-simple` (7.6–7.8 tokens per target pass), and to 16.6–16.9 tok/s with
    `GGML_OP_OFFLOAD_MIN_BATCH=12`. Output was token-identical to plain decoding.
 2. **For everything else it does nothing or hurts.** New code, boilerplate, tests, prose and agent tool calls
-   never repeat 6–12 tokens of earlier text, so the default drafters stay silent; shorter keys fire on accidental
+   rarely repeat 6–12 tokens of earlier text, so the default drafters mostly stay silent; shorter keys fire on accidental
    matches and are slower than plain decoding. Even a perfect-confidence lookup drafter gets at most 1.03–1.36
    tokens per pass on those prompts: the next tokens are simply not in the context. A corpus prior (1.75 M tokens
    of Python) adds ≤ 6%.
@@ -31,15 +31,15 @@ parts) or *estimate*.
    over PCIe for big batches (a flat ~1.2 s per pass, whatever K). Disabling that halves the copy speed.
 5. **If verification read the weights once for K tokens (the FPGA weight engine's natural mode), the picture
    changes completely** (*model*): MTP becomes ~2.3x on all prompts, edits ~20x, and n-gram + MTP chain
-   cleanly (n-gram for copies, MTP for new text). With the ~8% of per-token work that is not weights still
-   scaling with K, edits drop to ~7x and the rest stay at ~2x: that per-token work is the next bottleneck.
+   cleanly (n-gram for copies, MTP for new text). If ~8% of a plain step of non-weight work still scales with each
+   extra token, edits drop to ~7x and the rest stay at ~2x: that per-token work is the next bottleneck (8% is a
+   pessimistic bound; the CPU-side part measured ~1.3% per extra token).
 6. **For the FPGA design:** support K activation vectors per weight pass (8–16 lanes), and plan the CPU side too:
    the CPU kernel's per-column cost, not the FPGA, sets the system's T(K) as long as the CPU holds most rows.
 7. **Two things to fix in the fork, found on the way:** `ngram-cache` keeps its state across requests (`begin()`
    is a no-op), so it indexes each new prompt only from the previous request's length on and drafts stale
    statistics: measured 0.53–0.83x of plain, reproduced exactly offline. And `GGML_OP_OFFLOAD_MIN_BATCH` (default
    32) decides half the copy speed: 12 is ~10% faster here, "never" is 2x slower.
-
 
 ## Recommended config, paired measurement
 
