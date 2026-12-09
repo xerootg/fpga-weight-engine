@@ -84,10 +84,17 @@ Two details in the server matter a lot on this model:
    and 0 for n-gram types. With n-gram drafting alone, every partly rejected draft takes the other path: restore a
    full checkpoint of the sequence state, then re-decode the accepted tokens in one more pass ("replay"). A replay
    costs one extra target pass; it also yields one extra token, so it is not a total loss.
-2. **`ngram-cache` barely learns from generated text.** Each draft call adds only n-grams lying wholly inside the
-   newly appended chunk (`common_ngram_cache_update(..., tokens_new, tokens_new.size())` on the chunk alone). Chunks
-   are 1 to a few tokens, so 2- to 4-grams from the output almost never enter the cache; it drafts from the prompt.
-   The simulator models both the real behaviour and a fixed variant (`cache_fixed`).
+2. **`ngram-cache` has two state bugs in the server integration.**
+   (a) It barely learns from generated text: each draft call adds only n-grams lying wholly inside the newly
+   appended chunk (`common_ngram_cache_update(..., tokens_new, tokens_new.size())` on the chunk alone). Chunks are
+   1 to a few tokens, so 2- to 4-grams from the output almost never enter the cache.
+   (b) **Its state survives across requests.** `begin()` is a no-op, so the context cache keeps the previous
+   request's n-grams, and `cache_size` keeps the previous request's length: the new prompt is indexed only from
+   that position on. In the box run (one server, prompts in a row) B_edit came right after A_new (584 tokens), so
+   the first ~585 tokens of the pasted file were never indexed and the cache drafted Rust statistics into a Python
+   reprint. The simulator reproduces the measured result exactly when it carries the state over (B_edit 1.10 and
+   C_tests 1.07 tokens per pass, measured 1.10 and 1.07); with a fresh state per request the same algorithm gives
+   6.17 tokens per pass on B_edit. Fix: reset the per-sequence state in `begin()`.
 
 ## Method
 
@@ -146,14 +153,22 @@ column.
 Server runs, 512 greedy tokens each (`results.csv`, logs in `logs/`). "tok/pass" is generated tokens per target
 forward pass (replays counted as passes), from `parse_log.py`.
 
-| prompt | plain tok/s | MTP n2 tok/s (mean len) | ngram-simple tok/s (tok/pass) | ngram-map-k tok/s |
-|---|---|---|---|---|
-| A_new (new code) | 4.20 | 4.03 (2.68) | 3.58 (1.00, no drafts) | – |
-| B_doc (edit, whole file) | 4.07 | 4.01 (2.96) | **15.34** (7.76) | 14.55 |
-| B_edit (edit, whole file) | 3.92 | 4.34 (2.98) | **14.87** (7.64) | 14.01 |
-| C_boiler (boilerplate) | 4.13 | 4.29 (2.89) | 3.48 (1.00, no drafts) | – |
-| C_tests (tests for pasted file) | 3.75 | 4.24 (2.89) | 3.30 (1.03) | 3.07 |
-| D_prose | 3.94 | 3.40 (2.24) | 3.49 (1.00, no drafts) | – |
+| prompt | plain tok/s | MTP n2 tok/s (mean len) | ngram-simple tok/s (tok/pass) | ngram-map-k tok/s | ngram-mod tok/s (tok/pass) |
+|---|---|---|---|---|---|
+| A_new (new code) | 4.20 | 4.03 (2.68) | 3.58 (1.00, no drafts) | – | – |
+| B_doc (edit, whole file) | 4.07 | 4.01 (2.96) | **15.34** (7.76) | 14.55 | 10.87 (3.68) |
+| B_edit (edit, whole file) | 3.92 | 4.34 (2.98) | **14.87** (7.64) | 14.01 | 11.65 (4.38) |
+| C_boiler (boilerplate) | 4.13 | 4.29 (2.89) | 3.48 (1.00, no drafts) | – | – |
+| C_tests (tests for pasted file) | 3.75 | 4.24 (2.89) | 3.30 (1.03) | 3.07 | 3.71 (no drafts) |
+| D_prose | 3.94 | 3.40 (2.24) | 3.49 (1.00, no drafts) | – | – |
+| E_tool (agent edit call) | 3.74 | 4.40 (–) | 3.31 (65 drafted, 3 accepted) | 3.35 (no drafts) | 3.73 (no drafts) |
+| E_shell (agent shell call) | 3.96 | 4.72 (–) | 3.48 (48 drafted, 3 accepted) | 3.33 (no drafts) | – |
+
+(E rows come from a later set of runs; "–" = not run.)
+
+`ngram-cache` (measured, same box): A_new 3.47, B_edit **2.27**, C_tests **2.00**, D_prose 3.27 tok/s; 15–21% of
+drafted tokens accepted, 84–110 checkpoint restores per 512 tokens. Slower than plain everywhere, including the
+reprint prompt, because of the stale-state bug above. It also changed the output of A_new and D_prose (see below).
 
 Plain decode varied between runs because of the other labs' CPU jobs: in the ngram-simple run the prompts that drew
 no drafts at all (A_new, C_boiler, D_prose) ran 12–17% slower than in the plain run, which is load, not drafting.
@@ -161,6 +176,10 @@ Within the ngram-simple run, B_edit is 4.2x the speed of the undrafted prompts; 
 
 What the logs show:
 
+- **ngram-mod copies later.** With n_match 24 / n_min 48 it needs a 24-token match and a 48-token chain before
+  drafting, so it drafted 9–12 times (56-token drafts, 68–75% accepted) and left 105–130 tokens to plain steps:
+  3.7–4.4 tokens per pass, ~25% behind ngram-simple, as the simulator predicted for B_edit (4.61; it predicted
+  5.28 for B_doc, where the real hash table's low-acceptance resets cost more than the model of it).
 - **Edit-and-reprint is where lookup pays.** ngram-simple drafted 14 times in B_edit and B_doc, mostly full 48-token
   drafts, accepted 76–82% of drafted tokens, and produced 7.6–7.8 tokens per pass. The offline simulator
   predicted 7.76 (B_edit) and 7.88 (B_doc) tokens per pass for the same streams (exact replay of the algorithm), so the
@@ -180,13 +199,14 @@ What the logs show:
   other jobs load the CPU. Even with every draft accepted, MTP tops out at 5.35 tok/s (k = 6) here.
 - **Tool calls are MTP's best case.** E_tool / E_shell: plain 3.74 / 3.96 tok/s, MTP 4.40 / 4.72 (+18–19%,
   acceptance 84%, output identical), ngram-simple 3.31 / 3.48 (65 tokens drafted, 3 accepted: slower).
-- **Output equivalence at temperature 0.** Every n-gram run produced token-identical output to plain decoding (all
-  prompts, including runs with partial accepts and checkpoint replays). MTP changed the output in 2 of 6 prompts
+- **Output equivalence at temperature 0.** ngram-simple, map-k and mod produced token-identical output to plain
+  decoding on every prompt, including runs with partial accepts and checkpoint replays. ngram-cache changed A_new
+  and D_prose, MTP changed 2 of 6 prompts
   (A_new at token 23: "A token-bucket rate limiter" vs "A thread-safe token-bucket rate limiter"; D_prose at token
   144: "occurs is critical" vs "happens is crucial"). Both are near-ties flipped by different arithmetic in a
   multi-token pass (batched kernels sum in a different order). Speculative decoding is lossless only up to the
-  target's batch invariance; the n-gram runs were identical because their batched passes fell on copied text,
-  where the model is never close to a tie. (The fork has an "exact speculation" mode, `LLAMA_SPEC_EXACT`, not
+  target's batch invariance: ngram-cache and MTP put short multi-token passes everywhere, including on near-ties,
+  while ngram-simple/map-k/mod only batch on copied text, where the model is never close to a tie. (The fork has an "exact speculation" mode, `LLAMA_SPEC_EXACT`, not
   tested here.)
 
 ### The PCIe offload threshold decides half of the copy speed
@@ -222,7 +242,7 @@ model = the T(K) curve of Result 1; no recurrent snapshots (n-gram-only runs rep
 | map-k n12 m48 (default) | 1.00 | 3.57 | 3.43 | 1.00 | 0.97 | 1.00 |
 | mod n8 (chain to 64) | 0.99 | 3.95 | 3.47 | 1.00 | 0.86 | 1.00 |
 | mod n24 n_min 48 (default) | 1.00 | 2.94 | 2.61 | 1.00 | 1.00 | 1.00 |
-| cache (as implemented) | 0.92 | 1.58 | 1.73 | 0.99 | 0.69 | 0.87 |
+| cache, fresh state per request | 0.92 | 1.58 | 1.73 | 0.99 | 0.69 | 0.87 |
 | cache, generated text indexed | 0.65 | 1.62 | 1.76 | 0.84 | 0.68 | 0.63 |
 | longest suffix match ≥ 6, draft 32 | 1.00 | 4.20 | 4.22 | 1.00 | 1.00 | 1.00 |
 
@@ -360,7 +380,7 @@ tokens), and one lookup per pass is microseconds, but that memory is wanted for 
 | tried | result | what would have to change |
 |---|---|---|
 | Short n-gram keys (2–4 tokens) | slower than plain on every prompt (0.69–0.96x, sim) | a flat verifier: then n = 2–3 gives 1.2–1.45x on new code, tests and boilerplate |
-| `ngram-cache` (the `llama-lookup` algorithm) | drafts on everything, 0.69–0.92x on non-copy prompts (sim) | same; plus its update bug (generated text never enters the cache) fixed |
+| `ngram-cache` (the `llama-lookup` algorithm) | measured 0.51–0.87x everywhere (stale state across requests); fixed state: still drafts on everything, 0.69–0.92x on non-copy prompts, 1.7x on reprints (sim) | the two state fixes, and a flat verifier |
 | `ngram-mod` defaults (n_match 24, n_min 48) | starts copying late, ~25% behind ngram-simple on edits (sim) | these defaults suit very long agentic rewrites; for file edits use n ≈ 8 |
 | MTP alone | ±10% on code, −14% on prose, +18% on tool calls | a flatter T(K) (K = 3 at ≤ 1.3 plain steps), or an idle CPU |
 | Corpus prior (REST-like, static 5-gram) | ≤ 6% more tokens per pass, every drafting setting slower | a much larger, user-specific corpus and a flat verifier; still competes with MTP |
