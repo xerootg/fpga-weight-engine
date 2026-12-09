@@ -9,30 +9,45 @@ Everything below is measured unless marked *estimate*.
 
 ## Short answer
 
-1. **The best lookup idea is sparse attention over the KV cache, and it is a software win on the CPU, not an FPGA
-   job.** A key index that is a 32-dimension low-rank projection of each key (34 bytes per key-head, 3% of the f16 KV
-   bytes) finds the keys that matter almost as well as exact scores. Rows read plus index come to about 15% of the
-   f16 KV bytes (28% of q8_0) at about 4% error in each attention head's output. Random-hyperplane hashing
-   (SimHash) is much worse at every size tried.
-2. **It only pays at long context.** At 8k tokens the KV cache is 2% (q8_0) to 4% (f16) of the bytes read per token;
-   at 32k it is 8–14%; at 128k it is 25–39%. Sparse KV with the low-rank index would make decode about 5% faster
-   at 32k and about 18% faster at 128k, against a q8_0 cache (*estimate* from the byte budget).
-3. **The FPGA cannot take the index scan off the CPU.** Selection must use the current token's query: a selection
-   made with the previous token's query loses a lot (head-output error 4.3% → 10.7%), so the scan sits on the serial
-   critical path of every full-attention layer. A serial scan on the FPGA's DDR4 (~9 GB/s) is about 7× slower
-   than the same scan on host memory, and the index is so small that the CPU does it in tens of microseconds
-   per layer.
-4. **The other hashing ideas don't remove enough bytes to matter:**
-   - n-gram lookup costs 0.6 ms at 2M tokens of context with a linear scan, and 30–70 ns with a hash table,
-     against ~220 ms per token.
-   - The FFN input carries no reusable signature: a token's nearest neighbour in the context has a mean cosine of
-     only 0.27–0.50, and hash-based predictors do worse than a fixed hot set.
-   - The weights have no duplicate blocks to dedup.
-   - Prefix dedup saves prefill time, not decode bytes, and host RAM holds those caches better than the FPGA.
-5. **lm_head pruning:** see the lm_head section below.
+1. **Biggest finding (not hashing):** past a few thousand tokens of context, CPU decode is held back by the
+   *attention kernel's compute*, not by KV bytes.
+   - Measured on IQ4_XS, `-ngl 12`, 8 threads, f16 KV: 3.32–3.48 tok/s at depth 0, 2.70–2.77 at 8k and 1.43 at
+     32k.
+   - The node profile at 8k: `FLASH_ATTN_EXT` takes 68.5 ms per token (5.3 ms in each of the 13 CPU
+     full-attention layers). Reading those KV bytes would take 7 ms at 62 GB/s, so the kernel runs at about a
+     tenth of its byte bound.
+   - Consistent with that: 16 threads beat 8 at 8k (3.07 vs 2.70 tok/s), and a q8_0 KV cache is *slower* than f16
+     (2.57 tok/s), because the CPU split-KV decode path only takes f16/f32.
+2. **The best lookup idea is a low-rank key index that picks which keys to attend to.** It attacks that
+   bottleneck: it cuts key visits 4–7×, as well as bytes.
+   - The index is a 32-dimension int8 projection of each key (34 B per key-head, 3% of the f16 KV bytes). It finds
+     the keys that matter nearly as well as exact scores: union rows read 21.5%, softmax mass 0.95, about 4%
+     error in each head's output.
+   - Random-hyperplane hashing (SimHash) and sign codes are much worse at every size tried.
+   - The kernel benchmark on real tensors is in "Sparse attention on the CPU, measured".
+3. **The FPGA cannot run the index.**
+   - Selection must use the current token's query: choosing with the previous token's query raises the
+     head-output error from 4.3% to 10.7%. So the scan sits on the serial critical path of every full-attention
+     layer.
+   - A serial scan on the FPGA's DDR4 (~9 GB/s) is about 7× slower than on host memory, and the CPU does the scan
+     in about a millisecond per token at 32k.
+   - The fabric itself is no problem: a 4-key-per-clock Hamming selector closes timing at 333 MHz in 763 LUTs.
+4. **The other hashing and lookup ideas measured near zero:**
+   - n-gram lookup: 0.6 ms at 2M tokens with a linear scan, 30–70 ns with a hash table, against ~300 ms per
+     token.
+   - FFN input signatures: nearest-neighbour cosine is only 0.27–0.50, and hash predictors lose to a fixed hot
+     set.
+   - Weight dedup: no duplicate blocks.
+   - Prefix dedup: saves prefill time, not decode bytes, and belongs in host RAM.
+   - Bloom filters: nothing to gate.
+5. **lm_head pruning is lossy** (top-1 hit 97–99% at 13–17% of the rows), so it is unusable for exact output. It
+   is usable on the *draft* side of MTP, where verification stays exact:
+   - Restricting the draft's lm_head to tokens seen in the context plus the first 32k ids reads 13% of the rows
+     and keeps top-1 97% of the time, with no index at all.
+   - With 2 MTP drafts per step that saves ~1.5 GB of the ~15.6 GB read per step (*estimate*).
 6. **The pattern behind all of this:** the FPGA helps only with work that can run *alongside* the CPU inside one
-   operation (row split of weights, or a split-K share of attention). Anything that is a serial lookup in
-   front of the next operation must be fast, and the FPGA's memory is the slowest memory in the box.
+   operation (row split of weights, or a split-K share of attention). A serial lookup in front of the next
+   operation must be fast, and the FPGA's memory is the slowest in the box.
 
 ## Setup
 
@@ -63,7 +78,27 @@ KV per token over the 16 full-attention layers: f16 64 KiB, q8_0 34 KiB, q4_0 18
 | 128k | 8.59 GB | 4.56 GB | 38.5% / 24.9% | 2.78 / 3.39 |
 | 256k | 17.2 GB | 9.1 GB | 55.6% / 39.9% | (f16 does not fit in 32 GB with the model) |
 
-Measured decode at depth: see the "Decode vs depth" section (added when the run finishes).
+### Measured: decode vs depth (`data/hashing/tg_depth.csv`, `decode_depth_variants.csv`, `decode_profile_depth.txt`)
+
+| config (IQ4_XS, fa on, f16 KV unless noted) | depth 0 | 8k | 32k |
+|---|---|---|---|
+| `-ngl 12 -t 8`, llama-bench `-n 32 -r 2` | 3.48 | 2.77 | 1.43 |
+| `-ngl 12 -t 8`, `-n 16 -r 1` (profiled run) | 3.32 | 2.70 | |
+| `-ngl 12 -t 16` | | 3.07 | |
+| `-ngl 12 -t 8`, q8_0 KV | | 2.57 | |
+| `-ngl 0 -t 8` | 2.61 | 2.21 | |
+
+The byte model predicts 3.48 → 3.40 (8k) → 3.17 (32k) for this split; the measured drop is about 10× larger.
+- Per-node CPU profile (`GGML_CPU_NODE_PROFILE`, thread-0 wall time, averaged over 16 decode steps): at depth 0
+  `MUL_MAT` is 245 of 276 ms. At 8k, `FLASH_ATTN_EXT` adds 68.5 ms (5.1–5.4 ms per layer, all 13 CPU
+  full-attention layers alike) and nothing else changes.
+- The CPU decode path (ggml `ops.cpp`, split-KV) splits the keys across threads and runs each of the 24 query heads
+  over its thread's key chunk on its own. Every K/V row is therefore visited 6 times (once per query head of its
+  GQA group), each visit doing an f16 dot, an `expf` and a 256-wide f16→f32 axpy. That is about 200 ns per
+  key-visit per thread: per-key work, not bandwidth.
+- **Consequence:** at depth, the levers are fewer key visits (sparse selection) and cheaper visits (GQA-grouped
+  kernel, which lets K/V rows be read once per group). Both come before any FPGA question. Also: `GET_ROWS` costs
+  12.5 ms per token even at depth 0, which is worth a look by the profile lab.
 
 **So:** below ~16k context, KV tricks cannot gain more than a few percent; weights dominate. Agent sessions with
 long tool transcripts reach 32k–128k, and there KV becomes the second-largest consumer.
@@ -192,7 +227,7 @@ Draft lookup cost on one CPU core, real token ids of the code prompt tiled up to
 | 128k | 84 µs | 22 ns | 22 ns |
 | 2M | 569 µs | 68 ns | 38 ns |
 
-At ~220 ms per token, even the naive scan at 2M tokens is 0.26% of a token. A hash table makes it free. **The FPGA
+At ~300 ms per token, even the naive scan at 2M tokens is 0.26% of a token. A hash table makes it free. **The FPGA
 has nothing to accelerate here.** The value of n-gram drafting lies in how many drafts get accepted, not in how
 fast the lookup runs. Teacher-forced redundancy of this code prompt (`ngram_redundancy.csv`): the previous 4 tokens
 occurred before at 45% of positions, and the token that followed them last time is right 68% of the time
@@ -250,9 +285,28 @@ The 2 GB of FPGA DDR could hold a ~1.7 G-entry filter at 1% false positives, but
   of 19.9 M 32-byte chunks of the 4-bit plane, only one repeats. Quantized weights are noise-like, as the README says.
   **Negative, permanently.**
 - **Activation memoization across tokens:** ruled out by the cosine numbers in idea 3.
-- **lm_head pruning** (output.weight, 874 MB, 6.5% of all bytes per token): an IVF index (k-means clusters of
-  vocabulary rows) reads only the clusters whose centroid scores high; a provable variant uses Cauchy–Schwarz cluster
-  bounds. Results: see the lm_head section below.
+- **lm_head pruning** (output.weight, 874 MB as Q5_K, 6.5% of all bytes per token). The test used real final
+  hidden states (256 positions) against the dequantized matrix. The targets exclude the 276 special tokens
+  (ids ≥ 248,044), which are always read: on this prompt `<|im_end|>` is the raw argmax at every position, a quirk
+  that would otherwise make top-1 trivial. Results are in `lmhead_lowrank_summary.txt`,
+  `lmhead_static_subsets.txt` and `lmhead_ivf_rows.csv`.
+  - *k-means IVF* degenerates: the vocabulary rows share a large common component, so clustering collapses (median
+    cluster size 2, one cluster of 64,890 rows).
+  - *Exact pruning* with Cauchy–Schwarz cluster bounds has to read 99.6% of the rows, because the bounds are too
+    loose in 5,120 dimensions (cluster radius is 0.57 of the row norm). **Negative.**
+  - *Two-stage low-rank* (int8 projection on the top-r directions of WᵀW, then exact rows for the top candidates):
+    reading 9% of the bytes keeps top-1 94.5% of the time (r=256, 2% candidates); reading 17% keeps it 98.8%
+    (r=512). A basis taken from the hidden states, fitted on half the positions and tested on the other half, is
+    no better at the same bytes.
+  - *Static subsets, no index at all:* restricting to the 1,956 distinct tokens of the context (0.8% of rows) keeps
+    top-1 86.7% of the time. Context tokens plus the first 32k ids (13% of rows) keep it 97.3%.
+  - Verdict: every variant misses the true argmax 1–3% of the time, which is fatal for exact temperature-0 output.
+    **But the MTP draft head uses the same 874 MB lm_head for every drafted token**, and draft errors only lower
+    acceptance; they never change the output. With `--spec-draft-n-max 2` a step reads ~13.4 GB to verify plus
+    ~2 × (0.87 + ~0.25) GB to draft. Restricting the *draft* lm_head to context ∪ first-32k tokens would save ~1.5 GB
+    per step (~10% of step bytes) for a ~3% drop in per-token draft agreement (*estimate*, worth a direct test by the
+    lookup/MTP lab). This is FR-Spec's frequency-ranked draft vocabulary plus a context-token set: a lookup idea, but
+    a CPU one.
 - **DeltaNet state** (302 MB/token read and written, 2.2%): fixed size; the CPU's cache hierarchy holds a 3 MB
   per-layer state poorly while weights stream past. Not a hashing problem; noted for the profile lab.
 
@@ -260,32 +314,38 @@ The 2 GB of FPGA DDR could hold a ~1.7 G-entry filter at 1% false positives, but
 
 | rank | idea | bytes saved per token | where it should run | FPGA feasibility | what it exposes next |
 |---|---|---|---|---|---|
-| 1 | low-rank KV index plus sparse KV fetch | 0.8 GB at 32k, 3.3 GB at 128k (vs q8_0) | CPU | fabric trivial, but the serial scan is 7× slower on FPGA DDR | GQA union (×2.7), per-layer latency of the scan, end-to-end quality (KLD, JSON) not yet measured |
-| 2 | FPGA as split-K KV partner (not hashing) | ~13% of KV bytes moved off the host bus | FPGA + CPU in parallel | needs an exp/softmax unit and per-token KV writes; DDR shared with the weight slice | competes with the M1 weight slice for 2 GB and 9 GB/s |
+| 1 | low-rank KV index plus sparse attention (CPU) | KV bytes ×0.15–0.25 *and* key visits ×0.2; at 8k, ~55 of 68 ms of attention per token; at 32k, most of the ~400 ms (see "Sparse attention on the CPU, measured") | CPU | fabric trivial, but the serial scan is 7× slower on FPGA DDR and cannot be overlapped | GQA union (×2.7), end-to-end quality (KLD, JSON) not yet measured, then weights again |
+| 2 | draft-only lm_head restriction (context ∪ frequent ids) | ~1.5 GB per MTP step of ~15.6 GB | CPU | – | draft acceptance; needs a test in the MTP path |
 | 3 | exact ffn_down column skip after SwiGLU | up to ~1.5 GB (half of ffn_down) *estimate* | CPU, or FPGA with a transposed layout | layout is free on the FPGA | quality vs threshold; the ffn-sparsity lab |
-| 4 | lm_head pruning | ≤0.87 GB | CPU | – | see the lm_head section |
+| 4 | FPGA as split-K KV partner (not hashing) | ~13% of KV bytes moved off the host bus | FPGA + CPU in parallel | needs an exp/softmax unit and per-token KV writes; DDR shared with the weight slice | competes with the M1 weight slice; pointless while the CPU attention kernel is compute-bound |
 | 5 | prefix and KV dedup | 0 decode bytes; saves prefill seconds | host RAM, NVMe | none | checkpoint size of the hybrid state |
 | 6 | n-gram lookup | 0 bytes; the lookup is already µs | CPU | pointless | acceptance rate, not lookup speed |
-| – | FFN signature hashing, Bloom filters, weight dedup | ~0 | – | – | – |
+| – | exact lm_head pruning, FFN signature hashing, Bloom filters, weight dedup | ~0 | – | – | – |
 
 ## What the chain of bottlenecks says
 
-The chain runs like this:
-- Hashing removes bytes. Once the KV bytes are cut, long-context decode is weight-bound again.
-- Weight-bound decode is exactly what the milestone 1 row split addresses.
-- Each of those is bounded by the FPGA's 9 GB/s against the host's 62 GB/s.
+1. The lab set out to remove *bytes*. At long context it found that bytes are not the limit: the CPU attention
+   kernel runs at about a tenth of its byte bound.
+2. So the first win is cutting *key visits*: sparse selection (this lab) and a GQA-grouped kernel (a plain kernel
+   fix; 2.5× in the benchmark below).
+3. Once those land, long-context decode is weight-bound again, and the milestone 1 row split is the lever.
+4. The row split is capped by the FPGA's 9 GB/s against the host's 62 GB/s.
 
-Through the whole chain, the FPGA's role stays "a second memory bus that works in parallel". It never becomes a
-"smart lookup engine", because every lookup worth doing is small, serial and latency-critical, and the FPGA's
-DDR4 is the slowest memory in the system. What would change that: a board with HBM or much wider DDR (then the
-FPGA becomes the *fastest* memory, and serial scans and attention belong there), or a workload with many
-independent sequences, so the scan for one sequence overlaps the compute of another (batch serving, not one agent).
+Through the whole chain the FPGA stays "a second memory bus that works in parallel". It never becomes a "smart
+lookup engine": every lookup worth doing is small, serial and latency-critical, and the FPGA's DDR4 is the slowest
+memory in the system. Two things would change that:
+- A board with HBM or much wider DDR: then the FPGA has the *fastest* memory, and serial scans and attention
+  belong there.
+- A workload with many independent sequences, so that the scan for one sequence overlaps the compute of another
+  (batch serving, not one agent).
 
 ## Next steps
 
-1. Put low-rank sparse attention in llama.cpp, CPU only, behind a flag. Measure decode tok/s at 32k/64k, KLD against
+1. Fix the CPU decode attention first: GQA-grouped split-KV (read each K/V row once for its 6 query heads), and
+   allow quantized KV on the split-KV path. This is not hashing, but it is the measured bottleneck at depth.
+2. Put low-rank sparse attention in llama.cpp, CPU only, behind a flag. Measure decode tok/s at 32k/64k, KLD against
    full attention, and top-1 and tool-call JSON agreement at temperature 0.
-2. Test whether the GQA union can be shrunk with a shared selection for all 6 heads (rank by the max or the sum of
+3. Test whether the GQA union can be shrunk with a shared selection for all 6 heads (rank by the max or the sum of
    the per-head low-rank scores).
-3. Fit the PCA basis out of sample (on the prefill, or on another document) and check the drop.
-4. Repeat on a prompt with tool-call transcripts (repeated JSON schemas) and at 64k.
+4. Fit the PCA basis out of sample (on the prefill, or on another document) and check the drop.
+5. Repeat on a prompt with tool-call transcripts (repeated JSON schemas) and at 64k.
