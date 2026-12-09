@@ -409,3 +409,28 @@ use `BEATS_W / (BEATS_W + STALL_DDR + STALL_OUT)` for the streaming rate and `RD
   0x3000, GPIO 1 0x4000 (4 KiB), engine 0x6000 (8 KiB, segment `fwe_0/s_axil/reg0`); `fwe_0/m_axi` sees DDR4 at
   0 (2 GiB). The engine's clock propagates as 333.25 MHz in the `ui_clk` domain.
 - `hw/syn/rtl_elab.tcl`: `fwe_axi_wrap` elaborates in Vivado synthesis with no errors.
+
+## 11. Hardware results (2026-12-09)
+
+First full build (Vivado 2026.1, `hw/shell/build_fwe.tcl`, 2 jobs): timing met at 333 MHz on the first try,
+WNS +0.117 ns, WHS +0.010 ns. Utilization: 58,851 LUTs (27%), 94 block RAM tiles (20%), 34 DSPs (2%).
+MIG calibrated at DDR4-2666 with DQS gate tracking running. Loaded over JTAG with the hot-plug reload recipe.
+
+| test | result |
+|---|---|
+| H0 bring-up (`fwe_test id`) | ID/PARAMS read back (R=4, LAT=13, FDEPTH=512, NB_MAX=128), PASS |
+| H1 refgen jobs, ggml AVX2 reference | 18 jobs, 344 rows, 0 mismatches, PASS (K = 256 ... 32768, incl. ffn_down K = 17408) |
+| H2 random stress, seed 777 | 1,000 jobs, 34,756 rows, 313.7 MB of weights, 0 mismatches, PASS |
+| H4 1 GiB stream (116,104 rows x K = 17408) | 7.66 GB/s, 0.719 beats/cycle, 0 mismatches, PASS |
+| H4 27B-sized calls (ffn_up 2264 rows x 5120, ffn_down 668 rows x 17408), 20 calls each | engine ~810 us, call median ~925 us, host overhead ~117 us |
+
+What the counters say:
+- The engine itself never stalls on its output (`stall_out` 0). About 28% of cycles wait on DDR4 (`stall_ddr`):
+  the read path delivers 0.72 beats per cycle against a 1.0 beat/cycle pipeline. That is the MIG's sustained read
+  efficiency on this 32-bit interface with 2 KiB bursts and a single read ID; it is the next bottleneck inside the
+  card (candidates: longer bursts, more read IDs / bank-interleaved address order, refresh scheduling).
+- Host overhead per call (~117 us, mostly XDMA descriptor setup and completion) is ~13% of a 27B-sized call. At
+  ~200 offloaded matmuls per token that is ~23 ms per token; batching several matrices per job or a command queue
+  in DDR4 removes most of it.
+- Small jobs (a few groups) run at 4-5 GB/s because the fixed start/drain cost (~130 cycles drain, first-read
+  latency ~80-600 cycles) is not amortized.
