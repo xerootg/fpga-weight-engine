@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Compile and run the XSIM benches in batch mode.
 # Usage: hw/sim/run_sim.sh <vector dir> [fma|dot|all] [extra xsim plusargs...]
 # Expects Vivado's settings64.sh already sourced (xvlog/xelab/xsim on PATH), or VIVADO_SETTINGS set.

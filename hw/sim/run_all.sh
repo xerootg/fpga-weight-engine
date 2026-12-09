@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Build the reference generators, produce vectors, run both benches.
 # Usage: hw/sim/run_all.sh [llama.cpp dir] [vector dir] [seed]
 set -euo pipefail

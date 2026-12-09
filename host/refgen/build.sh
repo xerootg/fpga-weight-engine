@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Build refgen and fmagen against a llama.cpp checkout that has been built with CMake (x86, GGML_NATIVE=ON).
 # Usage: host/refgen/build.sh [llama.cpp dir] [out dir]
 set -euo pipefail
