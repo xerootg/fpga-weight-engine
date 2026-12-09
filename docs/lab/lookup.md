@@ -383,8 +383,8 @@ through the CPU's kernel, so the system's T(K) is set by the CPU kernel, not by 
 ### Tool-call turns (E_tool, E_shell)
 
 After a `read_file` tool result holding the whole file, the model's next turn is short: one `edit_file` call with a
-3-line `old_string` (87 tokens), or one `run_shell` call (27 tokens). The default n-gram drafters drew no drafts at
-all on either (map-k run). The simulator (exact replay of the same token streams) gives 1.05–1.35 tokens per pass
+3-line `old_string` (87 tokens), or one `run_shell` call (27 tokens). map-k and mod drew no drafts on either; ngram-simple
+drafted 48–65 tokens and 3 were accepted (both turns slower than plain). The simulator (exact replay of the same token streams) gives 1.05–1.35 tokens per pass
 for the n-gram drafters; on this box that is 0.66–0.92x (slower than plain), with a flat verifier 1.05–1.5x.
 
 Two reasons:
