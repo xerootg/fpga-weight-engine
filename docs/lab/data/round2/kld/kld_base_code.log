@@ -1,0 +1,27 @@
+0.00.472.781 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 12, abort
+0.00.731.027 W model has unused tensor blk.64.attn_norm.weight (size = 20480 bytes) -- ignoring
+0.00.731.032 W model has unused tensor blk.64.post_attention_norm.weight (size = 20480 bytes) -- ignoring
+0.00.731.037 W model has unused tensor blk.64.attn_q.weight (size = 51609600 bytes) -- ignoring
+0.00.731.039 W model has unused tensor blk.64.attn_k.weight (size = 5570560 bytes) -- ignoring
+0.00.731.041 W model has unused tensor blk.64.attn_v.weight (size = 5570560 bytes) -- ignoring
+0.00.731.048 W model has unused tensor blk.64.attn_output.weight (size = 25804800 bytes) -- ignoring
+0.00.731.050 W model has unused tensor blk.64.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.00.731.052 W model has unused tensor blk.64.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.00.731.054 W model has unused tensor blk.64.ffn_gate.weight (size = 73113600 bytes) -- ignoring
+0.00.731.056 W model has unused tensor blk.64.ffn_down.weight (size = 73113600 bytes) -- ignoring
+0.00.731.070 W model has unused tensor blk.64.ffn_up.weight (size = 73113600 bytes) -- ignoring
+0.00.731.072 W model has unused tensor blk.64.nextn.eh_proj.weight (size = 43008000 bytes) -- ignoring
+0.00.731.075 W model has unused tensor blk.64.nextn.enorm.weight (size = 20480 bytes) -- ignoring
+0.00.731.077 W model has unused tensor blk.64.nextn.hnorm.weight (size = 20480 bytes) -- ignoring
+0.00.731.083 W model has unused tensor blk.64.nextn.shared_head_norm.weight (size = 20480 bytes) -- ignoring
+0.18.187.627 I cmn          init: llama threadpool init, n_threads = 8
+0.18.601.915 I 
+0.18.602.004 I system_info: n_threads = 8 (n_threads_batch = 8) / 20 | CUDA : ARCHS = 860 | USE_GRAPHS = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.18.602.487 I perplexity: saving all logits to q6k-code.kld
+0.18.602.491 I perplexity: tokenizing the input ..
+0.18.615.042 I perplexity: tokenization took 12.549 ms
+0.18.615.052 I perplexity: calculating perplexity over 16 chunks, n_ctx=512, batch_size=512, n_seq=1
+0.22.039.755 I perplexity: 3.36 seconds per pass - ETA 0.88 minutes
+[1]3.8225,[2]3.1234,[3]3.3485,[4]3.1093,[5]2.8943,[6]2.8354,[7]2.7209,[8]2.4850,[9]2.4080,[10]2.3119,[11]2.2282,[12]2.1697,[13]2.1359,[14]2.1224,[15]2.1750,[16]2.2048,
+1.12.192.890 I Final estimate: PPL = 2.2048 +/- 0.05917
+

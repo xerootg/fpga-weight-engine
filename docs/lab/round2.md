@@ -307,3 +307,46 @@ in the same lock hold (mean ± half-range over the four samples; T in ms, ratio 
   This run agrees with round 1 (1.44) and with the single-matrix ratio (1.41); the earlier one is the outlier.
 - Quality of the pure-Q4_K requant against Q6_K (same 16 wiki chunks as the sparsity check below): see the KLD
   table further down.
+
+## ffn-sparsity quality against the same Q6_K reference (`tools/round2/sparse_cb.h`, `kldjob.sh`, `data/round2/kld/`)
+
+Round 1 compared sparsity KLD (against dense IQ4_XS, 667 wiki tokens, and the model's own greedy code output) with
+the quant table (against Q6_K, 20k wiki tokens). Here everything is against Q6_K logits on the same tokens:
+
+- `ppl_sparse` is `llama-perplexity` plus an eval callback that zeroes all but the top-keep fraction (by |value|)
+  of each token's `ffn_down` input a, FFN input x and attention-block input, before the matmuls read them (the
+  ffn-sparsity lab's TEAL-style policy). CPU-only (`-ngl 0`, 16 threads), so the dense row is the CPU path too.
+- Texts: the first 16 × 512 tokens of wikitext-2 test, and 16 × 512 tokens of human-written code (llama.cpp's
+  `gguf_reader.py`, `simple.cpp`, the start of `perplexity.cpp` and `quants.py`). Q6_K reference logits for both
+  were written for this run. Public code may be in the training data; the model's PPL on it is 2.20.
+- KLD over the second half of each 512-token window (llama-perplexity's convention), mean ± its standard error.
+
+| model / policy (keep a : x : attn) | bytes saved | wiki KLD | wiki top-1 | code KLD | code top-1 |
+|---|---|---|---|---|---|
+| UD-IQ4_XS dense, GPU path | 0 | 0.0193 ± 0.0009 | 93.5% | 0.0162 ± 0.0007 | 96.3% |
+| UD-IQ4_XS dense, CPU path | 0 | 0.0197 ± 0.0009 | 93.4% | 0.0170 ± 0.0008 | 96.3% |
+| UD-IQ4_XS, 0.6 : 0.8 : 0.8 | 2.88 GB (21%) | 0.0289 ± 0.0011 | 91.7% | 0.0244 ± 0.0011 | 95.7% |
+| UD-IQ4_XS, 0.4 : 0.7 : 0.7 | 4.33 GB (32%) | 0.0621 ± 0.0027 | 89.4% | 0.0474 ± 0.0020 | 93.8% |
+| pure Q4_K requant (from Q6_K, no imatrix) | −1.0 GB | 0.0299 ± 0.0011 | 90.8% | 0.0234 ± 0.0009 | 95.3% |
+
+Round 1's quant table for reference (wiki, 40 × 512, against Q6_K): Q4_K_M 0.0103 (16.6 GB), IQ4_XS 0.0193
+(14.4 GB), IQ3_XXS ~0.055 (11.0 GB). The 16-chunk dense IQ4_XS number (0.0193) matches the 40-chunk one.
+
+Findings:
+
+1. **0.6 : 0.8 : 0.8 adds KLD 0.009 (wiki) and 0.007 (human code) on top of IQ4_XS's own 0.019 / 0.017**, about
+   half the IQ4_XS-vs-Q6_K gap, not "below the gap" in the sense of round 1's headline (which compared a
+   sparsity-only KLD of 0.014 with the gap). Per GB saved: 0.0032 (wiki) against 0.0041 for the
+   Q4_K_M → IQ4_XS step and 0.0106 for IQ4_XS → IQ3_XXS. **So the ranking stands: mild input sparsity is still
+   cheaper per GB than the next quant step**, but the margin over Q4_K_M → IQ4_XS is small.
+2. **The self-generated code text understated the cost.** On human code the 0.6 : 0.8 : 0.8 increment is 0.0073
+   (round 1: 0.0044 on the model's own greedy output), and 0.4 : 0.7 : 0.7 costs 0.030 (round 1: 0.0117), 2.6×
+   more. Wiki agrees in direction: 0.4 : 0.7 : 0.7 adds 0.042 here against round 1's 0.048 on a different slice.
+   **At 32% skipped, the cost (0.0097 per GB on wiki, 0.0070 on code) is about that of IQ4_XS → IQ3_XXS
+   (0.0106).** Round 1 said "even" there; that holds.
+3. **The pure-Q4_K requant costs as much quality as 0.6 : 0.8 : 0.8 sparsity** (wiki 0.030 vs 0.029) while
+   reading 1 GB more, but it is 10% faster at K = 1 and its extra token costs 41 ms instead of 112 (P1 above). It
+   was made from Q6_K without an imatrix, so a proper Q4_K mix from the original weights would do better; the
+   UD-Q4_K_M file (0.0103) shows the range.
+4. Still not done: the requantization with blocks along the output axis that the input-major layout needs. See
+   "Not done".
