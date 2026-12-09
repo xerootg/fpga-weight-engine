@@ -8,11 +8,28 @@ price of one (weights read once, K activation vectors), which is what an FPGA we
 Code and raw data: `docs/lab/data/lookup/`. Everything is measured unless marked *model* (computed from measured
 parts) or *estimate*.
 
-DRAFT — results below are being filled in as runs finish.
-
 ## Short answer
 
-(filled in at the end)
+1. **Lookup drafting is a big, free win for exactly one kind of output: reprinting text that is already in the
+   context.** Editing a pasted 214-line file and printing it back went from 3.9–4.1 tok/s to 14.9–15.3 tok/s with
+   the fork's default `--spec-type ngram-simple` (7.6–7.8 tokens per target pass), and to 16.6–16.9 tok/s with
+   `GGML_OP_OFFLOAD_MIN_BATCH=12`. Output was token-identical to plain decoding.
+2. **For everything else it does nothing or hurts.** New code, boilerplate, tests, prose and agent tool calls
+   never repeat 6–12 tokens of earlier text, so the default drafters stay silent; shorter keys fire on accidental
+   matches and are slower than plain decoding. Even a perfect-confidence lookup drafter gets at most 1.03–1.36
+   tokens per pass on those prompts: the next tokens are simply not in the context. A corpus prior (1.75 M tokens
+   of Python) adds ≤ 6%.
+3. **The reason the gains are not larger is the cost of verifying K tokens, not the drafts.** On this box a pass
+   over 2 tokens costs 1.45 plain steps and 3 tokens 2–2.4, because the CPU's share of the weights is compute-bound
+   per extra token. That is also why MTP (85–100% acceptance on code) is a wash here (±10%, +18% on tool calls).
+   Copies only win because 49-token passes are cheap in a different way: ggml streams the CPU's weights to the GPU
+   over PCIe for big batches (a flat ~1.2 s per pass, whatever K). Disabling that halves the copy speed.
+4. **If verification read the weights once for K tokens (the FPGA weight engine's natural mode), the picture
+   changes completely** (*model*): MTP becomes ~2.3x on all prompts, edits ~20x, and n-gram + MTP chain
+   cleanly (n-gram for copies, MTP for new text). With the ~8% of per-token work that is not weights still
+   scaling with K, edits drop to ~7x and the rest stay at ~2x: that per-token work is the next bottleneck.
+5. **For the FPGA design:** support K activation vectors per weight pass (8–16 lanes), and plan the CPU side too:
+   the CPU kernel's per-column cost, not the FPGA, sets the system's T(K) as long as the CPU holds most rows.
 
 ## Setup
 
@@ -337,4 +354,54 @@ What would have to change for a corpus prior to pay: a much larger, closer corpu
 not the stdlib; REST used gigabytes) and a flat verifier that makes low-acceptance drafts free. Even then, it
 competes with MTP for the same tokens. The FPGA's DDR4 could hold a large suffix-array datastore (2 GB is ~500 M
 tokens), and one lookup per pass is microseconds, but that memory is wanted for weights; low priority.
+
+## Negative results, and what would make each one pay
+
+| tried | result | what would have to change |
+|---|---|---|
+| Short n-gram keys (2–4 tokens) | slower than plain on every prompt (0.69–0.96x, sim) | a flat verifier: then n = 2–3 gives 1.2–1.45x on new code, tests and boilerplate |
+| `ngram-cache` (the `llama-lookup` algorithm) | drafts on everything, 0.69–0.92x on non-copy prompts (sim) | same; plus its update bug (generated text never enters the cache) fixed |
+| `ngram-mod` defaults (n_match 24, n_min 48) | starts copying late, ~25% behind ngram-simple on edits (sim) | these defaults suit very long agentic rewrites; for file edits use n ≈ 8 |
+| MTP alone | ±10% on code, −14% on prose, +18% on tool calls | a flatter T(K) (K = 3 at ≤ 1.3 plain steps), or an idle CPU |
+| Corpus prior (REST-like, static 5-gram) | ≤ 6% more tokens per pass, every drafting setting slower | a much larger, user-specific corpus and a flat verifier; still competes with MTP |
+| JSON-escaped index for tool calls | 1.26 → 1.36 tokens per pass on E_tool | agents that send large `old_string`/`content` arguments |
+| Dense local CPU kernel (`GGML_G53C_DENSE=1`) | no change in T(K) | a kernel that dequantizes once and multiplies K columns (see below) |
+| Lookup on agent tool-call turns | no drafts or slower | whole-file writes; with minimal edits there is nothing to copy |
+
+## Where the time goes, and the next bottlenecks
+
+Measured B_edit with ngram-simple (34 s for 512 tokens): 14 copy passes of up to 49 tokens produced 448 tokens in
+~17 s (~1.3 s each, PCIe offload path); 3 replays after partial accepts cost ~4 s; 53 tokens written by the model
+at the edit points took 53 plain steps, ~13 s. Drafting itself is free (the hashing lab measured n-gram lookup at
+30–70 ns with a hash table).
+
+The chain of bottlenecks:
+
+1. **Today: the CPU's per-extra-token cost (T(2)/T(1) = 1.45, T(3)/T(1) = 2–2.4).** It caps MTP at ~1.0–1.2x and
+   forces n-gram drafting to be all-or-nothing. A CPU kernel that dequantizes each IQ4_XS block once and dots it
+   with K int8 activation columns would cut this: the integer MACs for one more column are ~20 G for the CPU-side layers, ~9 ms
+   on 8 cores with AVX-VNNI (*estimate*), against ~105–120 ms per extra column now. This is a software experiment worth
+   doing before any FPGA work, because it is the same "weights once, K vectors" structure.
+2. **Then: the PCIe offload path as the verifier for big passes** (~1.2 s, ~8.7 GB/s). Fine for 49-token copies;
+   a better CPU kernel would take over from it for K up to ~16–32.
+3. **With a flat weight pass (FPGA or a good CPU kernel): the per-token non-weight work** (attention over the KV
+   cache, the DeltaNet recurrence across the K tokens, norms, the 248k-entry output softmax/argmax per position)
+   and the lm_head for K positions. At ~8% of a plain step per extra token, a 49-token copy pass costs ~4.8 plain
+   steps; edits drop from ~20x to ~7x.
+4. **On edit-type output, the tokens the model has to write itself** (here 10% of tokens, 38% of time today, ~75%
+   with a flat verifier). Those need a model drafter (MTP) in the same chain, and the chain needs a confidence gate
+   on the n-gram side so that accidental short matches do not block MTP.
+5. **Hybrid-model rollback.** With n-gram-only drafting the fork keeps no per-token recurrent snapshots
+   (`need_n_rs_seq()` is 0 unless a model drafter is listed), so each partial accept restores a 150 MiB checkpoint
+   and replays. Adding `draft-mtp` to the chain turns on snapshots for up to `--spec-draft-n-max` rolled-back
+   tokens; a lookup-only mode that also keeps snapshots (a one-line change in `need_n_rs_seq()`) would remove most
+   replays for short drafts. (Simulated effect at 64 snapshots: +4–10% on the edit prompts.)
+
+## Reproducing
+
+On the box, with the lock: `./run.sh 22G 2700 "./bench.sh TAG 18 512 all --spec-type ngram-simple"` runs the suite
+for one config (results appended to `results.csv`, logs in `logs/`, outputs in `out/`). `parse_log.py logs/TAG.log
+NAMES` gives passes and tokens per pass. Offline: `sim.py out base > sim.csv`, `simsum.py sim.csv`,
+`suffix.py out base`, `retrieval.py` / `ngramlm.py out base corpus.i32`; `bpe.py vocab.json out` checks the offline
+tokenizer against the server. `vocab.json` is dumped from the GGUF (see `bpe.py`) and not committed.
 
