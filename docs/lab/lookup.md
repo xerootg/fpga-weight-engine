@@ -442,6 +442,26 @@ Server plain decode at ~1.8–2k depth (this lab's runs): 3.93–4.07 tok/s, ~3�
 config; it may predate the current fork commit. Use **4.45 at depth 0, 4.1–4.3 at 2k, ~4.0 for server runs**.
 -ngl 18 vs 22 costs ~0–5% at depth 2k, so the lookup lab's layout choice does not inflate its ratios.
 
+### Round 1: not run, and the next experiments in order
+
+Not run this round (reasons: lock time went to the kernel work, which moved every speculative number):
+the `need_n_rs_seq` patch (predicted net loss, see snapshots), the ngram-cache `begin()` fix, the adaptive /
+confidence-gated chain, the `MIN_BATCH` sweep under idle and loaded CPU, MTP draft-vocabulary restriction
+(hashing lab), sparse-attention quality at 32k and the ffn-sparsity agent-turn set (ffn-sparsity lab).
+
+Next, in the order the measurements point:
+
+1. **Decode-once for the remaining CPU types** (Q4_K, IQ2_S, IQ2_XS, Q3_K, Q5_K) and a 2-row x K-column inner
+   loop; raise the tiled threshold to where decode-once stops winning (~12). Expected: T(3) toward ~1.3x a
+   plain step, MTP n3 above 2x.
+2. **Re-gate the n-gram + MTP chain for the new T(K):** long drafts only on confident matches, through the
+   decode-once path in groups of 8; re-run the simulator with the new T(K) table first.
+3. **Recurrence-only rollback** (keep per-token DeltaNet inputs, replay only the recurrence): removes restores.
+4. **K-query attention on the CPU** (one KV pass for K queries) or attention on the GPU for long contexts; the
+   depth sweep says this decides speculation at 8k–32k.
+5. **Upstream candidates:** the decode-once kernels are bit-identical to stock and help any CPU speculative or
+   small-batch decode (MTP, n-gram, parallel slots); the IQ3 ones help every low-bit "UD"-style mix.
+
 ## Recommended config, paired measurement
 
 Both runs in one lock hold, one after the other, same prompts, 512 greedy tokens (`results.csv`: `final_base`,
