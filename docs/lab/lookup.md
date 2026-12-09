@@ -153,6 +153,41 @@ What this says:
   20–31 bump in the earlier sweeps (at 32+ the PCIe offload took over there). Extending the narrow path to 32
   columns, or offloading from K = 8 (the best config does), avoids it.
 
+### Round 1: how cheap can an extra column be on this CPU (microbenchmark)
+
+`data/lookup/kcol/kcol.c`: one ffn_up-sized IQ4_XS matrix (17408 x 5120, 47 MB, random codes) times K Q8_K
+activation columns, 8 threads, 21 timed runs, medians (`kcol/kcol_box.out`, idle box, lock held). Three kernels,
+all checked against a scalar reference (max relative error 1e-4):
+
+- `per_column`: ggml's AVX2 `vec_dot_iq4_xs_q8_K` arithmetic, called once per column (what ggml does for K < 8).
+- `decode_once`: the same arithmetic, but each 64-value piece of a weight row is decoded once (nibble LUT,
+  sign) and then dotted into all K columns (`sign / maddubs / madd` per column).
+- `once_vnni16`: decode once into int16 with the sub-block scale folded in, activations widened to int16,
+  four AVX-VNNI `vpdpwssd` per 64 values per column.
+
+ms per matrix (unpinned, two repeats; pinned to one thread per P-core gives the same within ~10%):
+
+| K | 1 | 2 | 4 | 8 | 16 | per extra column |
+|---|---|---|---|---|---|---|
+| per_column | 0.54–0.56 | 0.94–0.95 | 1.61–1.88 | 3.17–3.89 | 6.18–8.50 | 0.36–0.53 |
+| decode_once | 0.51–0.62 | 0.59 | 0.82–0.83 | 1.47 | 3.15–3.19 | 0.07–0.18 |
+| once_vnni16 | 0.54–0.65 | 0.59–0.75 | 0.77–0.98 | 1.45–2.01 | 3.02–4.05 | 0.06–0.23 |
+
+- **Decoding once makes an extra column ~3x cheaper** (0.1–0.18 ms against 0.36–0.5 ms per 47 MB). At K = 2 the
+  second column is almost free (0.59 vs 0.51–0.62): the K = 1 pass is memory-bound and the extra arithmetic
+  hides under it. K = 4 costs 1.4–1.6x of K = 1, K = 8 2.4–2.9x, against 3x and 6–7x for the per-column path.
+- **VNNI did not help** at this granularity: widening the activations to int16 doubles their loads, and the
+  `vpdpwssd` chain per column is latency-bound with 1–2 columns. The cost per column is the multiply-add work
+  of the AVX2 path, ~0.3–0.4 T MAC/s at 8 threads; this kernel is not yet near the core's peak, so a better inner
+  loop (more columns per weight load, accumulating in registers across sub-blocks) is the next step if needed.
+- (At K = 1 the 47 MB matrix streams at up to ~90 GB/s, above DRAM speed: part of it stays in the 25 MB L3
+  between runs. The real model streams 9.7 GB, so its K = 1 is DRAM-bound and hides even more of the extra
+  column work than this test shows.)
+
+Scaled to the CPU's share of the model (~9.7 GB, 205 such matrices), *estimate*: an extra column costs ~20–35 ms
+instead of ~155 ms (vec_dot) or a fixed ~720 ms (tiled, padded to 16). That would put T(3), MTP's pass, near
+~290 ms instead of 528 ms. The next section puts the kernel into ggml and measures it.
+
 ### Round 1: verification cost at agent context lengths (depth sweep)
 
 `llama-bench -p K -n 0 -d D`, -ngl 18, -fa 1, 8 threads, default offload threshold (32, so every K here stays on
