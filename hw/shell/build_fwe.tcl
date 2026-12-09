@@ -27,7 +27,12 @@ open_bd_design [get_files XCKU5P_SINGLE_QSFP_dma_ddr4.bd]
 # DDR4-2666: TimePeriod and InputClockPeriod in ONE call (TimePeriod alone moves the reference clock to 70 MHz
 # and calibration fails).
 set_property -dict [list CONFIG.C0.DDR4_TimePeriod 750 CONFIG.C0.DDR4_InputClockPeriod 10000] [get_bd_cells ddr4_0]
-puts "BUILDNOTE TimePeriod=[get_property CONFIG.C0.DDR4_TimePeriod [get_bd_cells ddr4_0]] InputClockPeriod=[get_property CONFIG.C0.DDR4_InputClockPeriod [get_bd_cells ddr4_0]]"
+set tp  [get_property CONFIG.C0.DDR4_TimePeriod [get_bd_cells ddr4_0]]
+set icp [get_property CONFIG.C0.DDR4_InputClockPeriod [get_bd_cells ddr4_0]]
+puts "BUILDNOTE TimePeriod=$tp InputClockPeriod=$icp"
+if {$tp != 750 || $icp != 10000} {
+  error "MIG settings did not stick (TimePeriod=$tp InputClockPeriod=$icp, want 750 and 10000): stop before a build that cannot calibrate"
+}
 
 # Second master port on the DDR SmartConnect; sixth AXI-Lite slave on a third clock (ui_clk).
 set_property CONFIG.NUM_SI 2 [get_bd_cells axi_smc]
@@ -67,10 +72,27 @@ if {$mode eq "validate"} {
 foreach r {synth_1 impl_1} { catch {set_property AUTO_INCREMENTAL_CHECKPOINT 0 [get_runs $r]} }
 launch_runs impl_1 -to_step write_bitstream -jobs $jobs
 wait_on_run impl_1
-puts "BUILDNOTE IMPL_STATUS=[get_property STATUS [get_runs impl_1]]"
+set status [get_property STATUS [get_runs impl_1]]
+puts "BUILDNOTE IMPL_STATUS=$status"
+if {[get_property PROGRESS [get_runs impl_1]] ne "100%" || ![string match "*write_bitstream Complete*" $status]} {
+  puts "BUILDNOTE IMPL_FAIL"
+  error "implementation did not complete: $status"
+}
 open_run impl_1
 report_timing_summary -file timing.rpt
 report_utilization -hierarchical -file util_hier.rpt
 report_utilization -file util.rpt
-puts "BUILDNOTE WNS=[get_property SLACK [get_timing_paths]]"
+set wns [get_property SLACK [get_timing_paths -delay_type max]]
+set whs [get_property SLACK [get_timing_paths -delay_type min]]
+puts "BUILDNOTE WNS=$wns WHS=$whs"
+# A timing-failed bitstream gives flaky results instead of a clean stop: rename it so the reload recipe cannot
+# pick it up by accident.
+set bits [glob -nocomplain [get_property DIRECTORY [get_runs impl_1]]/*.bit]
+if {$wns eq "" || $whs eq "" || $wns < 0 || $whs < 0} {
+  foreach b $bits { file rename -force $b $b.timing_fail }
+  puts "BUILDNOTE TIMING_FAIL (bitstream renamed to *.bit.timing_fail)"
+} else {
+  foreach b $bits { puts "BUILDNOTE BIT $b" }
+  puts "BUILDNOTE TIMING_OK"
+}
 puts "BUILDNOTE DONE"

@@ -33,6 +33,7 @@ module fwe_axi_wr #(
     // status
     output logic         done,       // level: job fully written (until the next start)
     output logic         err_resp,   // pulse: BRESP != OKAY
+    output logic         err_stray,  // pulse: a write response with no write outstanding (ignored)
     output logic [31:0]  rows
 );
 
@@ -103,9 +104,11 @@ module fwe_axi_wr #(
       awvalid <= 1'b0;
       done <= 1'b0;
       err_resp <= 1'b0;
+      err_stray <= 1'b0;
       rows <= '0;
     end else begin
-      err_resp <= bvalid && (bresp != 2'b00);
+      err_resp <= bvalid && (b_out != 0) && (bresp != 2'b00);
+      err_stray <= bvalid && (b_out == 0);
       if (start) begin
         base_q <= base;
         pk_n <= '0;
@@ -141,7 +144,8 @@ module fwe_axi_wr #(
         end
         done <= aw_all && !awvalid && (w_sent == aw_beats) && (b_out == 0) && !aw_issue && !w_fire;
       end
-      b_out <= b_out + (aw_issue ? 16'd1 : 16'd0) - (bvalid ? 16'd1 : 16'd0);
+      // a B with nothing outstanding (left over from a reset) must not wrap the count and hang the next job
+      b_out <= b_out + (aw_issue ? 16'd1 : 16'd0) - ((bvalid && b_out != 0) ? 16'd1 : 16'd0);
     end
   end
 

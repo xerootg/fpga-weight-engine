@@ -155,18 +155,25 @@ Counters run_job(const Dev & d, const HwJob & j) {
     d.ew(CTRL, j.load ? 3u : 1u);
     uint32_t st;
     const double limit = 2e6 + (double)j.w_len / 1e3;  // 2 s plus 1 us per kB
+    // DONE alone is not enough: the previous job's DONE stays set until START is processed, and the AXI-Lite
+    // interconnect may deliver this STATUS read before the CTRL write. Wait for DONE with this job's sequence
+    // number and BUSY low; a job that never echoes its number (START lost) is a failure.
     for (;;) {
         st = d.er(STATUS);
-        if (st & 2) break;
+        if ((st & 2) && !(st & 1) && (st >> 16) == (g_seq & 0xffff)) break;
         if (now_us() - t0 > limit) {
-            fprintf(stderr, "timeout: STATUS %08x (phase %u)\n", st, (st >> 8) & 0xf);
+            fprintf(stderr,
+                    "timeout: STATUS %08x (phase %u, JOB_SEQ echo %u, expected %u)\n"
+                    "The engine may be hung. The DDR4 software reset (BAR0+0x4000) is safe only while the engine is\n"
+                    "idle: it does not reset the SmartConnects, so reads in flight are lost and DMA to DDR4 can hang.\n"
+                    "Recover by reprogramming the FPGA and rescanning PCIe (docs/m1-hw-integration.md section 4).\n",
+                    st, (st >> 8) & 0xf, st >> 16, g_seq & 0xffff);
             exit(1);
         }
     }
     Counters c{};
     c.wall_us = now_us() - t0;
     c.status = st;
-    if ((st >> 16) != (g_seq & 0xffff)) fprintf(stderr, "JOB_SEQ echo %u, expected %u\n", st >> 16, g_seq & 0xffff);
     ++g_seq;
     c.total = d.er(CYC_TOTAL); c.act = d.er(CYC_ACT); c.cyc_w = d.er(CYC_W); c.beats = d.er(BEATS_W);
     c.stall_ddr = d.er(STALL_DDR); c.stall_out = d.er(STALL_OUT); c.rd_lat = d.er(RD_LAT_FIRST);
@@ -219,7 +226,7 @@ long check(const Dev & d, const Job & jb, const HwJob & h, const Counters & c, c
             ++bad;
         }
     }
-    const uint32_t errs = (c.status >> 2) & 0x1f;
+    const uint32_t errs = (c.status >> 2) & 0x3f;  // ERR_SPECIAL .. ERR_STRAY
     if (errs) { fprintf(stderr, "  %s %s: STATUS error bits %02x\n", jb.name.c_str(), tag, errs); ++bad; }
     if (c.beats != h.w_len / 32) { fprintf(stderr, "  %s %s: BEATS_W %u\n", jb.name.c_str(), tag, c.beats); ++bad; }
     if (c.rows != (uint32_t)rows) { fprintf(stderr, "  %s %s: ROWS_WR %u\n", jb.name.c_str(), tag, c.rows); ++bad; }
@@ -476,6 +483,8 @@ int main(int argc, char ** argv) {
     if (mode == "probe") return mode_probe(d, (int)arg(0, 1000));
     if (mode == "id") return mode_id(d);
     if (!engine_present(d)) return 1;
+    // start the sequence after the last echoed one, so a DONE left from an earlier run can never match
+    g_seq = (d.er(STATUS) >> 16) + 1;
     if (mode == "refgen") return mode_refgen(d, (uint64_t)arg(0, 12345));
     if (mode == "stress") return mode_stress(d, (int)arg(0, 1000), (uint64_t)arg(1, 1));
     if (mode == "bw") return mode_bw(d, (int)arg(0, 1024), (int)arg(1, 100));

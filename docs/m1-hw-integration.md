@@ -175,7 +175,7 @@ registers are ignored; unmapped offsets read 0 with `OKAY` (no `SLVERR`, so a st
 | 0x000 | `ID` | RO | `0x46574531` ("FWE1") |
 | 0x004 | `PARAMS` | RO | [7:0] R, [15:8] LAT, [23:16] log2 FDEPTH, [31:24] NB_MAX (128 after W1) |
 | 0x008 | `CTRL` | WO | bit0 `START` (pulse); bit1 `LOAD_ACT` (with `START`: copy the activation first); bit2 `CLEAR` (clear `DONE` and the sticky errors; ignored while busy) |
-| 0x00C | `STATUS` | RO | bit0 `BUSY`, bit1 `DONE` (sticky until the next `START` or `CLEAR`), bit2 `ERR_SPECIAL`, bit3 `ERR_ALIGN`, bit4 `ERR_INTERNAL`, bit5 `ERR_AXI`, bit6 `ERR_CFG`; [11:8] phase (0 idle, 1 activation, 2 weights, 3 drain); [31:16] low 16 bits of `JOB_SEQ` of the job that set `DONE` |
+| 0x00C | `STATUS` | RO | bit0 `BUSY`, bit1 `DONE` (sticky until the next `START` or `CLEAR`), bit2 `ERR_SPECIAL`, bit3 `ERR_ALIGN`, bit4 `ERR_INTERNAL`, bit5 `ERR_AXI`, bit6 `ERR_CFG`, bit7 `ERR_STRAY` (sticky until `CLEAR`, see below); [11:8] phase (0 idle, 1 activation, 2 weights, 3 drain); [31:16] low 16 bits of `JOB_SEQ` of the job that set `DONE` |
 | 0x010 | `W_BASE` | RW | weight region byte address, 4 KiB aligned |
 | 0x014 | `W_LEN` | RW | weight region bytes, must equal `GROUPS * 4 * NB * 136` |
 | 0x018 | `NB` | RW | super-blocks per row, 1..NB_MAX (`cfg_nb`) |
@@ -210,10 +210,31 @@ Derived numbers the host prints:
 
 The start sequence mirrors `fwe_dot_top`: `START` is accepted only when `BUSY` is low and `ERR_CFG` checks pass;
 otherwise `ERR_CFG` is set and `DONE` is raised immediately (with no AXI traffic), so a host that polls `DONE` never
-hangs on a bad configuration. There is no abort: a job always runs to its last beat. If the engine ever hangs
-(a bug), the recovery is the DDR4 software reset (GPIO at BAR0 + 0x4000, bit 0), which also resets `ui_clk` logic
-and the engine; DDR4 contents are not guaranteed across it, so the host reloads the weights (2 GB at 3.4 GB/s,
-about 0.6 s).
+hangs on a bad configuration. There is no abort: a job always runs to its last beat.
+
+**Recovery after a hang is a reprogram, not the DDR4 reset.** The DDR4 software reset (GPIO at BAR0 + 0x4000,
+bit 0) resets the MIG, `ui_clk` logic and the engine, but not the two SmartConnects (`axi_smc`, `axi_smc_1`),
+which are reset only by XDMA's `axi_aresetn`. If the engine is reset with reads or writes in flight, the MIG's
+answers to them are lost, `axi_smc` waits for them forever and XDMA's own H2C/C2H to DDR4 hang behind it. The
+DDR4 reset is therefore safe only while the engine is idle (`BUSY` low). After a real hang: `rmmod xdma`,
+reprogram over JTAG, PCIe rescan, `insmod xdma.ko`, then reload the weights (DDR4 contents are not kept; 2 GB at
+3.4 GB/s is about 0.6 s). `fwe-test` prints this on a timeout.
+
+Defences in the RTL against what a reset can leave behind:
+
+- An R beat that arrives while no read is outstanding is dropped (not pushed into the read FIFO) and an R beat
+  or B response with nothing outstanding sets the sticky `ERR_STRAY` (STATUS bit 7). `START` does not clear it;
+  `CLEAR` does. A stray B no longer wraps the writer's response count (which would hang the next job).
+- `RLAST` is checked against the length of each issued burst (a 32-entry queue of `ARLEN`, which also caps the
+  reads in flight at 32 bursts); a mismatch sets `ERR_INTERNAL`.
+- The AXI-Lite slave's ready signals are low while the engine is in reset, so a register access during the
+  DDR4 reset waits instead of being accepted and lost (which would stall the BAR0 access for good).
+- `CHK3` also refuses (`ERR_CFG`) a result region that overlaps the job's weight region or, with `LOAD_ACT`,
+  its activation region: the writer runs while weight reads are still issued and AR and AW are not ordered.
+
+The host's `DONE` poll waits for `DONE`, `BUSY` low **and** the job's own sequence number in STATUS[31:16]: the
+previous job's `DONE` stays set until `START` is processed, and `axi_smc_1` may deliver the STATUS read before
+the CTRL write. The host starts its sequence numbers after the one the engine last echoed.
 
 ## 5. Clocks and resets
 

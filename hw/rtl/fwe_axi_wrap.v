@@ -112,8 +112,15 @@ module fwe_axi_wrap #(
     output wire m_axi_rready
 );
 
-  reg rst = 1'b1;
-  always @(posedge clk) rst <= ~aresetn;
+  // Two reset stages: the second register drives every synchronous reset in the engine; max_fanout lets
+  // synthesis replicate it so the reset net is not a long path at 3.0 ns. Reset is not timing-critical in
+  // latency, so the extra stage costs nothing.
+  reg rst_q = 1'b1;
+  (* max_fanout = 64 *) reg rst = 1'b1;
+  always @(posedge clk) begin
+    rst_q <= ~aresetn;
+    rst   <= rst_q;
+  end
 
   fwe_axi_top #(.BURST(BURST), .RDEPTH(RDEPTH), .FDEPTH(FDEPTH), .WDEPTH(WDEPTH)) u_top (
     .clk(clk),

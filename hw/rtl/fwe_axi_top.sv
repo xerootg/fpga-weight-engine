@@ -8,6 +8,11 @@
 // weight region through the read FIFO, writes the result rows back to DDR4 and raises DONE after the last write
 // response. The reader runs ahead: weight reads are issued as soon as the activation reads are out, so the
 // weight data is already queued when the copy ends.
+//
+// Recovery: there is no abort. The DDR4 software reset (GPIO 1) also resets this block, but not the SmartConnects
+// it talks through; it is safe only while the engine is idle. After a real hang, reprogram the FPGA and rescan
+// PCIe (docs/m1-hw-integration.md section 4). R or B beats that arrive with nothing outstanding (left over from
+// a reset) are dropped and set the sticky ERR_STRAY bit (cleared only by CLEAR).
 module fwe_axi_top #(
     parameter int BURST  = 64,    // read burst, beats
     parameter int RDEPTH = 512,   // read FIFO, beats
@@ -99,10 +104,11 @@ module fwe_axi_top #(
   logic        j_sel, j_load;
   logic [23:0] j_gn;           // groups * nb
   logic [34:0] j_wlen_exp;     // groups * 4 * nb * 136
+  logic [32:0] j_w_end, j_res_end, j_act_end;   // region ends (exclusive), bytes
   logic [10:0] j_act_beats;    // 8 * act_nb + ceil(act_nb / 8)
   logic        cfg_ok;
 
-  logic        st_done, e_special, e_align, e_internal, e_axi, e_cfg;
+  logic        st_done, e_special, e_align, e_internal, e_axi, e_cfg, e_stray;
   logic [15:0] done_seq;
   logic [3:0]  phase;
 
@@ -110,7 +116,7 @@ module fwe_axi_top #(
   logic ctrl_start, ctrl_load, ctrl_clear;
 
   // ---------------- read path ----------------
-  logic        rd_cmd_valid, rd_cmd_ready, rd_ar_fire, rd_ar_first;
+  logic        rd_cmd_valid, rd_cmd_ready, rd_ar_fire, rd_ar_first, rd_accept, rd_err_stray, rd_err_rlast;
   logic [31:0] rd_cmd_addr, rd_cmd_beats;
   logic [15:0] rd_inflight;
   logic [255:0] f_dout;
@@ -121,10 +127,11 @@ module fwe_axi_top #(
     .clk(clk), .rst(rst),
     .cmd_valid(rd_cmd_valid), .cmd_addr(rd_cmd_addr), .cmd_beats(rd_cmd_beats), .cmd_ready(rd_cmd_ready),
     .araddr(m_axi_araddr), .arlen(m_axi_arlen), .arvalid(m_axi_arvalid), .arready(m_axi_arready),
-    .rbeat(m_axi_rvalid), .pop(f_pop), .ar_fire(rd_ar_fire), .ar_first(rd_ar_first), .inflight(rd_inflight));
+    .rbeat(m_axi_rvalid), .rlast(m_axi_rlast), .accept(rd_accept), .err_stray(rd_err_stray),
+    .err_rlast(rd_err_rlast), .pop(f_pop), .ar_fire(rd_ar_fire), .ar_first(rd_ar_first), .inflight(rd_inflight));
 
   fwe_rd_fifo #(.W(256), .DEPTH(RDEPTH)) u_fifo (
-    .clk(clk), .rst(rst), .push(m_axi_rvalid), .din(m_axi_rdata), .pop(f_pop),
+    .clk(clk), .rst(rst), .push(rd_accept), .din(m_axi_rdata), .pop(f_pop),
     .dout(f_dout), .dvalid(f_dvalid), .overflow(f_overflow));
 
   // ---------------- activation copy ----------------
@@ -172,7 +179,7 @@ module fwe_axi_top #(
     .busy(d_busy), .done(d_done), .err_special(d_special), .err_align(d_align), .err_internal(d_internal));
 
   // ---------------- result writer ----------------
-  logic        wr_start, wr_done, wr_err;
+  logic        wr_start, wr_done, wr_err, wr_err_stray;
   logic [31:0] wr_rows;
 
   fwe_axi_wr #(.WDEPTH(WDEPTH)) u_wr (
@@ -181,7 +188,7 @@ module fwe_axi_top #(
     .awaddr(m_axi_awaddr), .awlen(m_axi_awlen), .awvalid(m_axi_awvalid), .awready(m_axi_awready),
     .wdata(m_axi_wdata), .wstrb(m_axi_wstrb), .wlast(m_axi_wlast), .wvalid(m_axi_wvalid), .wready(m_axi_wready),
     .bresp(m_axi_bresp), .bvalid(m_axi_bvalid),
-    .done(wr_done), .err_resp(wr_err), .rows(wr_rows));
+    .done(wr_done), .err_resp(wr_err), .err_stray(wr_err_stray), .rows(wr_rows));
 
   // ---------------- job control ----------------
   logic d_done_seen;
@@ -194,6 +201,7 @@ module fwe_axi_top #(
       st_done <= 1'b0;
       {e_special, e_align, e_internal, e_axi, e_cfg} <= '0;
       done_seq <= '0;
+      e_stray <= 1'b0;
       rd_cmd_valid <= 1'b0;
       rd_q <= 2'd2;
       d_start <= 1'b0;
@@ -212,15 +220,17 @@ module fwe_axi_top #(
       if (ctrl_clear && st == S_IDLE) begin
         st_done <= 1'b0;
         {e_special, e_align, e_internal, e_axi, e_cfg} <= '0;
+        e_stray <= 1'b0;
       end
 
       // sticky error collection while a job runs
       if (busy) begin
         if (d_special) e_special <= 1'b1;
         if (d_align) e_align <= 1'b1;
-        if (d_internal || f_overflow) e_internal <= 1'b1;
+        if (d_internal || f_overflow || rd_err_rlast) e_internal <= 1'b1;
+        if (wr_err || (rd_accept && m_axi_rresp != 2'b00)) e_axi <= 1'b1;
       end
-      if (wr_err || (m_axi_rvalid && m_axi_rresp != 2'b00)) e_axi <= 1'b1;
+      if (rd_err_stray || wr_err_stray) e_stray <= 1'b1;   // not cleared by START
       if (d_done) d_done_seen <= 1'b1;
 
       // read commands: activation first (if any), then weights, each once the reader is idle
@@ -264,18 +274,25 @@ module fwe_axi_top #(
         end
         S_CHK2: begin
           j_wlen_exp <= 35'(j_gn) * 35'd544;
+          j_w_end    <= 33'(j_w_base) + 33'(j_w_len);
+          j_res_end  <= 33'(j_res_base) + 33'({j_groups, 4'd0}) + 33'd16;
+          j_act_end  <= 33'(j_act_base) + 33'({j_act_beats, 5'd0});
           st <= S_CHK3;
         end
         S_CHK3: begin
           logic ok;
           ok = (j_nb != 0) && (j_nb <= 8'(NB_MAX)) && (j_groups != 0)
                && (j_w_base[11:0] == 12'd0) && (35'(j_w_len) == j_wlen_exp)
-               && ((33'(j_w_base) + 33'(j_w_len)) <= 33'h0_8000_0000)
+               && (j_w_end <= 33'h0_8000_0000)
                && (j_res_base[11:0] == 12'd0)
-               && ((33'(j_res_base) + 33'({j_groups, 4'd0}) + 33'd16) <= 33'h0_8000_0000);
+               && (j_res_end <= 33'h0_8000_0000)
+               // the result region must not overlap the weights it is computed from (the writer runs while
+               // weight reads are still issued, with no ordering between AR and AW)
+               && !((j_res_end > 33'(j_w_base)) && (j_w_end > 33'(j_res_base)));
           if (j_load)
             ok = ok && (j_act_base[4:0] == 5'd0) && (j_act_nb != 0) && (j_act_nb <= 8'(NB_MAX))
-                    && ((33'(j_act_base) + 33'({j_act_beats, 5'd0})) <= 33'h0_8000_0000);
+                    && (j_act_end <= 33'h0_8000_0000)
+                    && !((j_res_end > 33'(j_act_base)) && (j_act_end > 33'(j_res_base)));
           if (!ok) begin
             e_cfg <= 1'b1;
             st_done <= 1'b1;
@@ -376,7 +393,7 @@ module fwe_axi_top #(
     end else if (busy) begin
       c_total <= c_total + 1;
       if (st == S_ACT || st == S_ACT_END) c_act <= c_act + 1;
-      if (m_axi_rvalid) rx_cnt <= rx_cnt + 1;
+      if (rd_accept) rx_cnt <= rx_cnt + 1;
       // the weight command is the second one when LOAD_ACT is set
       if (rd_ar_first) begin
         if (j_load && !a_ar_seen) a_ar_seen <= 1'b1;
@@ -386,7 +403,7 @@ module fwe_axi_top #(
         end
       end
       if (lat_on) begin
-        if (m_axi_rvalid && rx_cnt == (j_load ? 32'(j_act_beats) : 32'd0)) lat_on <= 1'b0;
+        if (rd_accept && rx_cnt == (j_load ? 32'(j_act_beats) : 32'd0)) lat_on <= 1'b0;
         else c_lat <= c_lat + 1;
       end
       if (w_cyc_on) c_w <= c_w + 1;
@@ -412,11 +429,13 @@ module fwe_axi_top #(
   logic [10:0] ar_word;
   logic [31:0] free_hi_latch;
 
-  assign s_axil_awready = !aw_got;
-  assign s_axil_wready  = !w_got;
+  // Ready only out of reset: the AXI-Lite SmartConnect is in another reset domain (XDMA), so a request that
+  // arrives while this block is held in reset must wait, not be accepted and lost.
+  assign s_axil_awready = !rst && !aw_got;
+  assign s_axil_wready  = !rst && !w_got;
   assign s_axil_bresp   = 2'b00;
   assign s_axil_rresp   = 2'b00;
-  assign s_axil_arready = !rd_pend && !s_axil_rvalid;
+  assign s_axil_arready = !rst && !rd_pend && !s_axil_rvalid;
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -440,7 +459,7 @@ module fwe_axi_top #(
       end
       if (s_axil_wvalid && !w_got) begin
         w_got <= 1'b1;
-        // byte strobes: partial writes keep the other bytes (registers are written whole in practice)
+        // byte strobes are ignored: every write replaces the whole register (the host writes whole words)
         w_data <= s_axil_wdata;
       end
       if (s_axil_bvalid && s_axil_bready) s_axil_bvalid <= 1'b0;
@@ -479,7 +498,7 @@ module fwe_axi_top #(
         case (ar_word)
           11'h000: s_axil_rdata <= ID_VALUE;
           11'h001: s_axil_rdata <= {8'(NB_MAX), 8'($clog2(FDEPTH)), 8'(LAT), 8'(R)};
-          11'h003: s_axil_rdata <= {done_seq, 4'd0, phase, 1'b0, e_cfg, e_axi, e_internal, e_align, e_special,
+          11'h003: s_axil_rdata <= {done_seq, 4'd0, phase, e_stray, e_cfg, e_axi, e_internal, e_align, e_special,
                                     st_done, busy};
           11'h004: s_axil_rdata <= r_w_base;
           11'h005: s_axil_rdata <= r_w_len;

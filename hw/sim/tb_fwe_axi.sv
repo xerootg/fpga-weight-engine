@@ -63,6 +63,9 @@ module tb_fwe_axi #(
   longint ar_count = 0, aw_count = 0, b_count = 0, r_count = 0, w_count = 0, partial_strb = 0;
   // the region the current job may write; the last beat of a job may be partial
   longint res_lo = 0, res_hi = 0;
+  // fault injection: one R beat or one B with nothing outstanding (what a DDR4 reset with traffic in flight
+  // leaves behind), and RLAST inverted on the next R beat
+  bit inj_r = 0, inj_b = 0, flip_rlast = 0, stray_r_out = 0, stray_b_out = 0;
 
   function automatic logic [255:0] mem_rd(input longint beat_addr);
     if (mem.exists(beat_addr)) return mem[beat_addr];
@@ -94,19 +97,29 @@ module tb_fwe_axi #(
       // ---- read data
       if (m_axi_rvalid && !m_axi_rready) fail("RREADY low while RVALID high");
       if (m_axi_rvalid && m_axi_rready) begin
-        r_count++;
-        r_beat++;
-        if (r_beat == arq[0].len) begin
-          void'(arq.pop_front());
-          r_beat = 0;
+        if (stray_r_out) stray_r_out = 0;
+        else begin
+          r_count++;
+          r_beat++;
+          if (r_beat == arq[0].len) begin
+            void'(arq.pop_front());
+            r_beat = 0;
+          end
         end
       end
       if (m_axi_rvalid && !m_axi_rready) begin
         // hold
+      end else if (inj_r && arq.size() == 0) begin
+        m_axi_rvalid <= 1;
+        m_axi_rdata  <= {8{32'hdead_beef}};
+        m_axi_rlast  <= 1;
+        stray_r_out = 1;
+        inj_r = 0;
       end else if (arq.size() > 0 && arq[0].due <= cyc && $urandom_range(99) >= rgap) begin
         m_axi_rvalid <= 1;
         m_axi_rdata  <= mem_rd(arq[0].addr / 32 + r_beat);
-        m_axi_rlast  <= (r_beat == arq[0].len - 1);
+        m_axi_rlast  <= (r_beat == arq[0].len - 1) ^ flip_rlast;
+        flip_rlast = 0;
       end else begin
         m_axi_rvalid <= 0;
         m_axi_rdata  <= 'x;
@@ -150,10 +163,19 @@ module tb_fwe_axi #(
       m_axi_wready <= (awq.size() > 0) && ($urandom_range(99) >= wstall);
       // ---- write response
       if (m_axi_bvalid && m_axi_bready) begin
-        void'(bq.pop_front());
-        b_count++;
+        if (stray_b_out) stray_b_out = 0;
+        else begin
+          void'(bq.pop_front());
+          b_count++;
+        end
       end
-      m_axi_bvalid <= (bq.size() > 0) && (bq[0] <= cyc);
+      if (inj_b && bq.size() == 0 && !stray_b_out) begin
+        m_axi_bvalid <= 1;
+        stray_b_out = 1;
+        inj_b = 0;
+      end else begin
+        m_axi_bvalid <= (bq.size() > 0) && (bq[0] <= cyc);
+      end
     end
   end
 
@@ -269,7 +291,8 @@ module tb_fwe_axi #(
     end while (!st[1]);
   endtask
 
-  task automatic run_job(input job_t jb, input bit load, input bit sel, input string tag);
+  task automatic run_job(input job_t jb, input bit load, input bit sel, input string tag,
+                         input logic [5:0] exp_err = 6'd0);
     logic [31:0] st, v, cyc_w, beats_w, sd, so, lat, outst, rows_wr, ctot, cact, cdr;
     int fd, r, bad, rows_p, nbeats;
     logic [31:0] e_cpu, e_gen;
@@ -290,7 +313,7 @@ module tb_fwe_axi #(
     axil_write(A_JOB_SEQ, 32'(seq));
     axil_write(A_CTRL, load ? 32'h3 : 32'h1);
     wait_done(st);
-    if (st[6:2] != 0) fail($sformatf("%s %s: error bits %05b", jb.name, tag, st[6:2]));
+    if (st[7:2] != exp_err) fail($sformatf("%s %s: error bits %06b, expected %06b", jb.name, tag, st[7:2], exp_err));
     if (st[31:16] != 16'(seq)) fail($sformatf("%s %s: JOB_SEQ echo %0d, expected %0d", jb.name, tag, st[31:16], seq));
     if (st[0]) fail($sformatf("%s %s: BUSY with DONE", jb.name, tag));
     seq++;
@@ -407,6 +430,7 @@ module tb_fwe_axi #(
     foreach (jobs[i]) load_job(jobs[i]);
 
     repeat (5) @(posedge clk);
+    if (s_axil_awready || s_axil_wready || s_axil_arready) fail("AXI-Lite ready while in reset");
     @(negedge clk);
     rst = 0;
     repeat (5) @(posedge clk);
@@ -452,6 +476,12 @@ module tb_fwe_axi #(
       bad_cfg(j, "weights beyond 2 GiB", 32'h7FFF_F000, wl, j.nb, j.groups, j.act_base, j.res_base, 1);
       // 300 groups = 1,200 rows = 4,800 bytes: does not fit in the last 4 KiB
       bad_cfg(j, "result beyond 2 GiB", j.w_base, 300 * j.nb * 544, j.nb, 300, j.act_base, 32'h7FFF_F000, 0);
+      bad_cfg(j, "result overlaps the weights", j.w_base, wl, j.nb, j.groups, j.act_base,
+              j.w_base[31:0] + ((wl / 2) & ~32'hfff), 0);
+      // Both regions start at the same 4 KiB-aligned address, so they overlap whatever the activation offset
+      // (j.act_base may sit further into its page than the result region reaches).
+      bad_cfg(j, "result overlaps the activation", j.w_base, wl, j.nb, j.groups, j.act_base[31:0] & ~32'hfff,
+              j.act_base[31:0] & ~32'hfff, 1);
     end
     axil_write(A_CTRL, 32'h4);
     axil_read(A_STATUS, st);
@@ -476,6 +506,25 @@ module tb_fwe_axi #(
       if (st[0]) fail("a second job started after START while busy");
       seq++;
     end
+
+    // stray R and B beats (left over from a reset with traffic in flight): dropped, sticky ERR_STRAY, the next
+    // job is still bit-exact; START does not clear ERR_STRAY, CLEAR does
+    inj_r = 1;
+    repeat (20) @(posedge clk);
+    inj_b = 1;
+    repeat (20) @(posedge clk);
+    if (inj_r || inj_b) fail("stray beats not injected");
+    axil_read(A_STATUS, st);
+    if (!st[7]) fail($sformatf("ERR_STRAY not set after stray beats (STATUS %08x)", st));
+    run_job(jobs[2], 1, 0, "stray", 6'b100000);
+    axil_write(A_CTRL, 32'h4);
+    axil_read(A_STATUS, st);
+    if (st[7:1] != 0) fail($sformatf("CLEAR left STATUS %08x", st));
+    run_job(jobs[2], 0, 0, "cleared");
+    // RLAST on the wrong beat: ERR_INTERNAL, data still in order
+    flip_rlast = 1;
+    run_job(jobs[3], 1, 1, "rlast", 6'b000100);
+    axil_write(A_CTRL, 32'h4);
 
     begin
       logic [31:0] lo, hi, lo2, hi2;
