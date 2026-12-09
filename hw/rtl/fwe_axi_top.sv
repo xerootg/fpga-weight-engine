@@ -347,7 +347,7 @@ module fwe_axi_top #(
   logic [31:0] c_total, c_act, c_w, c_beats, c_stall_ddr, c_stall_out, c_lat, c_drain;
   logic [15:0] c_outst;
   logic [63:0] c_free;
-  logic        a_ar_seen, w_ar_seen, w_rx_seen, w_cyc_on, lat_on;
+  logic        a_ar_seen, w_rx_seen, w_cyc_on, lat_on;
   logic [31:0] rx_cnt;    // R beats received in this job
 
   always_ff @(posedge clk) begin
@@ -359,7 +359,7 @@ module fwe_axi_top #(
     if (rst || (st == S_IDLE && ctrl_start)) begin
       c_total <= '0; c_act <= '0; c_w <= '0; c_beats <= '0; c_stall_ddr <= '0; c_stall_out <= '0;
       c_lat <= '0; c_drain <= '0; c_outst <= '0;
-      a_ar_seen <= 1'b0; w_ar_seen <= 1'b0; w_rx_seen <= 1'b0; w_cyc_on <= 1'b0; lat_on <= 1'b0; rx_cnt <= '0;
+      a_ar_seen <= 1'b0; w_rx_seen <= 1'b0; w_cyc_on <= 1'b0; lat_on <= 1'b0; rx_cnt <= '0;
     end else if (busy) begin
       c_total <= c_total + 1;
       if (st == S_ACT || st == S_ACT_END) c_act <= c_act + 1;
@@ -368,7 +368,6 @@ module fwe_axi_top #(
       if (rd_ar_first) begin
         if (j_load && !a_ar_seen) a_ar_seen <= 1'b1;
         else begin
-          w_ar_seen <= 1'b1;
           w_cyc_on  <= 1'b1;
           lat_on    <= 1'b1;
         end
