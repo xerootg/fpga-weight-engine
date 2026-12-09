@@ -306,6 +306,12 @@ copy is strongly attended), so this shows code edits are robust, not that genera
   (about 9.2 KB at IQ4_XS), one neuron's column of `ffn_down` is 5120 weights (2.7 KB). Both are long DDR bursts, so
   skipping does not cost burst efficiency. Quant blocks must then run along the output dimension, which means
   re-quantizing; the quality of IQ4_XS-style blocks along that axis has to be measured before relying on it.
+- **Top-k or a fixed threshold?** A per-layer absolute threshold calibrated offline (`thresh.py`,
+  `thresh_code.csv`) avoids the sort but makes the work per token vary: for a target of 50% of a, the kept share
+  ranges 34 to 58% between the 5th and 95th percentile token, and the per-layer means drift from 38 to 52% between
+  texts; energy kept is a little lower than top-k at the same mean (0.977 at 46% vs 0.987 at 50%). For x at 75% the
+  spread is narrower (66 to 80%). Top-k gives fixed work per vector, which is what a pipelined engine wants; a
+  threshold taken from the previous token's k-th value would be a cheap middle ground (untested).
 - **What it buys on this board.** At 0.6 : 0.8 : 0.8 the FPGA reads about 21% fewer bytes for the same work, so its
   9 GB/s acts like about 11.5 GB/s of dense weights; for an FPGA slice that is mostly `ffn_down` at keep 0.5, like
   18 GB/s. The README estimates a dense FPGA can take about 1.7 GB/token at balance (13 to 15% faster decode). With
