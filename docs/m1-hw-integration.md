@@ -1,6 +1,7 @@
 # Milestone 1 hardware integration: `fwe_dot_top` in the XDMA + DDR4 shell
 
-Status: design, not yet built. This covers steps 2 and 4 of `docs/m1-design.md`: put the simulated pipeline
+Status: RTL, simulation bench, build script and host test program written; the AXI bench passes bit-exact and
+the block design validates (section 10). Not yet synthesized, built or run on the board. This covers steps 2 and 4 of `docs/m1-design.md`: put the simulated pipeline
 (`docs/m1-rtl-architecture.md`) into the proven XDMA + MIG block design, feed it from DDR4, and drive it from a
 Linux host program that checks every result against ggml bit for bit.
 
@@ -186,11 +187,11 @@ registers are ignored; unmapped offsets read 0 with `OKAY` (no `SLVERR`, so a st
 | 0x030 | `JOB_SEQ` | RW | host tag, echoed in `STATUS` |
 | 0x034 | `SCRATCH` | RW | no effect; for AXI-Lite timing tests |
 | 0x040 | `CYC_TOTAL` | RO | `START` to `DONE` |
-| 0x044 | `CYC_ACT` | RO | activation copy, first AR to last `act_buf` write |
+| 0x044 | `CYC_ACT` | RO | cycles in the activation phase (copy start to last `act_buf` write) |
 | 0x048 | `CYC_W` | RO | first weight AR to last weight beat accepted by the engine |
 | 0x04C | `BEATS_W` | RO | weight beats accepted by the engine |
-| 0x050 | `STALL_DDR` | RO | weight phase, after the first R beat: engine ready (`s_axis_w_tready`) but `rd_fifo` empty |
-| 0x054 | `STALL_OUT` | RO | weight phase: `rd_fifo` not empty but the engine not ready (result credit or realign) |
+| 0x050 | `STALL_DDR` | RO | weight phase, after the first weight beat is accepted: `rd_fifo` empty (whether or not the engine is ready) |
+| 0x054 | `STALL_OUT` | RO | weight phase, after the first weight beat is accepted: `rd_fifo` not empty but the engine not ready (result credit or realign) |
 | 0x058 | `RD_LAT_FIRST` | RO | first weight AR to its first R beat |
 | 0x05C | `OUTST_MAX` | RO | most read beats in flight at once |
 | 0x060 | `ROWS_WR` | RO | result rows written |
@@ -241,65 +242,23 @@ is allowed below it), so the top is a thin Verilog-2001 file:
   Integrator infers interfaces from: `m_axi_awaddr`, `m_axi_awlen`, ..., `m_axi_rready` (interface `m_axi`) and
   `s_axil_awaddr`, ..., `s_axil_rready` (interface `s_axil`). `clk` carries
   `X_INTERFACE_PARAMETER "ASSOCIATED_BUSIF m_axi:s_axil, ASSOCIATED_RESET aresetn"`; `aresetn` carries
-  `POLARITY ACTIVE_LOW`. Data 256 bits, address 32 bits, ID 1 bit tied to 0 (`m_axi`); AXI-Lite 13-bit address.
+  `POLARITY ACTIVE_LOW`. Data 256 bits, address 32 bits, no ID (`m_axi`); AXI-Lite 13-bit address. Every AXI
+  port carries `X_INTERFACE_INFO`, and each interface declares its parameters (`m_axi`: 32 reads and 8 writes
+  outstanding, bursts up to 128). Without them IP Integrator warns that the cell sits between two SmartConnects and
+  cannot configure itself, and the SmartConnect port is sized from defaults.
 - `hw/rtl/fwe_axi_top.sv`: `fwe_regs`, `fwe_rd`, `rd_fifo`, `act_load`, `fwe_wr`, counters, `fwe_dot_top`.
 
 ### 6.2 Build script
 
-New file `hw/shell/build_fwe.tcl` in this repo (the private bring-up script stays as it is). Usage:
-`vivado -mode batch -nojournal -source hw/shell/build_fwe.tcl -tclargs <fpga_sio checkout> <this repo> [jobs]`.
-Differences from the proven `build-ddr4-2666/build.tcl` are marked NEW; everything else is that script unchanged.
-
-```tcl
-set sio  [file normalize [lindex $argv 0]]
-set repo [file normalize [lindex $argv 1]]
-set jobs [expr {[llength $argv] > 2 ? [lindex $argv 2] : 2}]
-set origin_dir $sio/fpga_tests/XCKU5P_SINGLE_QSFP_dma_ddr4
-set ::origin_dir_loc $origin_dir
-source $origin_dir/create_project.tcl
-
-# NEW: engine sources, before the module reference is created
-add_files -norecurse -fileset sources_1 [concat [glob $repo/hw/rtl/*.sv] [glob $repo/hw/rtl/*.v]]
-set_property file_type SystemVerilog [get_files -of_objects [get_filesets sources_1] *.sv]
-update_compile_order -fileset sources_1
-
-open_bd_design [get_files XCKU5P_SINGLE_QSFP_dma_ddr4.bd]
-# DDR4-2666: TimePeriod and InputClockPeriod in ONE call (TimePeriod alone moves the ref clock to 70 MHz)
-set_property -dict [list CONFIG.C0.DDR4_TimePeriod 750 CONFIG.C0.DDR4_InputClockPeriod 10000] [get_bd_cells ddr4_0]
-
-# NEW: second DDR master port; sixth AXI-Lite slave on a third clock
-set_property CONFIG.NUM_SI 2 [get_bd_cells axi_smc]
-set_property -dict [list CONFIG.NUM_MI 6 CONFIG.NUM_CLKS 3] [get_bd_cells axi_smc_1]
-
-# NEW: the engine
-create_bd_cell -type module -reference fwe_axi_wrap fwe_0
-connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk] [get_bd_pins fwe_0/clk] [get_bd_pins axi_smc_1/aclk2]
-connect_bd_net [get_bd_pins rst_ddr4_0_333M/peripheral_aresetn] [get_bd_pins fwe_0/aresetn]
-connect_bd_intf_net [get_bd_intf_pins fwe_0/m_axi] [get_bd_intf_pins axi_smc/S01_AXI]
-connect_bd_intf_net [get_bd_intf_pins axi_smc_1/M05_AXI] [get_bd_intf_pins fwe_0/s_axil]
-
-# NEW: addresses. GPIO 1 shrinks to 4 KiB (same base), engine at 0x6000.
-set lite [get_bd_addr_spaces xdma_0/M_AXI_LITE]
-assign_bd_address -offset 0x00004000 -range 0x00001000 -target_address_space $lite \
-    [get_bd_addr_segs axi_gpio_1/S_AXI/Reg] -force
-assign_bd_address -offset 0x00006000 -range 0x00002000 -target_address_space $lite \
-    [get_bd_addr_segs fwe_0/s_axil/reg0] -force
-assign_bd_address -offset 0x00000000 -range 0x80000000 -target_address_space [get_bd_addr_spaces fwe_0/m_axi] \
-    [get_bd_addr_segs ddr4_0/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK] -force
-foreach s [get_bd_addr_segs -of_objects $lite] { puts "BUILDNOTE LITE [get_property OFFSET $s] [get_property RANGE $s] $s" }
-validate_bd_design
-save_bd_design
-
-foreach r {synth_1 impl_1} { catch {set_property AUTO_INCREMENTAL_CHECKPOINT 0 [get_runs $r]} }
-launch_runs impl_1 -to_step write_bitstream -jobs $jobs
-wait_on_run impl_1
-puts "BUILDNOTE IMPL_STATUS=[get_property STATUS [get_runs impl_1]]"
-open_run impl_1
-report_timing_summary -file timing.rpt
-report_utilization -hierarchical -file util_hier.rpt
-puts "BUILDNOTE WNS=[get_property SLACK [get_timing_paths]]"
-puts "BUILDNOTE DONE"
-```
+`hw/shell/build_fwe.tcl` in this repo (the private bring-up script stays as it is). Usage, from an empty build
+directory:
+`vivado -mode batch -nojournal -source hw/shell/build_fwe.tcl -tclargs <fpga_sio checkout> <this repo> [jobs] [full|validate]`.
+It sources `create_project.tcl` as the proven `build-ddr4-2666/build.tcl` does, sets the MIG `TimePeriod 750` and
+`InputClockPeriod 10000` in one call, adds `hw/rtl/*.sv` and `*.v`, sets `NUM_SI 2` on `axi_smc` and `NUM_MI 6`,
+`NUM_CLKS 3` on `axi_smc_1`, creates `fwe_0`, connects it, reassigns the addresses (GPIO 1 to 4 KiB, engine at
+0x6000), validates and saves the block design, prints the address map (`BUILDNOTE MAP` lines) and the engine's
+interface parameters. `validate` stops there; `full` (default) then runs implementation to bitstream with
+`-jobs` (2 by default) and writes `timing.rpt`, `util.rpt` and `util_hier.rpt`.
 
 Notes:
 
@@ -351,6 +310,12 @@ poll STATUS until DONE                               // non-posted reads, about 
 pread(c2h, rows, rows_real * 4, RES_SLOT)
 ```
 
+Modes of `host/fwe-test/fwe_test` (`make` in `host/fwe-test`, `LLAMA=` points at the llama.cpp build): `probe`
+(P0), `id` (H0), `refgen [seed]` (H1), `stress [jobs] [seed]` (H2), `bw [MiB] [calls]` (H4, plus the FFN slice
+shapes with per-call timing). `id` refuses to write when the engine's ID does not answer, because on the base shell
+0x6000 lies inside the DDR4 reset GPIO's 16 KiB range. H3 (GGUF slices) and H5 (token sequence) are not written
+yet.
+
 ### 8.1 Test sequence
 
 | Id | When | What | Pass |
@@ -383,18 +348,43 @@ decode. If P0 or H5 shows more, the next step is a job list in DDR (one `START` 
 
 ## 9. Work order
 
-| Step | What | Where |
-|---|---|---|
-| W1 | `act_buf` and `cfg_nb` to 128 super-blocks; refgen K = 17408 job; rerun `run_all.sh` | RTL, sim |
-| W2 | `fwe_axi_top` (regs, reader, FIFO, act copy, result writer, counters), `fwe_axi_wrap.v` | RTL |
-| W3 | `tb_fwe_axi.sv` with the AXI memory model, section 7 | sim |
-| W4 | Out-of-context synthesis of `fwe_axi_top` at 3.0 ns (as `hw/syn/ooc_synth.tcl`) | box, 4 GiB cap if it fits, else in the build slot |
-| W5 | Host cost probe (test P0) on the current shell | box |
-| W6 | `hw/shell/build_fwe.tcl` full build, timing and utilization | box, RAM lock, 27 GB, `-jobs 2` |
-| W7 | `host/fwe-test`, tests H0 to H5 | box |
+| Step | What | Where | State |
+|---|---|---|---|
+| W1 | `act_buf` and `cfg_nb` to 128 super-blocks; refgen K = 17408 job; rerun `run_all.sh` | RTL, sim | done |
+| W2 | `fwe_axi_top` (regs, reader, FIFO, act copy, result writer, counters), `fwe_axi_wrap.v` | RTL | done |
+| W3 | `tb_fwe_axi.sv` with the AXI memory model, section 7 | sim | done, passes |
+| W4 | Out-of-context synthesis of `fwe_axi_top` at 3.0 ns (as `hw/syn/ooc_synth.tcl`) | box, 4 GiB cap if it fits, else in the build slot | not run |
+| W5 | Host cost probe (test P0) on the current shell | box | program written, not run |
+| W6 | `hw/shell/build_fwe.tcl` full build, timing and utilization | box, RAM lock, 27 GB, `-jobs 2` | script written, `validate` passes |
+| W7 | `host/fwe-test`, tests H0 to H5 | box | H0 to H2 and H4 written; H3, H5 not yet |
 
 Results go back into this document (section 10) as they are measured.
 
 ## 10. Measurements
 
-None yet.
+### 10.1 Simulation (XSIM 2026.1, 4 GiB cap)
+
+`hw/sim/run_all.sh` runs the existing benches and then `tb_fwe_axi` three times. Every run passes bit-exact
+against the AVX2 kernel: 9 refgen jobs (including K = 17408, 68 super-blocks, and K = 32768, 128 super-blocks) with
+`LOAD_ACT` and again from the resident activation, two activations resident in the two halves, ten refused
+configurations (`ERR_CFG` with no AXI traffic), `CLEAR`, and `START` while busy; 23 jobs, 424 rows per run.
+
+| Profile | Burst | Weight beats per cycle, streaming | Note |
+|---|---|---|---|
+| latency 20..200, 20% RVALID gaps, 30% ready stalls | 64 | 0.80 to 0.81 | the model supplies at most 0.8 |
+| latency 100..400, 40% gaps | 48 | 0.60 | bursts cut at every 4 KiB boundary |
+| latency 30..60, no gaps, no stalls | 64 | **1.000** | `STALL_DDR = STALL_OUT = 0` |
+
+Also passed with 16- and 128-beat bursts. Four deliberate RTL faults were each caught: ignoring the 4 KiB rule,
+`DONE` before the last `BRESP`, swapped activation halves, and a full `WSTRB` on a partial last beat.
+
+`CYC_W` includes the wait behind the activation copy when `LOAD_ACT` is set (the weight reads queue behind 553
+activation beats for K = 17408), so per-job `BEATS_W / CYC_W` is lower than the streaming rate; the host should
+use `BEATS_W / (BEATS_W + STALL_DDR + STALL_OUT)` for the streaming rate and `RD_LAT_FIRST` for the start cost.
+
+### 10.2 Vivado checks (no synthesis)
+
+- `build_fwe.tcl validate`: the block design validates; map: QSPI 0x0000, SYSMON 0x1000, GPIO 0 0x2000, DNA
+  0x3000, GPIO 1 0x4000 (4 KiB), engine 0x6000 (8 KiB, segment `fwe_0/s_axil/reg0`); `fwe_0/m_axi` sees DDR4 at
+  0 (2 GiB). The engine's clock propagates as 333.25 MHz in the `ui_clk` domain.
+- `hw/syn/rtl_elab.tcl`: `fwe_axi_wrap` elaborates in Vivado synthesis with no errors.
