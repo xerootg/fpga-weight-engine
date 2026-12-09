@@ -169,6 +169,15 @@ What this shows and why:
   on calibration text and refresh it now and then. Head-output error is a proxy; what matters is end-to-end
   KLD and agreement on top-1 and tool-call JSON, which needs an implementation in llama.cpp (next step).
 
+### Can the 6 heads of a GQA group share one selection? (`hashing/kv_shared.py`, `kv_shared_summary.csv`)
+
+Ranking keys by the max over the 6 heads of each head's log-softmax score, at the same number of rows as the
+per-head union, gives the same quality (low-rank index: 12.0% rows → mass 0.928 / 4.8% error, against 0.927 /
+4.8% for the union; 21.8% → 0.959 / 2.7% for both). The heads really do want different keys, so the ×2.7 GQA factor
+stays. This run also scores the error *on the union that is actually read* rather than on each head's own top-k,
+which gives lower errors than the per-head tables above: 2.7% instead of 4.0% at 21.8% rows. The tables above are
+therefore pessimistic.
+
 ### Can the selection be made a token late? (`kv_stale_summary.csv`)
 
 If the key set could be chosen with the previous token's query, the scan could run in the background (for example
@@ -345,7 +354,6 @@ memory in the system. Two things would change that:
    allow quantized KV on the split-KV path. This is not hashing, but it is the measured bottleneck at depth.
 2. Put low-rank sparse attention in llama.cpp, CPU only, behind a flag. Measure decode tok/s at 32k/64k, KLD against
    full attention, and top-1 and tool-call JSON agreement at temperature 0.
-3. Test whether the GQA union can be shrunk with a shared selection for all 6 heads (rank by the max or the sum of
-   the per-head low-rank scores).
+3. Pick the per-head budget per layer (layers 19–51 are sparser than 3–15 and 55–63).
 4. Fit the PCA basis out of sample (on the prefill, or on another document) and check the drop.
 5. Repeat on a prompt with tool-call transcripts (repeated JSON schemas) and at 64k.
