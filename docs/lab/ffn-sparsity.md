@@ -227,7 +227,32 @@ The costs do **not** add up: x at 0.5 plus a at 0.5 costs the same as x at 0.5 a
 0.095 vs 0.092), and a at 0.35 on top changes nothing either (0.026 code, 0.114 prose). Once x is sparsified, the
 small elements of a carry even less. Down skipping rides along almost for free.
 
-[BATCH 8 TABLE: attention input + combos]
+### Spread thin over every matmul input
+
+The attention block's input (`attn_norm` output) feeds `attn_qkv`, `attn_gate`, `attn_q/k/v` and the DeltaNet
+alpha/beta projections, about 2.8 GB/token. Same treatment (`r_code8`, `r_wiki8`; keeps are a : x : attention input):
+
+| keep a : x : attn | GB saved | share of 13.4 GB | code KLD / top-1 | wiki KLD / top-1 | KLD per GB (wiki) |
+|---|---|---|---|---|---|
+| 1 : 1 : 0.75 | 0.70 | 5% | 0.0040 / 99.2% | 0.0070 / 98.2% | 0.010 |
+| 1 : 1 : 0.5 | 1.40 | 10% | 0.0174 / 98.2% | 0.0419 / 91.8% | 0.030 |
+| 1 : 0.75 : 1 | 1.42 | 11% | 0.0039 / 99.4% | 0.0138 / 96.2% | 0.010 |
+| 0.7 : 0.9 : 0.9 | 1.74 | 13% | 0.0017 / 99.2% | 0.0061 / 97.1% | 0.0035 |
+| 0.6 : 0.8 : 0.8 | 2.88 | 21% | 0.0044 / 98.8% | 0.0137 / 96.1% | 0.0048 |
+| 0.5 : 0.75 : 1 | 2.91 | 22% | 0.0056 / 98.6% | 0.0244 / 93.0% | 0.0084 |
+| 0.5 : 0.75 : 0.75 | 3.61 | 27% | 0.0061 / 99.0% | 0.0265 / 93.8% | 0.0073 |
+| 0.4 : 0.7 : 0.7 | 4.33 | 32% | 0.0117 / 99.4% | 0.0482 / 90.1% | 0.011 |
+
+This is the main positive result of the lab. Mild sparsity spread over all inputs beats concentrated sparsity:
+0.6 : 0.8 : 0.8 removes 21% of the per-token bytes for wiki KLD 0.014, less than the IQ4_XS-vs-Q6_K gap and at
+less than half the quant step's cost per GB (0.0048 vs 0.011). 0.4 : 0.7 : 0.7 removes 32% for about the cost of
+going from IQ4_XS to IQ3_XXS (+0.036 there for 3.4 GB; +0.048 here for 4.3 GB), so at that depth the two are even.
+The reason is the shape of each curve: every input vector's small-magnitude tail is cheap to drop and the cost rises
+steeply past about 25 to 30% dropped, so many shallow cuts cost less than a few deep ones.
+
+If decode is 92% weight streaming, these byte cuts bound the speedup at 1.24x (21%) and 1.42x (32%), before any
+kernel overheads. Nothing on the CPU or GPU path can collect it with ggml's layout (see blocks below); an engine that
+stores weights input-channel-major can.
 
 ## 5. Free generation on agent prompts
 
