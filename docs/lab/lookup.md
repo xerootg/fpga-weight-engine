@@ -105,6 +105,111 @@ removes the restore cost from long-draft speculation entirely; worth ~7–10% on
 for drafters with lower acceptance. The same applies to an FPGA K-lane verifier: it keeps the per-lane recurrent
 inputs, not K state copies.
 
+### Round 1: which kernel runs at which K
+
+Read from the source, then measured. `ggml_compute_forward_mul_mat` (ggml-cpu.c) tries, in order: the Hadamard
+hint, the **tiled k-quant matmul** (`ggml-cpu/tiled/tiled.cpp`, upstream "tiled mul_mat for k-quants"), the
+fork's env-gated g53c experiment, llamafile's sgemm (no IQ4_XS support), then the generic 16 x 16 `vec_dot` loop.
+
+- The tiled kernel takes IQ4_XS **only when the batch has at least 8 columns** (`ggml_tiled_min_batch`:
+  `rows >= 8`; `GGML_CPU_TILED_MM_FORCE=1` forces it for every K, `GGML_CPU_TILED_MM=0` turns it off). It unpacks
+  a weight tile once into a workspace (codes as `value + 128`, scales as int32) and reuses it for every column.
+- Its AVX2 micro-kernel (`tiled_run_microtile_avx2`) **always computes 16 columns** (`TILED_MICRO`, two groups of
+  8), padding when K < 16. Past 16 columns a "wide" path takes over (256-row tiles).
+- Below 8 columns IQ4_XS runs `vec_dot_iq4_xs_q8_K` once per (row, column): every column redoes the nibble
+  lookup and the dot, so cost is linear in K.
+
+T(K) at depth 1024, CPU matmuls only (`GGML_OP_OFFLOAD_MIN_BATCH=100000`), `pp_dispatch.csv`, ms:
+
+| K | 1 | 2 | 3 | 4 | 6 | 7 | 8 | 12 | 16 | 17 | 24 | 32 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| tiled off (vec_dot for all K) | 227 | 382 | 528 | 682 | 992 | 1148 | 1335 | 1960 | 2557 | 2706 | 3800 | 5003 |
+| tiled forced for all K | 937 | 955 | 950 | 974 | 1008 | 1010 | 1024 | 1046 | 1060 | 1751 | 1832 | 1904 |
+| default (first sweep, see note) | 225 | 377 | 528 | 871 | 1372 | 1594 | 1604 | 1653 | 1684 | 2878 | 2169 | 3000 |
+
+(The "default" sweep ran first and is 30–60% above both others from K = 4 on, including K = 4–7 where it runs the
+same vec_dot code as "off"; something else loaded the box for those two minutes. A repeat with the three configs
+interleaved is queued; until then, default = "off" below 8 and "forced" from 8 is the reading the source gives.)
+
+What this says:
+
+- **The plateau is the 16-column padding, not a cheap regime.** The tiled kernel costs ~940 ms at K = 1 and
+  ~1060 ms at K = 16: **~8 ms per extra column, but a fixed ~4x of a plain step**, because it does the arithmetic
+  for 16 columns whatever K is. vec_dot costs ~155 ms per extra column. They cross at K ≈ 6 (992 vs 1008), so
+  upstream's threshold of 8 is close to right for this kernel; 6–7 would save ~10% on 7-token passes.
+- **Padding 5–7-token drafts to 8 buys nothing:** the forced tiled kernel at K = 5–7 already costs what K = 8
+  costs (1008–1024 ms). Lowering the threshold to 6 is the same effect without wasted draft slots.
+- **The arithmetic rate in the tiled kernel is the real limit.** 16 columns x ~20 G MAC per column (the CPU
+  share) in ~0.94 s is ~0.34 T MAC/s, the same ~0.3 T MAC/s the per-op profile showed. The micro-kernel uses
+  AVX2 `sign / maddubs / madd` (no AVX-VNNI path on this CPU, which has AVX-VNNI but no AVX-512). The reviewer's
+  "~9 ms per extra column" estimate is right about the marginal cost the tiled kernel already reaches, and wrong
+  as a T(K): the fixed padded cost dominates.
+- **So a K-exact version of the same kernel is the cheap fix to try:** compute only ceil(K/8) column groups (8 at
+  a time is the kernel's natural group), so K = 2–8 costs one group. *Estimate* from the numbers above: the
+  16-column pass is ~720 ms above vec_dot's K = 1, i.e. ~360 ms per 8-column group, so T(2..8) ≈ 225 +
+  360 = ~590 ms against 382–1335 today: a win from K ≈ 4 on, a loss at K = 2–3 (MTP's sizes). The
+  microbenchmark below asks the sharper question: how cheap can an extra column be.
+- **Past 16 columns the wide path costs ~1.75 s flat** (17: 1751, 32: 1904), 1.65x the narrow path. That is the
+  20–31 bump in the earlier sweeps (at 32+ the PCIe offload took over there). Extending the narrow path to 32
+  columns, or offloading from K = 8 (the best config does), avoids it.
+
+### Round 1: verification cost at agent context lengths (depth sweep)
+
+`llama-bench -p K -n 0 -d D`, -ngl 18, -fa 1, 8 threads, default offload threshold (32, so every K here stays on
+the CPU), `pp_depth.csv`, ms:
+
+| depth | KV | K=1 | 2 | 4 | 8 | 16 | per extra token, K 8→16 |
+|---|---|---|---|---|---|---|---|
+| 1k | q8_0 | 220 | 336 | 544 | 841 | 889 | 6 |
+| 1k | f16 | 220 | 322 | 594 | 1023 | 1065 | 5 |
+| 8k | q8_0 | 266 | 379 | 645 | 1003 | 1229 | 28 |
+| 8k | f16 | 267 | 428 | 764 | 1292 | 1816 | 66 |
+| 32k | q8_0 | 442 | 756 | 1463 | 2656 | 4544 | **236** |
+| 32k | f16 | 527 | 815 | 1660 | 2946 | 5094 | **269** |
+
+- **At 32k every extra verify token costs ~240 ms of attention**, more than a whole plain step at 1k (220 ms).
+  The K = 1 column says the same thing from the other side: a plain step grows by ~220 ms between 1k and 32k.
+  The CPU flash-attention kernel handles each query separately, so K queries cost K times the attention work;
+  nothing is shared across the K tokens of a pass.
+- It is compute, not bytes: the q8_0 KV of the ~12 CPU-side full-attention layers at 32k is ~0.8 GB, ~14 ms at
+  62 GB/s, against ~236 ms measured. f16 KV is slower than q8_0 here, not faster (more bytes, same arithmetic).
+- The attention share grows faster than linearly from 8k to 32k (28 → 236 ms per token for 4x the depth),
+  consistent with the KV slice of the CPU layers falling out of the 25 MB L3 somewhere past 8k.
+
+The `flat + 8%` model of Result 4 assumed the non-weight work per extra token was a fixed ~8% of a step. Refit
+with T(K, D) = W + K a(D), a(D) from the slope above and W = T(1, D) − a(D) (~205–240 ms at every depth,
+consistent with weights alone), and replayed on the full-length B_edit / B_doc streams (`sim_depth.py`,
+`sim_depth.csv`; n-gram key 6, draft 48, cheap rollback assumed; MTP n2 at 2.9 accepted per 3-token pass):
+
+| depth | plain tok/s | B_edit n-gram, flat weights, per-token attention | same, attention batched over K | MTP n2, per-token / batched |
+|---|---|---|---|---|
+| 1k | 4.55 | 9.6x | 15.0x | 2.75x / 2.90x |
+| 8k | 3.76 | 4.7x | 15.0x | 2.39x / 2.90x |
+| 32k | 2.26 | **1.25x** | 15.0x | **1.40x** / 2.90x |
+
+(B_doc: 5.1x, 3.1x, 1.0x per-token, 6.5x batched.) **The ~20x ceiling and the FPGA K-lane design were sized at a
+1k context, and they hold only if attention is also shared across the K queries.** At the 8k–32k contexts an agent
+lives in (system prompt, tool schemas, files), a verifier that reads the weights once but runs attention per
+query gains 1.0–1.4x at 32k. So the K-lane engine needs a K-query attention path (each KV block read once and
+dotted with K queries, the same trick as for weights), or attention must stay on a device that already batches
+it (the GPU: measured next, `pp_p2.csv`).
+
+### Round 1: the "~4.7 tok/s" baseline
+
+No configuration reproduces it. `llama-bench -n 64`, 3 repeats, idle box (`tg_base.csv`):
+
+| -ngl | KV | depth 0 | depth 2048 |
+|---|---|---|---|
+| 18 | q8_0 | 4.46 ± 0.22 | 4.13 |
+| 18 | f16 | 4.26 | 4.16 |
+| 22 | q8_0 | 4.45 | 4.34 |
+| 22 | f16 | 4.41 | 4.38 |
+
+Server plain decode at ~1.8–2k depth (this lab's runs): 3.93–4.07 tok/s, ~3–5% below llama-bench at depth 2048
+(sampling, HTTP, logging at `-lv 4`). The 4.7 figure (task context, repeated in `hashing.md`) has no recorded
+config; it may predate the current fork commit. Use **4.45 at depth 0, 4.1–4.3 at 2k, ~4.0 for server runs**.
+-ngl 18 vs 22 costs ~0–5% at depth 2k, so the lookup lab's layout choice does not inflate its ratios.
+
 ## Recommended config, paired measurement
 
 Both runs in one lock hold, one after the other, same prompts, 512 greedy tokens (`results.csv`: `final_base`,
@@ -237,6 +342,9 @@ tokens costs ~1.45 plain steps and a pass of 4 costs 2.5–3.1. The shape has th
   same. The per-op profile below shows this is the CPU matmul itself: the same tensors take the same time at 8 and 16
   columns. The cause inside the generic kernel (16 × 16 tiles, no K-quant/IQ path in llamafile's sgemm) was not
   pinned down.
+  **Corrected (round 1):** it is not the generic 16 x 16 kernel. From 8 columns ggml switches to a different
+  kernel, the upstream tiled k-quant matmul, which always computes 16 columns. See "Round 1: which kernel runs at
+  which K".
 - **K ≥ 32: ~1.15–1.25 s, cheaper than K = 20–31.** ggml's CUDA backend takes over CPU-resident matmuls for
   batches ≥ `GGML_OP_OFFLOAD_MIN_BATCH` (default 32) and streams those weights to the GPU over PCIe. With the
   threshold forced to 2 (`pp_offload.csv`) every pass of 2–64 tokens costs 1.12–1.25 s (96: 1.32 s, 128: 1.41 s):
