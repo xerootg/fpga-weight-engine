@@ -276,3 +276,31 @@ Findings:
 4. **This also moves the FPGA question.** The FPGA's selling point in `lookup.md` (Result 4) was a flat T(K). A
    decode-once CPU kernel would give the CPU side the same flat curve up to K ≈ 16–20 for the 4–6-bit types. The
    FPGA's remaining edge is then bandwidth it adds (9 GB/s of DDR4 next to 70 GB/s), not the flatness.
+
+### A pure-K-quant model: does the flatter kernel show up end to end? (`tools/round2/q4k.sh`, `data/round2/q4k_tk.csv`)
+
+To test finding 4 of the first P1 table at model level, the Q6_K file was requantized to pure Q4_K
+(`llama-quantize --allow-requantize --pure ... Q4_K`, 15.4 GB, every matmul weight Q4_K so the AVX2 repack can
+take all of it). `llama-bench -ngl 0 -p K -n 0`, two sessions × `-r 2` each, alternating with the UD-IQ4_XS file
+in the same lock hold (mean ± half-range over the four samples; T in ms, ratio to T(1)):
+
+| file | threads | repack | T(1) | T(2) | T(3) | T(4) | T(6) | T(8) |
+|---|---|---|---|---|---|---|---|---|
+| pure Q4_K | 8 | on | 245 ± 1 | 286 (1.17) | 342 (1.40) | 428 (1.74) | 644 (2.62) | 1164 (4.75) |
+| pure Q4_K | 8 | off | 246 ± 1 | 320 (1.30) | 408 (1.66) | 505 (2.05) | 705 (2.87) | 1169 (4.75) |
+| pure Q4_K | 16 | on | 266 ± 0 | 304 (1.14) | 379 (1.43) | 466 (1.75) | 653 (2.46) | 1168 (4.39) |
+| UD-IQ4_XS | 8 | n/a | 270 ± 2 | 382 (1.41) | 518 (1.92) | 674 (2.49) | 1221 (4.51) | 1273 (4.71) |
+| UD-IQ4_XS | 16 | n/a | 290 ± 0 | 429 (1.48) | 588 (2.03) | 758 (2.61) | 1082 (3.73) | 1247 (4.30) |
+
+- **The pure-Q4_K file decodes 10% faster at K = 1 than the UD-IQ4_XS file (245 vs 270 ms) while reading 7% more
+  bytes,** and an extra token costs 41 ms instead of 112: T(2)/T(1) = 1.17, T(3)/T(1) = 1.40. That is close to
+  the "MTP pays at once" line (T(3)/T(1) ≤ 1.3) but not under it.
+- The repacked 4-column GEMM did not show up at K = 4 (1.74, against 1.21 for one repacked matrix). Either most
+  tensors did not go to the repack buffer in this run (stderr was not kept, so the repack log lines were not
+  checked) or the non-matmul per-token work grows faster than assumed. *Open.*
+- **Session-to-session spread is larger than the within-run spread.** The UD-IQ4_XS `-t 8` curve here
+  (T(2)/T(1) 1.41) and in the `tk_threads` run 12 minutes earlier (1.70, same flags, same lock) differ by 20% in
+  T(2), while each run's own repeats agree within 1%. Single-session ratios on this box need a ±15–20% band.
+  This run agrees with round 1 (1.44) and with the single-matrix ratio (1.41); the earlier one is the outlier.
+- Quality of the pure-Q4_K requant against Q6_K (same 16 wiki chunks as the sparsity check below): see the KLD
+  table further down.
