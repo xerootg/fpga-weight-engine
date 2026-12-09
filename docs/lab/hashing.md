@@ -58,7 +58,7 @@ Everything below is measured unless marked *estimate*.
   48 blocks are Gated DeltaNet (48 heads, 128×128 f32 state). The FFN is SwiGLU (5,120 → 17,408). The vocabulary
   has 248,320 tokens.
 - Bytes read per decode token by the main path (blocks 0–63 plus output.weight, from the GGUF): **13.44 GB**. 62 GB/s
-  ÷ 13.44 GB = 4.6 tok/s, which matches the measured ~4.7 tok/s baseline, so decode really is a byte stream.
+  ÷ 13.44 GB = 4.6 tok/s, which matches the measured ~4.7 tok/s baseline, so decode really is a byte stream. **Corrected (round 1, lookup.md):** 4.7 is not reproduced by any config tried; llama-bench tg64 gives 4.45 at depth 0 and 4.1–4.3 at depth 2k, server runs ~4.0. The byte-stream conclusion stands (4.6 predicted vs 4.45 measured).
 - Real tensors: `dumpqk` (in `hashing/dumpqk.cpp`) hooks the ggml eval callback. It prefills a 30,488-token code prompt
   made of four llama.cpp source files plus a question about them (an agent-style "here is the repo, answer"
   prompt; see `OWNER-NOTES.md`). It dumps post-RoPE K and V of all 16 full-attention layers for every token, Q
