@@ -1,0 +1,4 @@
+lm_head (output.weight, Q5_K, 248320 x 5120) exact duplicate check, IQ4_XS model file:
+blocks 4966400 (176 B each) unique 4966400 dup frac 0.0
+block payload without scale header (160 B) unique 4966400
+32-byte chunks of the 4-bit plane: 19865600, unique 19865599
