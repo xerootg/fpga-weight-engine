@@ -174,3 +174,58 @@ Findings:
    requantization item under "Not done").
 4. Together with P3: these savings exist for K = 1 passes only. In a K ≥ 4 verify pass the union is the whole
    matrix, so the input-major layout then reads everything, and the speed it then needs is P1's per-column cost.
+
+### P1 at model level: T(K) by thread count (`data/round2/tk_iq4xs.csv`, `tk_q4km.csv`)
+
+`llama-bench -ngl 0 -fa 1 -p K -n 0 -r 3` (all layers on the CPU, depth 0, PCIe offload not triggered below
+K = 32), stock build, under the lock. T(K) = K / tokens per second, in ms; ratio to T(1) in brackets:
+
+| file, path | threads | T(1) | T(2) | T(3) | T(4) | T(8) | T(16) |
+|---|---|---|---|---|---|---|---|
+| UD-IQ4_XS | 8 | 277 | 472 (1.70) | 652 (2.35) | 860 (3.10) | 1261 (4.55) | 1314 (4.74) |
+| UD-IQ4_XS | 12 | 291 | 435 (1.50) | 600 (2.06) | 767 (2.64) | 1235 (4.25) | 1313 (4.52) |
+| UD-IQ4_XS | 16 | 292 | 427 (1.46) | 594 (2.03) | 752 (2.57) | 1243 (4.25) | 1308 (4.48) |
+| UD-IQ4_XS | 20 | 293 | 420 (1.43) | 584 (1.99) | 749 (2.56) | 1218 (4.16) | 1268 (4.33) |
+| UD-Q4_K_M, repack on | 8 | 266 | 331 (1.24) | 423 (1.59) | 522 (1.96) | 1201 (4.51) | 1284 (4.83) |
+| UD-Q4_K_M, repack on | 16 | 283 | 358 (1.26) | 478 (1.69) | 598 (2.11) | 1189 (4.20) | 1293 (4.57) |
+| UD-Q4_K_M, repack off | 8 | 271 | 386 (1.42) | 527 (1.94) | 669 (2.47) | 1218 (4.50) | 1289 (4.84) |
+| UD-Q4_K_M, repack off | 16 | 284 | 360 (1.27) | 482 (1.70) | 600 (2.11) | 1192 (4.20) | 1290 (4.64) |
+
+- **More threads flatten the IQ4_XS file only a little at model level** (T(3)/T(1) 2.35 → 1.99) and make T(1)
+  5% slower. Far from the 1.3 at which MTP pays at once.
+- **The UD-Q4_K_M file is faster than the UD-IQ4_XS file at K = 1 (266 vs 277 ms) although it reads 15% more
+  bytes,** and much flatter for K = 2–4 (T(3)/T(1) 1.59 vs 2.35 on 8 threads). The IQ4_XS file's cost is not its
+  byte count; its IQ kernels (IQ4_XS, IQ3_S, IQ3_XXS) are the slow part.
+- Repack helps the Q4_K_M file on 8 threads (T(2) 331 vs 386 ms) but not on 16 (358 vs 360). This does not match
+  the single-matrix table, where repacked Q4_K at n = 2 is slower than plain; only 16% of that file is Q4_K.
+  *Unexplained.*
+- K = 8–16 is flat at ~1.2–1.3 s on every file and thread count: the fork's tiled path. Its T(8) is about 4.5
+  plain steps, so an 8-token pass pays only if more than ~4.5 of the 8 tokens are accepted.
+- The depth-0 `-ngl 0 -t 8` decode here (277 ms, 3.61 tok/s; 3.63 in the GET_ROWS A/B below) is 38% faster than
+  round 1's hashing-lab number for the same flags (2.61 tok/s, `-n 16 -r 1`, other labs' jobs running).
+  *Correction to `hashing.md`: that row was taken under load.*
+
+## GET_ROWS: the recurrent-state gather runs on one thread (`tools/round2/getrows_patch.py`, `data/round2/getrows_ab.*`)
+
+Round 1 profiles showed `GET_ROWS` at 12.5 ms per token (`-ngl 12`) and 7.6–8.9 ms (`-ngl 18`, any K), unexplained.
+Reading the graph code: for every Gated DeltaNet layer, `build_rs` gathers the layer's recurrent state with
+`ggml_get_rows(states, state_copy)` before the layer runs. With one sequence that is **one row of 3.1 MB** per layer
+(48 value heads × 128 × 128 f32). ggml's CPU `get_rows` splits work by rows, so a single row is copied by **one
+thread**. On the CPU there are 36–39 such layers, 110–123 MB per token, at one core's copy bandwidth (~10–15 GB/s):
+8–12 ms, which matches the profile. The token-embedding lookup is a few kB and is not the cost.
+
+Test: a copy of the fork's `ggml-cpu` with an env-gated change (`GGML_GETROWS_SPLIT=1`: if there are fewer rows
+than threads, split each row's columns across threads), loaded through `LD_LIBRARY_PATH` into the stock binaries,
+`llama-bench -p 0 -n 32 -r 2 -t 8`, q8_0 KV, three alternating repeats:
+
+| `-ngl` | split off (tok/s) | split on (tok/s) | change |
+|---|---|---|---|
+| 18 | 4.294, 4.273, 4.249 (4.272 ± 0.023) | 4.409, 4.376, 4.364 (4.383 ± 0.023) | **+2.6%** |
+| 0 | 3.857, 3.492, 3.542 (3.630 ± 0.198) | 3.639, 3.619, 3.635 (3.631 ± 0.011) | none visible |
+
+At `-ngl 18` the gain is the predicted size (~7 of ~235 ms) and outside the run-to-run spread. At `-ngl 0` the first
+split-off sample is an outlier and the other two are lower than split-on by 2–4%, so the effect is probably there
+but this run cannot show it. A free ~2–3% for a ten-line change; a cleaner fix is to skip the gather entirely when
+`state_copy` is the identity (single sequence, no rollback), which also saves the second pass over the state. The
+copy also sits in the speculative rollback path (the 150 MiB checkpoint per partial accept that `lookup.md`
+describes is the same state).
