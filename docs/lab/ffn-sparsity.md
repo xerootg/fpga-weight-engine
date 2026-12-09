@@ -10,8 +10,9 @@ Short answer, measured below:
   thinly over every input (40% of a, 20% of the FFN input x, 20% of the attention-block input dropped) it removes
   21% of per-token weight bytes for KLD 0.004 (code) / 0.014 (wikitext), less than the IQ4_XS-vs-Q6_K quant gap
   (0.019) and less than half of a quant step's cost per GB saved. 32% of bytes costs about what IQ4_XS to IQ3_XXS
-  costs. Free generation on the owner's tool-call and file-edit prompts kept tool-call JSON and edited code
-  identical to the dense run at every level tried so far.
+  costs. In free generation on the owner's tool-call and file-edit prompts, spread-out skipping of up to 41% of the
+  bytes kept the tool call and the edited code identical to the dense run; concentrating skipping on `ffn_down`
+  alone (keep 25% or 15%) was the first thing to change an edit decision.
 - **Post-hoc skipping of `ffn_down` columns** (zero the smallest half of `a = silu(gate)*up`) costs KLD 0.004 to
   0.015; keeping 35% costs 0.015 to 0.047. Once x is sparsified, a-sparsity on top costs almost nothing extra.
 - **Predicting the active set before reading the weights (Deja Vu style) does not work in this model.** Temporal
