@@ -55,7 +55,7 @@ parts) or *estimate*.
 | C_boiler | repeat-heavy | C stack VM: 32-opcode enum, name table, switch with one case per opcode |
 | D_prose | prose | 500-word explanation, no code |
 | E_tool | agent tool call | after a `read_file` tool result, emit `edit_file` calls (arguments copy the file) |
-| E_shell | agent tool call | after a `read_file` tool result, emit a `run_shell` call and an explanation |
+| E_shell | agent tool call | after a `read_file` tool result, emit a `run_shell` call to run the self-test |
 
 `jobqueue.py` (the pasted file) was written for this lab.
 
@@ -123,14 +123,14 @@ Second sweep, 50 minutes later, while another lab ran a 4-thread CPU job (`pp_fi
 Speculative decoding only pays when checking K drafted tokens costs much less than K plain steps. Here a pass of 2
 tokens costs ~1.45 plain steps and a pass of 4 costs 2.5–3.1. The shape has three regimes:
 
-- **K = 2–7: each extra token costs ~0.5–0.7 of a plain step.** The CPU holds 47 of 65 layers. Its IQ4_XS dot
-  product is close to compute-bound already at K = 1 (*estimate*: the memory floor for one step is ~180 ms, ~9.7
-  GB of CPU-side weights at ~62 GB/s plus the GPU share; a step takes ~245 ms), so every extra column is nearly another pass over the CPU share of the weights, at compute speed
-  rather than memory speed. This regime is also **sensitive to other CPU load**: K = 1 slowed 3% between the two
+- **K = 2–7: each extra token costs ~0.5–0.7 of a plain step.** The CPU holds 47 of the 65 blocks (64 + MTP).
+  Its IQ4_XS dot product is close to compute-bound already at K = 1 (*estimate*: the memory floor for one step is
+  ~180 ms, ~9.7 GB of CPU-side weights at ~62 GB/s plus the GPU share; a step takes ~245 ms), so every extra
+  column is nearly another pass over the CPU share of the weights, at compute speed rather than memory speed. This regime is also **sensitive to other CPU load**: K = 1 slowed 3% between the two
   sweeps, K = 3 slowed 28%, because a memory-bound pass leaves idle cores and a compute-bound one does not.
-- **K = 8–16: flat at ~1.0–1.25 s.** Past 8 columns the per-column cost drops (the generic CPU matmul tiles 16 rows ×
-  16 columns, and the CUDA side switches from its vector kernel to the matrix kernel above 8 columns,
-  `MMVQ_MAX_BATCH_SIZE`); the profile in Result 6 splits CPU from GPU time, so the whole range costs about the same.
+- **K = 8–16: flat at ~1.0–1.25 s.** Past 8 columns the per-column cost drops and the whole range costs about the
+  same. Candidate causes: the generic CPU matmul works in 16-row × 16-column tiles, and the CUDA side switches from
+  its vector kernel to the matrix kernel above 8 columns (`MMVQ_MAX_BATCH_SIZE`). PROFILE_PLACEHOLDER
 - **K ≥ 32: ~1.15–1.25 s, cheaper than K = 20–31.** ggml's CUDA backend takes over CPU-resident matmuls for
   batches ≥ `GGML_OP_OFFLOAD_MIN_BATCH` (default 32) and streams those weights to the GPU over PCIe. With the
   threshold forced to 2 (`pp_offload.csv`) every pass of 2–64 tokens costs 1.12–1.25 s (96: 1.32 s, 128: 1.41 s):
@@ -163,7 +163,7 @@ What the logs show:
 
 - **Edit-and-reprint is where lookup pays.** ngram-simple drafted 14 times in B_edit and B_doc, mostly full 48-token
   drafts, accepted 76–82% of drafted tokens, and produced 7.6–7.8 tokens per pass. The offline simulator
-  predicted 7.76 and 7.88 tokens per pass for the same two streams (exact replay of the algorithm), so the
+  predicted 7.76 (B_edit) and 7.88 (B_doc) tokens per pass for the same streams (exact replay of the algorithm), so the
   simulator can be trusted for sweeps.
 - **Everything else draws (almost) no drafts** with the default 12-token key: new code, boilerplate and prose never
   repeat 12 tokens of earlier text. C_tests drew 8 drafts with 11% acceptance; each partly rejected one forced a
