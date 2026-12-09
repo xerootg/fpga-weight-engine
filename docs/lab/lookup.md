@@ -26,8 +26,9 @@ parts) or *estimate*.
    **Corrected (round 1):** those runs stopped at 512 tokens, inside the first 28% of the file, before any
    edit site. Run to the end of the file (3 alternating repeats each, idle box), the same config gives
    **4.53x decode / 4.18x wall on B_edit and 3.12x / 2.96x on B_doc**, not 5.3–5.8x. See "Round 1" below.
-4. **Round 1 update:** a 60-line decode-once IQ4_XS kernel (bit-identical results) makes MTP **1.35–1.46x** on
-   code and tool calls (from 1.16–1.26x stock on an idle box). See "Round 1: the decode-once kernel".
+4. **Round 1 update:** decode-once CPU kernels for IQ4_XS, IQ3_XXS and IQ3_S (bit-identical results) make MTP
+   **1.75–2.1x** on code and tool calls (from 1.16–1.26x stock on an idle box). See "Round 1: the decode-once
+   kernel" and the IQ3 section after it.
    **The reason the gains are not larger is the cost of verifying K tokens, not the drafts.** On this box a pass
    over 2 tokens costs 1.45 plain steps and 3 tokens 2–2.4, because the CPU's share of the weights is compute-bound
    per extra token (profiled: the CPU matmuls are all of the growth, at ~0.3 T int8 MAC/s even in their best
@@ -56,9 +57,10 @@ A review of this notebook raised ten points; each was measured again. What chang
    attention on the GPU, where measured T(K) at 8k is flat (226 ms → 871 ms at K = 16, as at 1k).
 2. **The K = 8–16 plateau is a different kernel**, ggml's tiled k-quant matmul, which always computes 16 columns.
    The jump past 16 is its wide path. The threshold of 8 is ~right (crossover K ≈ 6–7).
-3. **A decode-once IQ4_XS kernel, bit-identical to stock, makes MTP 1.35–1.46x on code and tool calls**
-   (stock MTP 1.16–1.26x on an idle box). The per-column cost that remains is dominated by the UD mix's IQ3_S /
-   IQ3_XXS tensors (4.5x / 3.3x IQ4_XS's cost per byte per column): the next bottleneck.
+3. **Decode-once CPU kernels (bit-identical to stock) make MTP ~1.75–2.1x on code and tool calls** on this
+   box (stock MTP 1.16–1.26x idle). IQ4_XS alone gave 1.35–1.46x; the profile then showed the UD mix's IQ3_S /
+   IQ3_XXS tensors cost 4.5x / 3.3x IQ4_XS per byte per column, and doing the same for them took T(3) from 2.3x
+   to 1.5x a plain step. Biggest software win of the round.
 4. **Full-length reprints: 4.53x decode / 4.18x wall on B_edit, 3.12x / 2.98x on B_doc**, not 5.3–5.8x;
    B_doc's output differs from plain at token 802 (an MTP near-tie).
 5. **Agent sessions with a cached prefix: MTP 1.18x end to end**, prefill included; MTP adds ~8.5% to cold
@@ -337,6 +339,51 @@ arithmetic of whichever quant types sit on the CPU. Decoding once per weight fix
 need the same treatment (decode the grid entries once, dot K columns), or a quant mix without them on the CPU side.
 For an FPGA weight engine the lesson carries over directly: the decode stage should run once per weight and fan
 out to K MAC lanes, and the expensive decoders (grid lookups) are the ones that most need it.
+
+### Round 1: the same for IQ3_XXS and IQ3_S, and MTP at ~2x
+
+The profile named the next bottleneck, so the decode-once treatment went to the two IQ3 types too
+(`kcol/kcol_patch3.py`: the stock AVX2 vec_dots with the grid gathers and sign masks done once per 64 values and
+the `sign / maddubs / madd` per column; same float order, bit-identical). `GGML_KCOL=7 GGML_KCOL_LOWBIT=1`.
+
+T(K), CPU matmuls only, depth 1024, two interleaved repeats (`pp_kcol2.csv`, ms; other agents were compiling on
+the box during this hold, load 4–7, so the first repeat of each config reads high):
+
+| K | 1 | 2 | 3 | 4 | 6 | 7 | 8 (tiled) |
+|---|---|---|---|---|---|---|---|
+| stock | 227–252 | 376–402 | 525–560 | 682–731 | 1003–1063 | 1152–1237 | 1024–1158 |
+| IQ4_XS decode-once | 228–248 | 334–338 | 451–452 | 564–575 | 809–823 | 939–952 | 1000–1031 |
+| + IQ3_XXS, IQ3_S | 223–230 | **275–281** | **338–339** | **393–395** | **530–536** | **601–621** | 1024–1026 |
+
+**T(2) is now 1.22x a plain step, T(3) 1.49x, T(4) 1.73x** (stock: 1.66x, 2.31x, 3.0x). An extra column costs
+~55–60 ms instead of ~150. At K = 7 the new path is 40% below the tiled kernel, so the threshold should move up
+(to ~12; not measured).
+
+Server, 512 greedy tokens (rows `k2_*`; plain from the `k_plain` run of the same afternoon, same box state):
+
+| prompt | plain | MTP n2 stock | MTP n2 + decode-once (3 types) | MTP n3 + decode-once | chain (n-gram 6 + MTP n2) + decode-once, MIN_BATCH 8 |
+|---|---|---|---|---|---|
+| A_new | 4.22 | 4.89 | **7.37 (1.75x)** | **8.11 (1.92x)** | 7.06 |
+| C_tests | 4.07 | 5.13 | **7.49 (1.84x)** | **8.45 (2.08x)** | 6.08 |
+| D_prose | 4.20 | 4.05 | 6.19 (1.47x) | – | – |
+| E_shell | 4.35 | 5.22 | **8.12 (1.87x)** | 7.62 (1.75x) | – |
+| E_tool | 4.13 | 4.85 | 7.60 (1.84x) | **8.83 (2.14x)** | 6.12 |
+| B_edit, full file | 3.99 | – | – | – | 19.12 (4.79x; was 18.06) |
+
+- **Every MTP output is md5-identical to stock MTP** (A_new `c54df49042ff`, C_tests = plain, E_* = plain,
+  D_prose `eac73a46a95f`); n3 changes A_new as before. The kernels change nothing but time.
+- **MTP is now ~1.75–2.1x on code and tool calls on this box**, from a wash. End to end with a cold 2.2k
+  prefill: E_tool 32.7 s → 22.9 s (1.43x), E_shell 17.8 → 15.8 s. The *model* in Result 4 said a flat verifier
+  gives MTP ~2.3x; a CPU kernel that stops redoing the dequantization per column gets most of the way there.
+- **n3 pays now** on high-acceptance prompts (C_tests, E_tool, A_new), since T(4)/T(3) dropped to 1.16.
+- **The n-gram + MTP chain now loses to MTP alone** off the copy prompts (C_tests 6.08 vs 7.49): its 6-token key
+  fires on accidental matches and sends 7–49-token passes, which still cost ~1 s (tiled or PCIe) against ~0.34 s
+  for an MTP pass. The chain should only send long drafts when the n-gram is confident (the gate in Result 4), or
+  pass long drafts through the decode-once path in groups of 8 (T(16) would be ~2x T(8), not a flat 1 s).
+- **What is left per extra column** (~55 ms): the IQ4_XS decode-once arithmetic (~25 ms), the types still on
+  vec_dot (Q4_K, IQ2_S, IQ2_XS, Q3_K, Q5_K, ~15 ms), the DeltaNet recurrence, attention and the GPU's 18 layers.
+  The next steps are the remaining types and a better inner loop (e.g. 2 rows x K columns per weight load so the
+  activation loads are shared too).
 
 ### Round 1: verification cost at agent context lengths (depth sweep)
 
