@@ -138,6 +138,6 @@ differences of about ten percent or less are noise unless they come from one pai
 
 ## Before any of this is pushed
 
-Several commits on this branch still contain home-directory paths in CSV files (HEAD is clean), and one commit
-picked up another lab's files under the wrong message (`round2.md`, "Not done"). History was not rewritten. The
-owner decides whether to squash or rewrite before a push.
+Several earlier commits on this branch still contain home-directory paths in CSV files (HEAD is clean), and
+commit 854e870 (masked GEMV) also picked up the lookup lab's data files under its message. History was not
+rewritten. The owner decides whether to squash or rewrite before a push.
