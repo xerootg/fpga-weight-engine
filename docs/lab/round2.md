@@ -263,9 +263,12 @@ Findings:
    (`-ngl 0 -t 8`), so the per-matrix numbers explain about two thirds of it. *Partly unexplained.*
 2. **The fork's tiled kernel is flat, but at 5–6 plain steps.** Forced on, every type costs 3.0–5.1 ms per matrix
    for any n from 1 to 16 (IQ4_XS 3.76 ms = 5.7× its `vec_dot` T(1)). Its slope from n = 8 to 16 is 0.01–0.02 ms
-   per column per matrix. That slope *is* the measured marginal cost of a dequantize-once kernel on this CPU:
-   **~0.017 ms per extra column per 47 MB matrix, ~3–4 ms per extra column for the CPU-side layers**, against
-   round 1's estimate of ~9 ms and today's ~105–195 ms. *Replaces the round-1 estimate in `lookup.md`.*
+   per column per matrix. That slope is the marginal multiply cost once the weights are decoded and in cache:
+   **~0.017 ms per extra column per 47 MB matrix, ~3–4 ms per extra column for the CPU-side layers**, a floor
+   below round 1's estimate of ~9 ms and today's ~105–195 ms. The lookup lab's round-2 `kcol` microbenchmark
+   (`lookup.md`, a real decode-once IQ4_XS kernel in registers) reaches 0.07–0.18 ms per extra column, i.e.
+   ~20–35 ms for the CPU side: 4–10× above this floor, so its inner loop has room. *Replaces the round-1
+   estimate in `lookup.md`, together with `kcol`.*
 3. **So the per-column cost is not the multiply; it is decoding the weights again for every column.**
    `vec_dot` re-decodes per column: IQ4_XS decode ≈ 0.30 ms per matrix (extra-column cost minus the MAC slope),
    IQ3_S ≈ 1.6 ms. The tiled kernel decodes once but has a large fixed cost (it unpacks into 256-wide tiles and is
