@@ -164,8 +164,46 @@ T(K) at depth 1024, CPU matmuls only (`GGML_OP_OFFLOAD_MIN_BATCH=100000`), `pp_d
 | default (first sweep, see note) | 225 | 377 | 528 | 871 | 1372 | 1594 | 1604 | 1653 | 1684 | 2878 | 2169 | 3000 |
 
 (The "default" sweep ran first and is 30–60% above both others from K = 4 on, including K = 4–7 where it runs the
-same vec_dot code as "off"; something else loaded the box for those two minutes. A repeat with the three configs
-interleaved is queued; until then, default = "off" below 8 and "forced" from 8 is the reading the source gives.)
+same vec_dot code as "off"; something else loaded the box for those two minutes.) **Repeat, three configs
+interleaved twice** (`pp_dispatch2.csv`, ms): default K = 1/2/4/6/7: 226/380/696/996/1146, K = 8/16/24:
+997–1012/1075–1080/1814–1853; forced 920–923 at K = 1, 993–1022 at 6–7, 1063–1119 at 16; off 1303–1336 at 8, 2549–2556
+at 16. **default = off below 8, = forced from 8**, exactly as the source says. The crossover is at K ≈ 6 (996 vs
+993–1000); at K = 7 forcing the tiled kernel saves 11% (1146 → 1015–1022).
+
+Per weight type (`GGML_CPU_NODE_PROFILE`, thread-0 wall ms per pass at depth 0, `profsplit.csv`, from
+`prof_r1_*.tsv.gz`; "unnamed" are matmuls the graph does not name, mostly the DeltaNet input projections):
+
+| path, K | IQ4_XS (5.1 GB) | IQ3_S (1.1 GB) | IQ3_XXS (0.6 GB) | Q4_K (0.8 GB) | IQ2_S/XS | unnamed | non-matmul |
+|---|---|---|---|---|---|---|---|
+| vec_dot, 1 | 75 | 36 | 14 | 10 | 5 | 18 | 22 |
+| vec_dot, 4 | 188 | 143 | 56 | 18 | 18 | 48 | 29 |
+| vec_dot, 16 | 948 | 744 | 299 | 75 | 94 | 227 | 68 |
+| tiled, 1 | 446 | 143 | 80 | 48 | 30 | 89 | 30 |
+| tiled, 16 | 473 | 158 | 85 | 53 | 35 | 94 | 59 |
+
+- **Per extra column, per GB of weights, IQ3_S costs 4.5x and IQ3_XXS 3.3x what IQ4_XS costs** in the vec_dot
+  path (33 and 24 vs 7.3 ms per GB per column, K 1→4). The UD mix puts 20% of the CPU bytes in those two types
+  and they take ~45% of the per-column matmul time. Their vec_dots gather grid entries with scalar loads for
+  every column.
+- **The tiled kernel at one column is 6x slower than vec_dot on IQ4_XS** (446 vs 75 ms): its unpack into the
+  workspace, and the 16 padded columns, are a fixed cost that only pays from ~6 columns.
+
+### Round 1: `LLAMA_SPEC_EXACT` on this model
+
+`LLAMA_SPEC_EXACT=1 LLAMA_PREFILL_ISOLATE=1` with MTP n2 on the two prompts where MTP flips near-ties (A_new,
+D_prose; `results.csv` rows `x_*`, same lock hold): **output identical to non-exact MTP, not to plain decoding**
+(A_new `c54df49042ff` both, plain `a463d32931e5`; D_prose `eac73a46a95f` both, plain `436d117d9ca8`). Speed
+unchanged (4.85 vs 4.87, 4.01 vs 4.03 tok/s). The reason is in the source: the server side of the mode (one
+sample and accept per emitted token) is model-independent, but the numerics side, `cparams.exact_verify`, is only
+read by `src/models/glm5-next.cpp`. For qwen35 nothing computes the verify batch differently. And the flips do not
+come from the CPU matmuls: for K < 8 they run the same per-column vec_dot as K = 1 (and the decode-once kernel is
+bit-identical too). The candidates left are the multi-token kernels that differ from their single-token versions:
+the chunked gated-delta-net (`GDN_CH` vs `GDN_AR` in `delta-net-base.cpp`), the CUDA matmuls of the 18 GPU layers
+(batched vs vector kernels), and flash attention over K queries. An exact mode for qwen35 would run the verify
+batch's recurrence autoregressively (cheap: `GATED_DELTA_NET` is ~2–20 ms per pass) and force the GPU's
+single-column kernels; not tried.
+
+
 
 What this says:
 
