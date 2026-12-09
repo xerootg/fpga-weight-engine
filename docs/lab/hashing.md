@@ -24,7 +24,9 @@ Everything below is measured unless marked *estimate*.
      the keys that matter nearly as well as exact scores: union rows read 21.5%, softmax mass 0.95, about 4%
      error in each head's output.
    - Random-hyperplane hashing (SimHash) and sign codes are much worse at every size tried.
-   - The kernel benchmark on real tensors is in "Sparse attention on the CPU, measured".
+   - Measured on real tensors with a C++ kernel model: one layer at 30k keys takes 31.7 ms with the ggml-shaped
+     dense kernel, 13.8 ms with a GQA-grouped dense kernel (exact) and 6.2 ms sparse (5.1× faster; 5.8% head error
+     on layer 31). *Estimate* for decode at 32k: 1.43 → ~2.1 tok/s grouped, ~2.6 tok/s sparse.
 3. **The FPGA cannot run the index.**
    - Selection must use the current token's query: choosing with the previous token's query raises the
      head-output error from 4.3% to 10.7%. So the scan sits on the serial critical path of every full-attention
