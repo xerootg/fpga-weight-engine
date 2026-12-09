@@ -137,7 +137,9 @@ int main(int argc, char ** argv) {
 
     // Real-shaped jobs: ggml-quantized gaussian weights, gaussian activations.
     const struct { const char * name; int K, rows; } shapes[] = {
-        {"k256", 256, 18}, {"k4096", 4096, 16}, {"k5120", 5120, 17}, {"k16384", 16384, 7}};
+        {"k256", 256, 18}, {"k4096", 4096, 16}, {"k5120", 5120, 17}, {"k16384", 16384, 7},
+        {"k17408", 17408, 9},   // ffn_down of the 27B target: 68 super-blocks
+        {"k32768", 32768, 4}};  // NB_MAX = 128 super-blocks
     for (auto & s : shapes) {
         Job jb; jb.name = s.name; jb.K = s.K; jb.rows = s.rows;
         quant_weights(jb);

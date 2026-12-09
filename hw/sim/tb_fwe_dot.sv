@@ -18,13 +18,13 @@ module tb_fwe_dot #(
   logic [255:0] s_axis_w_tdata;
   logic         s_axis_w_tvalid = 0, s_axis_w_tready, s_axis_w_tlast = 0;
   logic         act_wr_en = 0, act_wr_buf = 0, act_wd_en = 0, act_wd_buf = 0;
-  logic [7:0]   act_wr_addr;
+  logic [8:0]   act_wr_addr;
   logic [511:0] act_wr_data;
-  logic [5:0]   act_wd_addr;
+  logic [6:0]   act_wd_addr;
   logic [31:0]  act_wd_data;
   logic [31:0]  m_axis_res_tdata;
   logic         m_axis_res_tvalid, m_axis_res_tready = 0, m_axis_res_tlast;
-  logic [6:0]   cfg_nb;
+  logic [7:0]   cfg_nb;
   logic [15:0]  cfg_groups;
   logic         cfg_act_sel = 0, start = 0;
   logic         busy, done, err_special, err_align, err_internal;
@@ -56,7 +56,7 @@ module tb_fwe_dot #(
     for (int i = 0; i < 4 * nb; i++) begin
       r = $fscanf(fd, "%h\n", q);
       @(negedge clk);
-      act_wr_en = 1; act_wr_buf = sel; act_wr_addr = i[7:0]; act_wr_data = q;
+      act_wr_en = 1; act_wr_buf = sel; act_wr_addr = i[8:0]; act_wr_data = q;
     end
     $fclose(fd);
     @(negedge clk);
@@ -65,7 +65,7 @@ module tb_fwe_dot #(
     for (int j = 0; j < nb; j++) begin
       r = $fscanf(fd, "%h\n", d);
       @(negedge clk);
-      act_wd_en = 1; act_wd_buf = sel; act_wd_addr = j[5:0]; act_wd_data = d;
+      act_wd_en = 1; act_wd_buf = sel; act_wd_addr = j[6:0]; act_wd_data = d;
     end
     $fclose(fd);
     @(negedge clk);
@@ -161,7 +161,7 @@ module tb_fwe_dot #(
       if (r != 5) break;
       load_acts(name, nb, total_jobs[0]);
       @(negedge clk);
-      cfg_nb = nb[6:0]; cfg_groups = groups[15:0]; cfg_act_sel = total_jobs[0]; start = 1;
+      cfg_nb = nb[7:0]; cfg_groups = groups[15:0]; cfg_act_sel = total_jobs[0]; start = 1;
       @(negedge clk);
       start = 0;
       t0 = $time;
