@@ -23,6 +23,9 @@ parts) or *estimate*.
    ngram-simple,draft-mtp --spec-ngram-simple-size-n 6 --spec-draft-n-max 2`. Edits that reprint the file:
    **21.4–23.6 tok/s vs 4.06 plain (5.3–5.8x)**; boilerplate 1.25x, new code 1.16x, tests and tool calls
    1.08–1.09x, prose 0.97x. n-gram copies, MTP fills the gaps.
+   **Corrected (round 1):** those runs stopped at 512 tokens, inside the first 28% of the file, before any
+   edit site. Run to the end of the file (3 alternating repeats each, idle box), the same config gives
+   **4.53x decode / 4.18x wall on B_edit and 3.12x / 2.96x on B_doc**, not 5.3–5.8x. See "Round 1" below.
 4. **The reason the gains are not larger is the cost of verifying K tokens, not the drafts.** On this box a pass
    over 2 tokens costs 1.45 plain steps and 3 tokens 2–2.4, because the CPU's share of the weights is compute-bound
    per extra token (profiled: the CPU matmuls are all of the growth, at ~0.3 T int8 MAC/s even in their best
@@ -40,6 +43,35 @@ parts) or *estimate*.
    is a no-op), so it indexes each new prompt only from the previous request's length on and drafts stale
    statistics: measured 0.53–0.83x of plain, reproduced exactly offline. And `GGML_OP_OFFLOAD_MIN_BATCH` (default
    32) decides half the copy speed: 12 is ~10% faster here, "never" is 2x slower.
+
+## Round 1 (2026-12-09): full-length reprints, paired and repeated
+
+The 512-token numbers above covered only the copy-heavy top of `jobqueue.py`. The reprint is 1797 tokens (B_edit)
+and ~1960 (B_doc), and the edits (the `INSERT` and `ORDER BY` changes, the docstrings further down) all come after
+token 512. Same two configs as below, `n_predict 2400` (every run stopped at EOS), plain and best alternating, three
+times, one lock hold, idle box (load = the server itself). `results.csv` rows `p6_*`, `passes.csv`, `loads/p6_*`.
+
+| prompt | plain tok/s (3 runs) | best tok/s (3 runs) | decode ratio | plain wall | best wall | wall ratio | tok/pass | restores |
+|---|---|---|---|---|---|---|---|---|
+| B_edit (1797 tok) | 3.99 (3.93–4.01) | 18.06 (18.03–18.08) | **4.53x** (4.50–4.60) | 459.9 s | 110.1 s | **4.18x** | 18.2 | 23 |
+| B_doc (~1960 tok) | 3.97 (3.96–4.01) | 12.38 (12.37–12.38) | **3.12x** (3.08–3.13) | 502.6 s | 168.9 s | **2.98x** | 10.4 | 37 |
+
+- **Repeats agree to <2%** on an idle box. The 4.41x decode / 4.07x wall from the reviewer's single pair is
+  inside this range once its plain run (4.065) is taken as the fast end.
+- **Why the full file is slower than the first 512 tokens.** The top of the file is pure copy (20.5 tok/pass);
+  further down every edit site breaks the copy, the 6-token key needs 6 fresh tokens to re-lock, and each partly
+  rejected long draft costs a checkpoint restore plus a replay. B_edit: 98 passes, 23 restores (62% of drafted
+  tokens accepted). B_doc writes a new docstring for every function, which is new text: 37 restores, 50% of drafted
+  tokens accepted, 10.4 tok/pass.
+- **Wall time includes ~10.5 s of prefill** that drafting does not help (and that the MTP config makes ~8% slower,
+  see "Prefill" below), so the end-to-end ratio is 0.3–0.35x below the decode ratio.
+- **Output identity, full length:** B_edit is identical to plain (md5 `60fb73e461ac`, all six runs). **B_doc is
+  not**: at token 802 the best config writes "return the count of affected rows" where plain writes "return the
+  count" (1960 vs 1956 tokens). The same MTP near-tie flip as on A_new and D_prose; the 512-token window ended
+  before it. So "identical on the reprint prompts" held for one of two at full length.
+- **Restores are almost all long tails.** Restores happen exactly when the rejected tail is longer than 2 (the
+  snapshot depth, see Round 1 / snapshots). In these runs 35 of 37 (B_doc) and 23 of 23 (B_edit) restores had a
+  rejected tail of 9 tokens or more, 50 of 60 were ≥ 24.
 
 ## Recommended config, paired measurement
 

@@ -1,0 +1,8 @@
+start 08:51:21 6.30 6.35 6.18
+ 2.6 kubelet
+ 2.2 containerd
+ 1.5 rke2
+end 08:56:04 1.88 3.90 5.19
+ 257 llama-server
+ 2.6 kubelet
+ 2.2 containerd
