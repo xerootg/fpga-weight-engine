@@ -64,7 +64,7 @@ times, one lock hold, idle box (load = the server itself). `results.csv` rows `p
   tokens accepted). B_doc writes a new docstring for every function, which is new text: 37 restores, 50% of drafted
   tokens accepted, 10.4 tok/pass.
 - **Wall time includes ~10.5 s of prefill** that drafting does not help (and that the MTP config makes ~8% slower,
-  see "Prefill" below), so the end-to-end ratio is 0.3–0.35x below the decode ratio.
+  see "Prefill" below), so the end-to-end ratio sits 0.1–0.35 below the decode ratio.
 - **Output identity, full length:** B_edit is identical to plain (md5 `60fb73e461ac`, all six runs). **B_doc is
   not**: at token 802 the best config writes "return the count of affected rows" where plain writes "return the
   count" (1960 vs 1956 tokens). The same MTP near-tie flip as on A_new and D_prose; the 512-token window ended
@@ -72,6 +72,38 @@ times, one lock hold, idle box (load = the server itself). `results.csv` rows `p
 - **Restores are almost all long tails.** Restores happen exactly when the rejected tail is longer than 2 (the
   snapshot depth, see Round 1 / snapshots). In these runs 35 of 37 (B_doc) and 23 of 23 (B_edit) restores had a
   rejected tail of 9 tokens or more, 50 of 60 were ≥ 24.
+
+### Round 1: snapshots, restores, and why raising `need_n_rs_seq` does not pay as is
+
+From `steps.csv.gz` (`restores_by_tail.csv`): in every chain run a step restores a checkpoint **exactly when the
+rejected tail is longer than 2**, never at 1–2. final_best: 662 fully accepted steps, 170 with a 1–2 token
+rejected tail (0 restores), 32 with a longer tail (32 restores; 23 of them ≥ 24 tokens). Without a model drafter
+in the list (ngram-cache) every rejection restores, even a 1-token one.
+
+The obvious patch, `need_n_rs_seq = max(draft.n_max, n-gram draft length)`, was **not built**, because the source
+shows what it would cost:
+
+- `n_rs_seq` is the number of extra copies of the whole recurrent state kept per sequence. The server log gives
+  the state: 432 MiB S + 17 MiB R for 1 + 2 planes, i.e. **~150 MiB per snapshot** (48 DeltaNet layers, f32).
+  Covering a 48-token draft needs 48 snapshots: **~7 GB more**, two thirds in RAM and one third (~2.3 GB) in VRAM
+  next to `-ngl 18`. It does not fit the 6 GB card with this layout.
+- `build_recurrent_attn` (`src/models/delta-net-base.cpp`) has `ggml_gated_delta_net` write
+  min(n_tokens, n_rs_seq + 1) states per pass into its output and then copies them into the cache. A 49-token
+  pass would write ~7 GB twice: **~0.2–0.35 s per long pass** at this box's memory bandwidth, on passes that take
+  ~1.2 s. Short MTP passes (3 tokens) would be unchanged.
+- What it saves: one replay per restore. B_edit full length: 23 restores x ~0.3–0.5 s ≈ 7–11 s out of 99 s.
+  What it costs: ~70 long passes x 0.2–0.35 s ≈ 14–25 s. **Predicted net loss**, plus memory that is not there.
+  Intermediate depths (8, 16) save almost nothing: 50 of 60 full-length restores have tails ≥ 24.
+
+**What would make rollback cheap (design note, not tried):** a DeltaNet state after token t is a function of the
+state before the pass and the per-token inputs (q, k, v, gate, beta) of tokens 1..t, and that recurrence reads no
+weights. Keeping those inputs for the pass (a few MB per token for 48 layers, versus 150 MiB per full snapshot)
+and, on partial accept, re-running only the recurrence from the pass-start state (`GATED_DELTA_NET` costs ~2 ms
+for one token at K = 1 in the profile) would replace the full-model replay (a 1–4 token pass, 0.25–0.7 s) with
+a few milliseconds, at no snapshot memory. The short conv state is the last 3 inputs and is free to rebuild. That
+removes the restore cost from long-draft speculation entirely; worth ~7–10% on full-length reprints here, and more
+for drafters with lower acceptance. The same applies to an FPGA K-lane verifier: it keeps the per-lane recurrent
+inputs, not K state copies.
 
 ## Recommended config, paired measurement
 
@@ -306,7 +338,7 @@ What the logs show:
 (tok/s; separate runs, so ±10% load noise between columns.) The chain is the best or equal-best config on every
 prompt except prose: n-gram takes the reprinted blocks, MTP fills in the written tokens between them (B_edit went
 from 67 passes with ngram-simple alone to 34), and having a model drafter in the list switches on the per-token
-recurrent snapshots, so short partial accepts no longer need a checkpoint replay. Output matched plain decoding on
+recurrent snapshots, so short partial accepts no longer need a checkpoint replay. **Clarified (round 1):** "short" means a rejected tail of at most 2 tokens: the snapshot depth is `need_n_rs_seq()` = `--spec-draft-n-max` = 2. A partly rejected 48-token n-gram draft still restores a checkpoint (final_best: C_tests 17 restores, A_new 6). See "Round 1: snapshots". Output matched plain decoding on
 B_edit and C_tests; A_new and D_prose show the same MTP near-tie flips as MTP alone.
 
 ### The PCIe offload threshold decides half of the copy speed
