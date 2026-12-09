@@ -270,6 +270,19 @@ If decode is 92% weight streaming, these byte cuts bound the speedup at 1.24x (2
 kernel overheads. Nothing on the CPU or GPU path can collect it with ggml's layout (see blocks below); an engine that
 stores weights input-channel-major can.
 
+**Checked (round 2, `round2.md`):**
+- *Byte savings do turn into time, for single-token steps, with the input-major layout.* A masked int8 GEMV on the
+  real FFN shapes takes 78–82% of the dense time when 79% of the input blocks are kept, and 50–54% at 50%
+  (`maskgemv`). In ggml's row layout the same skipping saves nothing (91–100% of the time). Every ggml weight kernel
+  is memory-bound at K = 1 on this CPU (65–72 GB/s, round 2 P1), so the CPU side is not compute-bound for a plain
+  step, as the lookup lab had suggested. The 1.24x / 1.42x figures stay byte-bound ceilings for K = 1 steps; still
+  unmeasured: a real IQ4_XS input-major kernel and the quality of output-axis blocks.
+- *They do not survive speculative verification.* A K-token verify pass must read the union of the K tokens'
+  kept columns, and consecutive tokens' top sets are close to independent: for the 0.6 : 0.8 : 0.8 config the
+  saving falls from 21% (K = 1) to ~7% (K = 2), ~1.3% (K = 4) and ~0% (K ≥ 8). Sharing one set across the K tokens
+  at the same budget drops 6× more of a's energy at K = 4. Input sparsity and K-lane verification compete for the
+  same passes; they do not stack. A sparse self-drafter is exact but loses to the model's MTP head.
+
 ## 5. Free generation on agent prompts
 
 The owner's use is code and tool calls. Free greedy generation with the policy active during decode only (prompt
