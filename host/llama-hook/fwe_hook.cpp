@@ -5,27 +5,23 @@
 // Device access follows host/fwe-test (docs/m1-hw-integration.md sections 3, 4 and 8): registers through an mmap of
 // <dev>_user, DDR4 writes with pwrite on <dev>_h2c_0, reads with pread on <dev>_c2h_0. Never readv/preadv on the
 // XDMA nodes: the driver's read_iter returns -EIOCBQUEUED for synchronous I/O and the kernel panics
-// (docs/hw-library/board.md).
+// (docs/hw-library/board.md). Load the driver with poll_mode=1: in interrupt mode each H2C/C2H costs about 60 us
+// and has millisecond tails under load (docs/m1-step5.md).
 //
-// Threads: ggml's thread 0 builds the activation blob and hands the call to a helper thread, then computes CPU rows
-// like every other thread. The helper uploads the activation, starts the engine, polls for DONE, checks it and
-// copies the result rows into dst. Thread 0 waits for the helper only after its CPU rows, so the H2C, the engine
-// and the C2H all overlap the CPU's work.
+// Threads: everything runs on ggml's thread 0, with no extra thread. The box runs at its 65 W package limit (PL1)
+// during decode, so an extra busy thread slows every other op (a helper-thread version measured that: commit
+// acc07b6), while ggml's idle threads spin at the barrier anyway. Thread 0 starts the job (blob, H2C, START), then
+// computes CPU chunks like the other threads and, between its chunks, checks for DONE once the job should be done;
+// it collects the rows (C2H) there while the others keep taking chunks. Whatever is left is done after its chunks.
 
 #include "fwe_hook.h"
 
 #include <fcntl.h>
-#include <pthread.h>
-#include <sched.h>
-#include <immintrin.h>
-#include <linux/futex.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cinttypes>
 #include <cstdarg>
 #include <cstdio>
@@ -33,7 +29,6 @@
 #include <cstring>
 #include <map>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -66,9 +61,9 @@ constexpr uint64_t ACT_SLOT = 0x7FF00000;
 constexpr uint64_t RES_SLOT = 0x7FF80000;
 constexpr uint64_t RES_SLOT_BYTES = 0x40000;
 
-// The helper spins this long (FWE_SPIN_MS) for the next call before it sleeps on a futex. A sleeping helper costs the
-// next call a futex wake-up on an idle core, measured at up to about 1 ms, so the default spans a whole token.
-constexpr double HELPER_SPIN_MS_DEFAULT = 200;
+// Thread 0 starts checking for DONE between its chunks once this fraction of the job's expected engine time has
+// passed (FWE_ENGINE_GBPS; CYC_TOTAL on 27B slices gives 7.6 GB/s), so the first few checks find DONE.
+constexpr double POLL_AT = 0.95;
 
 [[noreturn]] void fail(const char * fmt, ...) __attribute__((format(printf, 1, 2)));
 void fail(const char * fmt, ...) {
@@ -131,26 +126,28 @@ struct Dev {
 enum Role { GATE = 0, UP = 1, DOWN = 2, N_ROLES = 3 };
 const char * const ROLE_NAME[N_ROLES] = {"ffn_gate", "ffn_up", "ffn_down"};
 
-// Per-call times, all relative to t0 = thread 0 entering fwe_hook_start (after ggml's Q8_K barrier):
-//   handoff  t0 -> helper picks the call up
-//   h2c      activation upload (0 when the engine already holds the same activation)
-//   start    register writes and START, plus one STATUS read that cannot pass the posted writes
-//   engine   CYC_TOTAL (START to DONE, measured by the engine)
-//   done     helper sees DONE (t_done)
-//   post     error checks and the C2H of the result rows into dst (t_rows)
-//   cpu      thread 0 finishes its CPU rows (t_cpu)
-//   wait     thread 0 waits for the helper after its CPU rows: the critical-path cost of the FPGA
+// Per-call times in ns. Points in time are relative to t0 = thread 0 entering fwe_hook_start (after ggml's Q8_K
+// barrier); the rest are durations.
+//   pre      start: activation blob, H2C (only when the engine does not already hold the activation), registers
+//   h2c      the H2C part of pre
+//   engine   CYC_TOTAL: START to DONE as counted by the engine
+//   done     point: thread 0 sees DONE
+//   post     error checks and the C2H of the result rows into dst
+//   rows     point: the FPGA rows are in dst
+//   cpu      point: thread 0 has finished its chunk loop
+//   wait     time thread 0 spends after its chunk loop until the rows are in dst: the critical-path cost
+//   polls    STATUS reads
 struct Call {
-    uint64_t handoff, h2c, start, engine, done, post, rows, cpu, wait;
+    uint64_t pre, h2c, engine, done, post, rows, cpu, wait, polls;
 };
 
 struct RoleStats {
-    uint64_t calls = 0, act_loads = 0, rows_fpga = 0, rows_total = 0, bytes_fpga = 0, n_tensors = 0, waited = 0;
+    uint64_t calls = 0, act_loads = 0, rows_fpga = 0, rows_total = 0, bytes_fpga = 0, n_tensors = 0, in_loop = 0;
     Call sum{};
 };
 
 struct TraceRow {
-    uint32_t slice, load;
+    uint32_t slice, load, in_loop;
     Call c;
 };
 
@@ -164,6 +161,7 @@ struct fwe_slice {
     uint64_t row_bytes = 0;
     int nb = 0;
     uint64_t w_base = 0, w_len = 0;
+    uint64_t expect_ns = 0;  // when to start checking for DONE, after START
     uint32_t index = 0;
     uint64_t calls = 0;
 };
@@ -173,6 +171,7 @@ namespace {
 struct State {
     bool init = false, enabled = false, device = false, verify = false, quiet = false;
     double share[N_ROLES] = {0, 0, 0};
+    double engine_gbps = 7.6;
     std::string dev_path = "/dev/xdma0", trace_path;
     Dev dev;
     uint32_t seq = 1;
@@ -183,28 +182,22 @@ struct State {
     std::map<std::string, fwe_slice *> by_name;
     std::vector<fwe_slice *> slices;
     uint8_t * act_blob = nullptr;  // activation in the DDR4 layout of m1-hw-integration 3.1
-    uint8_t * act_last = nullptr;  // copy of what the engine's activation half 0 holds
-    size_t act_last_bytes = 0;
+    size_t act_last_bytes = 0;     // the engine's activation half 0 holds act_blob[0, act_last_bytes)
+    uint8_t * act_new = nullptr;
     uint8_t * res = nullptr;       // C2H bounce buffer
     uint8_t * stream = nullptr;    // weight repack staging
     size_t stream_bytes = 0;
     RoleStats st[N_ROLES];
-    uint64_t upload_ns = 0, upload_bytes = 0, verify_rows = 0, verify_bad = 0, helper_sleeps = 0;
-    uint64_t spin_ns = 0;
-    int helper_cpu = -1;
-    int diag = 0;
-    bool diag_loaded[2] = {false, false};  // FWE_DIAG: 1 nodma, 2 noengine, 3 nopoll (timing diagnostics; results are wrong)
+    uint64_t upload_ns = 0, upload_bytes = 0, verify_rows = 0, verify_bad = 0;
     std::vector<TraceRow> trace;
 
-    // the call in flight (written by thread 0 before req is bumped, read by the helper after)
+    // the call in flight (thread 0 only)
     fwe_slice * cur = nullptr;
     float * cur_dst = nullptr;
     const void * cur_act = nullptr;
-    size_t cur_bytes = 0;
-    bool cur_load = false;
-    uint64_t t0 = 0;
-    Call call{};  // filled by the helper (before done is bumped) and thread 0
-    std::atomic<uint32_t> req{0}, done{0}, sleeping{0};
+    bool cur_load = false, collected = false, in_loop = false;
+    uint64_t t0 = 0, t_started = 0;
+    Call call{};
 };
 
 State g;
@@ -217,65 +210,14 @@ void cfg(uint32_t r, uint32_t v) {
     g.shadow[r / 4] = v;
 }
 
-long futex(std::atomic<uint32_t> * w, int op, uint32_t v) {
-    return syscall(SYS_futex, reinterpret_cast<uint32_t *>(w), op, v, nullptr, nullptr, 0);
-}
+bool job_done(uint32_t st) { return (st & 2) && !(st & 1) && (st >> 16) == (g.seq & 0xffff); }
 
-// One FPGA call, on the helper thread.
-void run_call() {
+// DONE has been seen with STATUS st: check the job and copy its rows into dst.
+void collect(uint32_t st, bool in_loop) {
     fwe_slice * s = g.cur;
     const Dev & d = g.dev;
     Call & c = g.call;
-    uint64_t t = now_ns();
-    c.handoff = t - g.t0;
-    // nodma keeps one resident activation per size in its own half, loaded once
-    const int sel = g.diag == 1 ? (s->nb > NB_MAX / 2 ? 1 : 0) : 0;
-    const uint64_t act_base = ACT_SLOT + (uint64_t)sel * 0x10000;
-    bool load = g.cur_load;
-    if (g.diag == 1) { load = !g.diag_loaded[sel]; g.diag_loaded[sel] = true; }
-    if (load) d.h2c(act_base, g.act_blob, g.cur_bytes);
-    const uint64_t th = now_ns();
-    c.h2c = th - t;
-    if (g.diag == 2) {  // noengine: DMA only
-        c.start = 0;
-        t = now_ns();
-        c.done = t - g.t0;
-        const size_t nb2 = ((size_t)s->n_fpga * 4 + 31) & ~(size_t)31;
-        d.c2h(RES_SLOT, g.res, nb2);
-        memcpy(g.cur_dst + s->cpu_rows, g.res, (size_t)s->n_fpga * 4);
-        const uint64_t tr2 = now_ns();
-        c.post = tr2 - t;
-        c.rows = tr2 - g.t0;
-        return;
-    }
-    cfg(W_BASE, (uint32_t)s->w_base);
-    cfg(W_LEN, (uint32_t)s->w_len);
-    cfg(NB, (uint32_t)s->nb);
-    cfg(GROUPS, (uint32_t)(s->n_fpga / R));
-    cfg(ACT_SEL, (uint32_t)sel);
-    cfg(ACT_BASE, (uint32_t)act_base);
-    cfg(ACT_NB, (uint32_t)s->nb);
-    cfg(RES_BASE, (uint32_t)RES_SLOT);
-    d.ew(JOB_SEQ, g.seq);
-    d.ew(CTRL, load ? 3u : 1u);
-    g.shadow_valid = true;
-    uint32_t st = d.er(STATUS);  // a read does not pass posted writes: returns once START has reached the card
-    const uint64_t ts = now_ns();
-    c.start = ts - th;
-    if (g.diag == 3) {  // nopoll: wait out the expected engine time on the CPU clock first
-        const uint64_t until = ts + (uint64_t)(s->w_len / 7.0) + 30000;
-        while (now_ns() < until) _mm_pause();
-        st = d.er(STATUS);
-    }
-    for (;;) {
-        if ((st & 2) && !(st & 1) && (st >> 16) == (g.seq & 0xffff)) break;
-        if (now_ns() - ts > 2000000000ull)
-            fail("%s: job %u timed out, STATUS %08x. The engine may be hung: recover by reprogramming over JTAG "
-                 "(docs/m1-hw-integration.md section 4), not with the DDR4 reset.", s->name.c_str(), g.seq, st);
-        _mm_pause();
-        st = d.er(STATUS);
-    }
-    t = now_ns();
+    const uint64_t t = now_ns();
     c.done = t - g.t0;
     const uint32_t errs = (st >> 2) & 0x3f;  // ERR_SPECIAL, ERR_ALIGN, ERR_INTERNAL, ERR_AXI, ERR_CFG, ERR_STRAY
     const uint32_t cyc = d.er(CYC_TOTAL), rows_wr = d.er(ROWS_WR), beats = d.er(BEATS_W);
@@ -284,41 +226,14 @@ void run_call() {
              s->name.c_str(), g.seq, st, errs, rows_wr, s->n_fpga, beats, s->w_len / 32);
     ++g.seq;
     c.engine = (uint64_t)(cyc / CLK_HZ * 1e9);
-    if (g.diag != 1) {
-        const size_t nbytes = ((size_t)s->n_fpga * 4 + 31) & ~(size_t)31;
-        d.c2h(RES_SLOT, g.res, nbytes);
-        memcpy(g.cur_dst + s->cpu_rows, g.res, (size_t)s->n_fpga * 4);
-    }
+    const size_t nbytes = ((size_t)s->n_fpga * 4 + 31) & ~(size_t)31;
+    d.c2h(RES_SLOT, g.res, nbytes);
+    memcpy(g.cur_dst + s->cpu_rows, g.res, (size_t)s->n_fpga * 4);
     const uint64_t tr = now_ns();
     c.post = tr - t;
     c.rows = tr - g.t0;
-}
-
-void helper_main() {
-    if (g.helper_cpu >= 0) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(g.helper_cpu, &set);
-        if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) fail("cannot pin the helper to CPU %d", g.helper_cpu);
-    }
-    uint32_t seen = 0;
-    for (;;) {
-        uint64_t t = now_ns();
-        uint32_t r;
-        while ((r = g.req.load(std::memory_order_acquire)) == seen) {
-            if (now_ns() - t < g.spin_ns) { _mm_pause(); continue; }
-            g.sleeping.store(1, std::memory_order_seq_cst);
-            if (g.req.load(std::memory_order_seq_cst) == seen) {
-                ++g.helper_sleeps;
-                futex(&g.req, FUTEX_WAIT_PRIVATE, seen);
-            }
-            g.sleeping.store(0, std::memory_order_relaxed);
-            t = now_ns();  // woken (by a call or by a starting graph): spin again
-        }
-        seen = r;
-        run_call();
-        g.done.store(seen, std::memory_order_release);
-    }
+    g.collected = true;
+    g.in_loop = in_loop;
 }
 
 void init_once() {
@@ -327,28 +242,22 @@ void init_once() {
     const char * en = getenv("FWE_ENABLE");
     g.enabled = en && atoi(en) == 1;
     if (!g.enabled) return;
-    const double s = env_f("FWE_SHARE", 0.11);
+    const double s = env_f("FWE_SHARE", 0.08);
     g.share[GATE] = env_f("FWE_SHARE_GATE", s);
     g.share[UP] = env_f("FWE_SHARE_UP", s);
     g.share[DOWN] = env_f("FWE_SHARE_DOWN", s);
     for (double v : g.share) if (v < 0 || v > 0.9) fail("FWE_SHARE* must be in [0, 0.9]");
+    g.engine_gbps = env_f("FWE_ENGINE_GBPS", g.engine_gbps);
     if (const char * d = getenv("FWE_DEV")) g.dev_path = d;
     if (const char * t = getenv("FWE_TRACE")) g.trace_path = t;
     g.verify = env_f("FWE_VERIFY", 0) != 0;
     g.quiet = env_f("FWE_QUIET", 0) != 0;
-    g.spin_ns = (uint64_t)(env_f("FWE_SPIN_MS", HELPER_SPIN_MS_DEFAULT) * 1e6);
-    g.helper_cpu = (int)env_f("FWE_HELPER_CPU", -1);
-    if (const char * dg = getenv("FWE_DIAG")) {
-        g.diag = !strcmp(dg, "nodma") ? 1 : !strcmp(dg, "noengine") ? 2 : !strcmp(dg, "nopoll") ? 3 : 0;
-        if (!g.diag) fail("FWE_DIAG must be nodma, noengine or nopoll");
-        fprintf(stderr, "fwe_hook: DIAGNOSTIC MODE %s: FPGA rows are NOT valid, outputs will differ\n", dg);
-    }
     g.act_blob = (uint8_t *)aligned(65536);
-    g.act_last = (uint8_t *)aligned(65536);
+    g.act_new = (uint8_t *)aligned(65536);
     g.res = (uint8_t *)aligned(RES_SLOT_BYTES);
     atexit(summary);
-    fprintf(stderr, "fwe_hook: enabled, share gate %.4f up %.4f down %.4f, verify %d, helper spin %.0f ms, helper cpu %d\n",
-            g.share[GATE], g.share[UP], g.share[DOWN], (int)g.verify, g.spin_ns / 1e6, g.helper_cpu);
+    fprintf(stderr, "fwe_hook: enabled, share gate %.4f up %.4f down %.4f, engine %.2f GB/s for polling, verify %d\n",
+            g.share[GATE], g.share[UP], g.share[DOWN], g.engine_gbps, (int)g.verify);
 }
 
 void open_device() {
@@ -361,7 +270,10 @@ void open_device() {
     g.seq = (st >> 16) + 1;  // never match a DONE left from an earlier run
     g.shadow_valid = false;
     g.device = true;
-    std::thread(helper_main).detach();
+    FILE * pm = fopen("/sys/module/xdma/parameters/poll_mode", "r");
+    int poll = -1;
+    if (pm) { if (fscanf(pm, "%d", &poll) != 1) poll = -1; fclose(pm); }
+    if (poll != 1) fprintf(stderr, "fwe_hook: WARNING: xdma poll_mode is %d; every H2C/C2H costs about 60 us more\n", poll);
 }
 
 bool role_of(const char * name, Role & role) {
@@ -411,6 +323,7 @@ void consider(const ggml_tensor * w) {
         open_device();
         if ((uint64_t)s->n_fpga * 4 > RES_SLOT_BYTES) fail("%s: %" PRId64 " rows do not fit the result slot", w->name, s->n_fpga);
         s->w_len = (uint64_t)(s->n_fpga / R) * R * s->nb * IQ4XS_BYTES;
+        s->expect_ns = (uint64_t)(POLL_AT * (double)s->w_len / g.engine_gbps);
         s->w_base = g.ddr_next;
         if (s->w_base + s->w_len > W_REGION_END)
             fail("%s: DDR4 weight region full (%.1f MiB used, %.1f MiB more needed)", w->name, g.ddr_next / 1048576.0,
@@ -439,14 +352,14 @@ void summary() {
     if (!g.trace_path.empty()) {
         FILE * f = fopen(g.trace_path.c_str(), "w");
         if (f) {
-            fprintf(f, "slice,name,rows_fpga,rows_total,load_act,handoff_ns,h2c_ns,start_ns,engine_ns,done_ns,post_ns,"
-                       "rows_ns,cpu_ns,wait_ns\n");
+            fprintf(f, "slice,name,rows_fpga,rows_total,load_act,in_loop,pre_ns,h2c_ns,engine_ns,done_ns,post_ns,"
+                       "rows_ns,cpu_ns,wait_ns,polls\n");
             for (const auto & t : g.trace) {
                 const fwe_slice * s = g.slices[t.slice];
-                fprintf(f, "%u,%s,%" PRId64 ",%" PRId64 ",%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+                fprintf(f, "%u,%s,%" PRId64 ",%" PRId64 ",%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
                            ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-                        t.slice, s->name.c_str(), s->n_fpga, s->ne01, t.load, t.c.handoff, t.c.h2c, t.c.start,
-                        t.c.engine, t.c.done, t.c.post, t.c.rows, t.c.cpu, t.c.wait);
+                        t.slice, s->name.c_str(), s->n_fpga, s->ne01, t.load, t.in_loop, t.c.pre, t.c.h2c, t.c.engine,
+                        t.c.done, t.c.post, t.c.rows, t.c.cpu, t.c.wait, t.c.polls);
             }
             fclose(f);
         }
@@ -455,24 +368,23 @@ void summary() {
     uint64_t tokens = 0;
     for (auto * s : g.slices) tokens = std::max(tokens, s->calls);
     fprintf(stderr, "fwe_hook summary: %zu weights, %.1f MiB of DDR4 used, upload %.1f MiB in %.2f s, "
-                    "decode calls per weight (= tokens) %" PRIu64 ", helper sleeps %" PRIu64 "\n",
-            g.slices.size(), g.ddr_next / 1048576.0, g.upload_bytes / 1048576.0, g.upload_ns / 1e9, tokens,
-            g.helper_sleeps);
-    fprintf(stderr, "  %-8s %3s %7s %6s %6s | %8s %8s %8s %8s %8s %8s %8s | %8s %8s %7s\n", "role", "n", "calls",
-            "share", "acts", "handoff", "h2c", "start", "engine", "done", "post", "rows", "cpu", "wait", "waited");
+                    "decode calls per weight (= tokens) %" PRIu64 "\n",
+            g.slices.size(), g.ddr_next / 1048576.0, g.upload_bytes / 1048576.0, g.upload_ns / 1e9, tokens);
+    fprintf(stderr, "  %-8s %3s %7s %6s %6s | %7s %7s %7s %7s %7s %7s | %7s %7s %6s %7s\n", "role", "n", "calls",
+            "share", "acts", "pre", "h2c", "engine", "done", "post", "rows", "cpu", "wait", "polls", "in_loop");
     for (int r = 0; r < N_ROLES; ++r) {
         const RoleStats & x = g.st[r];
         if (!x.calls) continue;
         const double c = (double)x.calls * 1e3;
         const Call & s = x.sum;
-        fprintf(stderr, "  %-8s %3" PRIu64 " %7" PRIu64 " %6.4f %6" PRIu64 " | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | "
-                        "%8.1f %8.1f %6.1f%%\n",
+        fprintf(stderr, "  %-8s %3" PRIu64 " %7" PRIu64 " %6.4f %6" PRIu64 " | %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f | "
+                        "%7.1f %7.1f %6.2f %6.1f%%\n",
                 ROLE_NAME[r], x.n_tensors, x.calls, (double)x.rows_fpga / (double)x.rows_total, x.act_loads,
-                s.handoff / c, s.h2c / c, s.start / c, s.engine / c, s.done / c, s.post / c, s.rows / c, s.cpu / c,
-                s.wait / c, 100.0 * x.waited / x.calls);
+                s.pre / c, s.h2c / c, s.engine / c, s.done / c, s.post / c, s.rows / c, s.cpu / c, s.wait / c,
+                s.polls / (double)x.calls, 100.0 * x.in_loop / x.calls);
     }
-    fprintf(stderr, "  (us per call from thread 0's start; done/rows/cpu are times since start, wait is thread 0's "
-                    "wait for the FPGA rows after its CPU rows; waited = calls with wait > 2 us)\n");
+    fprintf(stderr, "  (us per call; done, rows and cpu are times since the call started; wait = thread 0's wait for "
+                    "the FPGA rows after its chunks; in_loop = calls whose rows were collected between chunks)\n");
     if (g.verify) fprintf(stderr, "  verify: %" PRIu64 " rows compared, %" PRIu64 " mismatches\n", g.verify_rows, g.verify_bad);
 }
 
@@ -503,8 +415,6 @@ size_t fwe_hook_act_blob(const void * act_q8k, int nb, uint8_t * out) {
 void fwe_hook_graph_begin(struct ggml_cgraph * graph) {
     init_once();
     if (!g.enabled) return;
-    // a CPU graph is starting: get a sleeping helper spinning again before its first FPGA call
-    if (g.device && g.sleeping.load(std::memory_order_seq_cst)) futex(&g.req, FUTEX_WAKE_PRIVATE, 1);
     const int n = ggml_graph_n_nodes(graph);
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * t = ggml_graph_node(graph, i);
@@ -528,17 +438,41 @@ void fwe_hook_start(const struct fwe_slice * cs, const void * act_q8k, float * d
     g.cur_dst = dst;
     g.cur_act = act_q8k;
     g.cur_load = false;
+    g.collected = s->n_fpga == 0;
+    g.in_loop = false;
     if (s->n_fpga == 0) return;
-    g.cur_bytes = fwe_hook_act_blob(act_q8k, s->nb, g.act_blob);
-    // gate and up share their input: reload only when the bytes differ from what the engine holds
-    g.cur_load = g.cur_bytes != g.act_last_bytes || memcmp(g.act_blob, g.act_last, g.cur_bytes) != 0;
+    const Dev & d = g.dev;
+    // gate and up share their input: upload only when the bytes differ from what the engine holds
+    const size_t bytes = fwe_hook_act_blob(act_q8k, s->nb, g.act_new);
+    g.cur_load = bytes != g.act_last_bytes || memcmp(g.act_new, g.act_blob, bytes) != 0;
+    const uint64_t th = now_ns();
     if (g.cur_load) {
-        memcpy(g.act_last, g.act_blob, g.cur_bytes);
-        g.act_last_bytes = g.cur_bytes;
+        std::swap(g.act_new, g.act_blob);
+        g.act_last_bytes = bytes;
+        d.h2c(ACT_SLOT, g.act_blob, bytes);
     }
-    const uint32_t r = g.req.load(std::memory_order_relaxed) + 1;
-    g.req.store(r, std::memory_order_seq_cst);
-    if (g.sleeping.load(std::memory_order_seq_cst)) futex(&g.req, FUTEX_WAKE_PRIVATE, 1);
+    g.call.h2c = now_ns() - th;
+    cfg(W_BASE, (uint32_t)s->w_base);
+    cfg(W_LEN, (uint32_t)s->w_len);
+    cfg(NB, (uint32_t)s->nb);
+    cfg(GROUPS, (uint32_t)(s->n_fpga / R));
+    cfg(ACT_SEL, 0);
+    cfg(ACT_BASE, (uint32_t)ACT_SLOT);
+    cfg(ACT_NB, (uint32_t)s->nb);
+    cfg(RES_BASE, (uint32_t)RES_SLOT);
+    d.ew(JOB_SEQ, g.seq);
+    d.ew(CTRL, g.cur_load ? 3u : 1u);
+    g.shadow_valid = true;
+    g.t_started = now_ns();
+    g.call.pre = g.t_started - g.t0;
+}
+
+void fwe_hook_poll(const struct fwe_slice * cs) {
+    (void)cs;
+    if (g.collected || now_ns() - g.t_started < g.cur->expect_ns) return;
+    const uint32_t st = g.dev.er(STATUS);
+    ++g.call.polls;
+    if (job_done(st)) collect(st, true);
 }
 
 void fwe_hook_finish(const struct fwe_slice * cs) {
@@ -546,26 +480,34 @@ void fwe_hook_finish(const struct fwe_slice * cs) {
     const uint64_t t2 = now_ns();
     Call & c = g.call;
     c.cpu = t2 - g.t0;
-    if (s->n_fpga > 0) {
-        const uint32_t r = g.req.load(std::memory_order_relaxed);
-        while (g.done.load(std::memory_order_acquire) != r) _mm_pause();
+    if (!g.collected) {
+        uint32_t st;
+        for (;;) {
+            st = g.dev.er(STATUS);
+            ++c.polls;
+            if (job_done(st)) break;
+            if (now_ns() - t2 > 2000000000ull)
+                fail("%s: job %u timed out, STATUS %08x. The engine may be hung: recover by reprogramming over JTAG "
+                     "(docs/m1-hw-integration.md section 4), not with the DDR4 reset.", s->name.c_str(), g.seq, st);
+        }
+        collect(st, false);
         c.wait = now_ns() - t2;
-        if (g.verify) {
-            for (int64_t i = 0; i < s->n_fpga; ++i) {
-                float ref;
-                ggml_vec_dot_iq4_xs_q8_K((int)s->ne00, &ref, 0,
-                                         (const uint8_t *)s->data + (uint64_t)(s->cpu_rows + i) * s->row_bytes, 0,
-                                         g.cur_act, 0, 1);
-                uint32_t a, b;
-                memcpy(&a, &ref, 4);
-                memcpy(&b, g.cur_dst + s->cpu_rows + i, 4);
-                ++g.verify_rows;
-                if (a != b) {
-                    if (g.verify_bad < 10)
-                        fprintf(stderr, "fwe_hook: VERIFY %s row %" PRId64 ": fpga %08x cpu %08x\n", s->name.c_str(),
-                                s->cpu_rows + i, b, a);
-                    ++g.verify_bad;
-                }
+    }
+    if (s->n_fpga > 0 && g.verify) {
+        for (int64_t i = 0; i < s->n_fpga; ++i) {
+            float ref;
+            ggml_vec_dot_iq4_xs_q8_K((int)s->ne00, &ref, 0,
+                                     (const uint8_t *)s->data + (uint64_t)(s->cpu_rows + i) * s->row_bytes, 0,
+                                     g.cur_act, 0, 1);
+            uint32_t a, b;
+            memcpy(&a, &ref, 4);
+            memcpy(&b, g.cur_dst + s->cpu_rows + i, 4);
+            ++g.verify_rows;
+            if (a != b) {
+                if (g.verify_bad < 10)
+                    fprintf(stderr, "fwe_hook: VERIFY %s row %" PRId64 ": fpga %08x cpu %08x\n", s->name.c_str(),
+                            s->cpu_rows + i, b, a);
+                ++g.verify_bad;
             }
         }
     }
@@ -576,10 +518,11 @@ void fwe_hook_finish(const struct fwe_slice * cs) {
     x.rows_fpga += (uint64_t)s->n_fpga;
     x.rows_total += (uint64_t)s->ne01;
     x.bytes_fpga += s->w_len;
-    x.waited += c.wait > 2000;
-    x.sum.handoff += c.handoff; x.sum.h2c += c.h2c; x.sum.start += c.start; x.sum.engine += c.engine;
-    x.sum.done += c.done; x.sum.post += c.post; x.sum.rows += c.rows; x.sum.cpu += c.cpu; x.sum.wait += c.wait;
-    if (!g.trace_path.empty() && g.trace.size() < 2000000) g.trace.push_back({s->index, (uint32_t)g.cur_load, c});
+    x.in_loop += g.in_loop;
+    x.sum.pre += c.pre; x.sum.h2c += c.h2c; x.sum.engine += c.engine; x.sum.done += c.done; x.sum.post += c.post;
+    x.sum.rows += c.rows; x.sum.cpu += c.cpu; x.sum.wait += c.wait; x.sum.polls += c.polls;
+    if (!g.trace_path.empty() && g.trace.size() < 2000000)
+        g.trace.push_back({s->index, (uint32_t)g.cur_load, (uint32_t)g.in_loop, c});
 }
 
 }  // extern "C"

@@ -1,0 +1,24 @@
+=== window sweep4: bash /home/xero/m1s5/sweep4.sh
+--- state before 2026-12-10T11:14:02Z
+loadavg: 3.10 4.46 4.24
+top cpu:  100 ps; 9.2 llama-server; 5.2 kubelet; 4.9 containerd; 2.6 cmpl_status_th1;
+llama-fpga: active
+gpu: 5580 MiB, 6144 MiB, 42
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+--- state stopped 2026-12-10T11:14:02Z
+loadavg: 3.10 4.46 4.24
+top cpu:  5.2 kubelet; 4.9 containerd; 2.5 cmpl_status_th1; 2.4 rke2; 0.6 alloy;
+llama-fpga: inactive
+gpu: 0 MiB, 6144 MiB, 42
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+command exit code: 0
+--- state after 2026-12-10T11:17:38Z
+loadavg: 6.31 5.31 4.61
+top cpu:  110 llama-server; 5.1 kubelet; 4.8 containerd; 2.4 rke2; 0.6 alloy;
+llama-fpga: active
+gpu: 5580 MiB, 6144 MiB, 52
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+health: {"status":"ok"}

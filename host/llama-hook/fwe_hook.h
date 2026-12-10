@@ -7,20 +7,20 @@
 // owns the last rows [cpu_rows, ne01) (a multiple of 4). Their IQ4_XS blocks are repacked into the engine's R = 4
 // interleaved stream and written to the card's DDR4 once, the first time a CPU graph uses the weight. Each
 // single-column (decode) mul_mat on such a weight then runs the FPGA job on the activation ggml has already
-// quantized to Q8_K, driven by a helper thread, while all CPU threads compute rows [0, cpu_rows); thread 0 waits for
-// the FPGA rows after its own share.
+// quantized to Q8_K, while the CPU threads compute rows [0, cpu_rows). ggml's thread 0 drives the card: it starts
+// the job, collects the rows between its own chunks once the job is done, or after its chunks if it is not.
 //
 // Environment:
 //   FWE_ENABLE=1             turn the hook on (otherwise every call below is a no-op / returns NULL)
-//   FWE_SHARE=<f>            FPGA share of rows for every matrix type (default 0.11); FWE_SHARE_GATE, FWE_SHARE_UP,
+//   FWE_SHARE=<f>            FPGA share of rows for every matrix type (default 0.08); FWE_SHARE_GATE, FWE_SHARE_UP,
 //                            FWE_SHARE_DOWN override per type. A share of 0 keeps the type on the CPU but still
 //                            times its calls (no device access at all if every share is 0).
-//   FWE_DEV=/dev/xdma0       XDMA device prefix
-//   FWE_SPIN_MS=200          how long the helper thread spins for the next call before it sleeps
-//   FWE_HELPER_CPU=<n>       pin the helper thread to CPU n
+//   FWE_DEV=/dev/xdma0       XDMA device prefix (load the driver with poll_mode=1)
+//   FWE_ENGINE_GBPS=7.6      engine rate used to decide when to start checking for DONE
 //   FWE_VERIFY=1             recompute every FPGA row with ggml's CPU kernel and compare bits (slow; debugging)
 //   FWE_TRACE=<file>         per-call timing CSV, written at exit
 //   FWE_QUIET=1              no summary on stderr at exit
+
 #pragma once
 
 #include <stddef.h>
@@ -43,11 +43,14 @@ const struct fwe_slice * fwe_hook_find(const struct ggml_tensor * src0);
 // Rows the CPU computes: [0, cpu_rows).
 int64_t fwe_hook_cpu_rows(const struct fwe_slice * s);
 
-// Thread 0, after the Q8_K activation is complete (block_q8_K[ne00 / 256]): hand the FPGA call to the helper thread,
-// which uploads the activation, runs the job and writes rows [cpu_rows, ne01) of dst.
+// Thread 0, after the Q8_K activation is complete (block_q8_K[ne00 / 256]): upload the activation if needed and start
+// the FPGA job, which produces rows [cpu_rows, ne01) of dst.
 void fwe_hook_start(const struct fwe_slice * s, const void * act_q8k, float * dst);
 
-// Thread 0, after its share of the CPU rows: wait until the FPGA rows are in dst.
+// Thread 0, after each of its chunks: if the job should be done by now, check, and collect the rows if it is.
+void fwe_hook_poll(const struct fwe_slice * s);
+
+// Thread 0, after its chunks: wait for the job if needed and make sure the FPGA rows are in dst.
 void fwe_hook_finish(const struct fwe_slice * s);
 
 // Repack rows of IQ4_XS blocks (row stride row_bytes, nb super-blocks each, n_rows a multiple of 4) into the

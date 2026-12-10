@@ -1,0 +1,14 @@
+```rust
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// A token-bucket rate limiter.
+///
+/// This struct implements the token-bucket algorithm for rate limiting.
+/// Tokens are added to the bucket at a fixed rate (`refill_per_sec`),
+/// up to a maximum capacity. Each call to `try_acquire` consumes tokens
+/// from the bucket. If there are not enough tokens, the call returns `false`.
+///
+/// The state is protected by a `Mutex` to ensure thread safety.
+#[derive(Debug)]
+pub struct RateL
