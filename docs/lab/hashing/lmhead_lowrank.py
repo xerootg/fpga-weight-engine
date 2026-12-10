@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """lm_head two-stage: score every vocab row with a rank-r int8 projection (r bytes per row), then read the full
-rows of the top-M candidates and compute exact logits. Metrics: top-1 hit, top-20 recall, softmax mass of the
-candidate set. Basis = top-r eigenvectors of W^T W (in-sample, the matrix itself; no data needed).
+rows of the top-M non-special candidates plus the special rows and compute exact logits. Metrics: top-1 hit,
+top-20 recall, softmax mass of the candidate set. Basis = top-r eigenvectors of W^T W (in-sample, the matrix
+itself; no data needed).
 GPL-3.0-only."""
 import sys, csv
 import numpy as np
@@ -33,18 +34,18 @@ for (kind, r), B in bases.items():
     test = np.arange(len(H) // 2, len(H)) if kind == "Hpca" else np.arange(len(H))
     Wr = W @ B
     sc = np.abs(Wr).max(1, keepdims=True) / 127; Wr = np.round(Wr / sc) * sc
-    S = (H[test] @ B) @ Wr.T
-    S[:, SPECIAL:] = np.inf
+    # the special rows are always read on top of the budget, so only the non-special rows are ranked
+    S = (H[test] @ B) @ Wr[:SPECIAL].T
     order = np.argsort(-S, 1)
     for M in (0.001, 0.005, 0.01, 0.02, 0.05):
-        m = int(M * V)
+        m = int(M * V)                               # non-special candidate rows
         cand = order[:, :m]
         t1 = np.mean([top1[i] in set(cand[j]) for j, i in enumerate(test)])
         t20 = np.mean([len(set(top20[i]) & set(cand[j])) / 20 for j, i in enumerate(test)])
         mass = np.mean([P[i, cand[j]].sum() for j, i in enumerate(test)])
         idx_frac = (r + 2) / 3520                    # int8 index vs a Q5_K row (3,520 B)
         rows.append(dict(basis=kind, rank=r, cand_frac=M, top1=t1, top20=t20, mass=mass, index_frac=idx_frac,
-                         total_frac=idx_frac + M))
+                         total_frac=idx_frac + (m + V - SPECIAL) / V))
         print(rows[-1], file=sys.stderr)
 with open(out, "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)

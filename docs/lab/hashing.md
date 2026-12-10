@@ -353,14 +353,15 @@ The 2 GB of FPGA DDR could hold a ~1.7 G-entry filter at 1% false positives, but
 - **lm_head pruning** (output.weight, 874 MB as Q5_K, 6.5% of all bytes per token). The test used real final
   hidden states (256 positions) against the dequantized matrix. The targets exclude the 276 special tokens
   (ids ≥ 248,044), which are always read: on this prompt `<|im_end|>` is the raw argmax at every position, a quirk
-  that would otherwise make top-1 trivial. Results are in `lmhead_lowrank_summary.txt`,
+  that would otherwise make top-1 trivial; the candidate budgets below count non-special rows, and the byte totals
+  include the special rows. Results are in `lmhead_lowrank_summary.txt`,
   `lmhead_static_subsets.txt` and `lmhead_ivf_rows.csv`.
   - *k-means IVF* degenerates: the vocabulary rows share a large common component, so clustering collapses (median
     cluster size 2, one cluster of 64,890 rows).
   - *Exact pruning* with Cauchy–Schwarz cluster bounds has to read 99.6% of the rows, because the bounds are too
     loose in 5,120 dimensions (cluster radius is 0.57 of the row norm). **Negative.**
   - *Two-stage low-rank* (int8 projection on the top-r directions of WᵀW, then exact rows for the top candidates):
-    reading 9% of the bytes keeps top-1 94.5% of the time (r=256, 2% candidates); reading 17% keeps it 98.8%
+    reading 9% of the bytes keeps top-1 95.3% of the time (r=256, 2% candidates); reading 17% keeps it 98.8%
     (r=512). A basis taken from the hidden states, fitted on half the positions and tested on the other half, is
     no better at the same bytes.
   - *Static subsets, no index at all:* restricting to the 1,956 distinct tokens of the context (0.8% of rows) keeps

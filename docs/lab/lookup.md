@@ -86,8 +86,8 @@ times, one lock hold, idle box (load = the server itself). `results.csv` rows `p
   inside this range once its plain run (4.065) is taken as the fast end.
 - **Why the full file is slower than the first 512 tokens.** The top of the file is pure copy (20.5 tok/pass);
   further down every edit site breaks the copy, the 6-token key needs 6 fresh tokens to re-lock, and each partly
-  rejected long draft costs a checkpoint restore plus a replay. B_edit: 98 passes, 23 restores (62% of drafted
-  tokens accepted). B_doc writes a new docstring for every function, which is new text: 37 restores, 50% of drafted
+  rejected long draft costs a checkpoint restore plus a replay. B_edit: 98 passes, 23 restores (67% of drafted
+  tokens accepted). B_doc writes a new docstring for every function, which is new text: 37 restores, 58% of drafted
   tokens accepted, 10.4 tok/pass.
 - **Wall time includes ~10.5 s of prefill** that drafting does not help (and that the MTP config makes ~8% slower,
   see "Prefill" below), so the end-to-end ratio sits 0.1–0.35 below the decode ratio.
@@ -501,7 +501,7 @@ load noise.
 
 Versus ngram-simple defaults (14.9–15.3 tok/s on the edits), the gain comes from the 6-token key (copies start
 sooner; 25–29 passes instead of 66–67), MTP between copies, and the lower offload threshold. The 6-token key costs
-something on C_tests: it fired on 179 steps with 36% acceptance and 17 checkpoint replays (with the 12-token key in the
+something on C_tests: it drafted on 162 steps with 37% acceptance, plus 17 checkpoint replays (with the 12-token key in the
 chain run C_tests was 4.57 tok/s, 1.13–1.22x depending on which plain run it is compared with). A per-prompt-type key length, or the confidence gate discussed in Result 4,
 would recover that.
 
@@ -666,7 +666,7 @@ forward pass (replays counted as passes), from `parse_log.py`.
 
 (E rows come from a later set of runs; "–" = not run.)
 
-`ngram-cache` (measured, same box): A_new 3.47, B_edit **2.27**, C_tests **2.00**, D_prose 3.27 tok/s; 15–21% of
+`ngram-cache` (measured, same box): A_new 3.47, B_edit **2.27**, C_tests **2.00**, D_prose 3.27 tok/s; 0–10% of
 drafted tokens accepted, 84–110 checkpoint restores per 512 tokens. Slower than plain everywhere, including the
 reprint prompt, because of the stale-state bug above. It also changed the output of A_new and D_prose (see below).
 
@@ -677,15 +677,15 @@ Within the ngram-simple run, B_edit is 4.2x the speed of the undrafted prompts; 
 What the logs show:
 
 - **ngram-mod copies later.** With n_match 24 / n_min 48 it needs a 24-token match and a 48-token chain before
-  drafting, so it drafted 9–12 times (56-token drafts, 68–75% accepted) and left 105–130 tokens to plain steps:
+  drafting, so it drafted 7–9 times (~61-token drafts, 71–88% accepted) and left 105–130 tokens to plain steps:
   3.7–4.4 tokens per pass, ~25% behind ngram-simple, as the simulator predicted for B_edit (4.61; it predicted
   5.28 for B_doc, where the real hash table's low-acceptance resets cost more than the model of it).
-- **Edit-and-reprint is where lookup pays.** ngram-simple drafted 14 times in B_edit and B_doc, mostly full 48-token
-  drafts, accepted 76–82% of drafted tokens, and produced 7.6–7.8 tokens per pass. The offline simulator
+- **Edit-and-reprint is where lookup pays.** ngram-simple drafted 11–12 times in B_edit and B_doc, mostly full 48-token
+  drafts, accepted 84–89% of drafted tokens, and produced 7.6–7.8 tokens per pass. The offline simulator
   predicted 7.76 (B_edit) and 7.88 (B_doc) tokens per pass for the same streams (exact replay of the algorithm), so the
   simulator can be trusted for sweeps.
 - **Everything else draws (almost) no drafts** with the default 12-token key: new code, boilerplate and prose never
-  repeat 12 tokens of earlier text. C_tests drew 8 drafts with 11% acceptance; each partly rejected one forced a
+  repeat 12 tokens of earlier text. C_tests drew 4 drafts with 10% acceptance; each partly rejected one forced a
   checkpoint restore and a replay, so the run was slightly slower than plain.
 - **One full 48-token draft costs ~1.26–1.36 s** (49-token pass plus a 150 MiB recurrent-state checkpoint) and
   yields 49 tokens: 37 tok/s while copying. The 53 tokens that the model had to write itself at the edit points

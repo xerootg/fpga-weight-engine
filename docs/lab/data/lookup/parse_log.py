@@ -41,25 +41,21 @@ for i, t in enumerate(order):
     if d["n"] is None:
         continue
     st = d["steps"]
-    # restore steps are logged once with the restore flag; the replay that follows logs again as a normal step
+    # A verification that restores a checkpoint is logged with the restore flag; the replay that follows logs again
+    # as a normal step and re-sends the accepted tokens as its "draft". Replays are target passes, not drafts.
     restores = sum(1 for s in st if s[2])
-    verif = [s for s in st if not s[2]]
-    drafted = sum(s[1] for s in st if s[2]) + sum(s[1] for s in verif)
-    # a replay step re-sends the accepted tokens as its "draft"; count drafting only on non-replay steps
+    drafting = [s for j, s in enumerate(st) if not (j > 0 and st[j - 1][2])]
+    drafted = sum(s[1] for s in drafting)
+    acc = sum(s[0] for s in drafting)
     model = 0.0
     emitted = 0
-    prev_restore = False
     for a, k, rest, _ in st:
         model += T(k + 1)
-        if rest:
-            prev_restore = True
-            continue
-        emitted += a + 1
-        prev_restore = False
+        if not rest:
+            emitted += a + 1
     plain = max(0, d["n"] - emitted)
     model += plain * T(1)
     passes = len(st) + plain
     name = names[i] if names and i < len(names) else str(t)
-    acc = sum(s[0] for s in verif)
-    print(f"{name},{d['n']},{len(st)},{drafted},{acc},{acc / drafted if drafted else 0:.3f},{restores},{plain},{passes},"
+    print(f"{name},{d['n']},{len(drafting)},{drafted},{acc},{acc / drafted if drafted else 0:.3f},{restores},{plain},{passes},"
           f"{d['n'] / passes:.3f},{d['eval_ms']:.0f},{model:.0f},{(d['eval_ms'] - model) / passes:.1f}")

@@ -2,16 +2,18 @@
 """Summarise kv_lsh.py output: per strategy and per-query-head budget, the KV rows actually read
 (union over the 6 query heads of a KV head), attention mass kept, output error, and total bytes per
 key-head relative to reading all of K+V in f16 (1,024 B per key-head). GPL-3.0-only."""
-import csv, glob, sys
+import csv, glob, re, sys
 from collections import defaultdict
 import numpy as np
 rows = []
 for f in sys.argv[1:]:
     rows += list(csv.DictReader(open(f)))
-INDEX_B = {"oracle": 0, "window": 0, "k4": 130, "sparq32": 64}
+INDEX_B = {"oracle": 0, "window": 0, "k4": 130, "k2": 66, "sparq32": 64}
 def idx_bytes(s):
     if s in INDEX_B: return INDEX_B[s]
-    b = int("".join(c for c in s if c.isdigit()))
+    m = re.fullmatch(r"pca(\d+)i8", s)   # kv_lowrank.py: r int8 projections + 2 B scale
+    if m: return int(m.group(1)) + 2
+    b = int("".join(c for c in s if c.isdigit()))   # kv_lsh.py bit signatures
     return b / 8
 agg = defaultdict(list)
 for r in rows:
