@@ -1,0 +1,24 @@
+=== window baseline_bench: bash /home/xero/m1s5/fwe/host/m1-step5/bench.sh /home/xero/m1s5/llama-base/build/bin baseline 5 64
+--- state before 2026-12-10T10:41:27Z
+loadavg: 8.07 6.76 3.63
+top cpu:  5.6 kubelet; 5.4 containerd; 2.5 rke2; 1.4 llama-server; 0.6 alloy;
+llama-fpga: active
+gpu: 5580 MiB, 6144 MiB, 35
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+--- state stopped 2026-12-10T10:41:27Z
+loadavg: 8.07 6.76 3.63
+top cpu:  5.6 kubelet; 5.4 containerd; 2.5 rke2; 0.6 alloy; 0.6 speaker;
+llama-fpga: inactive
+gpu: 0 MiB, 6144 MiB, 35
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+command exit code: 0
+--- state after 2026-12-10T10:44:25Z
+loadavg: 5.02 5.83 3.82
+top cpu:  109 llama-server; 5.5 kubelet; 5.3 containerd; 2.5 rke2; 0.6 alloy;
+llama-fpga: active
+gpu: 5580 MiB, 6144 MiB, 51
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+health: {"status":"ok"}
