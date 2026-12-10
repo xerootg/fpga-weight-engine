@@ -206,8 +206,10 @@ mean of the samples the Viterbi assigns to its cell, and the decoder does not ne
 and compared the two: 9,166,891 comparisons (Algorithm 1 on all windows of every Table 6 pair, Algorithm 2, beat
 lanes from every beat, E2M5, the Equation (2) tables, and each side's bitstreams through the other's decoder), 0
 differences, and the two encoders produced identical bitstreams on all 48 test blocks [measured: worker B's
-`xcheck`, 2026-12-10 10:52 UTC, against this code as of 10:43 UTC]. The one difference it found is in
-Equation (2) entries of cells no state reaches, which are never decoded.
+`xcheck`, 2026-12-10 10:52 and 12:15 UTC, and re-linked against the sources of commit 9a73367 at 13:17 UTC with the
+same result]. The one difference it found is in Equation (2) entries of cells no state reaches, which are never
+decoded. Worker B also evaluated the generated tables above with its own encoder and decoder: 1.9477 / 2.9421 /
+3.9328 at K = 2 / 3 / 4 on 2^20 samples of its own seed [measured: worker B's `evalA`, 2026-12-10].
 
 ## Assumptions and deviations
 
