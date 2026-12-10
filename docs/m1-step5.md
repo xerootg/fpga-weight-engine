@@ -1,18 +1,22 @@
 # M1 step 5: llama.cpp row split, CPU + FPGA
 
 Status, 2026-12-10: **done.** The FPGA computes a slice of rows of every IQ4_XS FFN matmul in llama.cpp decode.
-Outputs are bit-identical to the CPU-only build, and decode is **+1.8 % faster** on seattle-4.
+Outputs are bit-identical to the CPU-only build, and decode is **+1.2 to +1.9 % faster** on seattle-4, in two
+independent measurements.
 
-| | depth 0 | depth 8192 |
+| t/s | depth 0 | depth 8192 |
 |---|---|---|
-| CPU-only, stock fork main 2f7ea8b0b (B) | 4.698 ± 0.015 t/s | 4.623 ± 0.015 t/s |
-| hook build, hook off (H) | 4.713 ± 0.031 t/s | 4.639 ± 0.019 t/s |
-| **hook build, FPGA on (F)** | **4.787 ± 0.019 t/s** | **4.704 ± 0.022 t/s** |
-| F vs B | +1.91 % (Welch t 11.8) | +1.75 % (t 9.6) |
-| F vs H | +1.59 % (t 7.2) | +1.40 % (t 7.6) |
+| **measure1** (11:52 UTC): B / H / **F** | 4.698 / 4.713 / **4.787** | 4.623 / 4.639 / **4.704** |
+| F vs B, F vs H | **+1.91 %** (Welch t 11.8), +1.59 % (t 7.2) | **+1.75 %** (t 9.6), +1.40 % (t 7.6) |
+| **measure3** (12:32 UTC, replicate): B / H / **F** | 4.723 / 4.718 / **4.804** | 4.630 / 4.624 / **4.686** |
+| F vs B, F vs H | **+1.71 %** (t 7.8), +1.82 % (t 8.3) | **+1.21 %** (t 3.6), +1.33 % (t 3.6) |
 
-Each table cell is llama-bench, place8k, q8_0 KV, 8 threads, 64-token runs. The runs are interleaved in rotated
-order (section 5), with xdma `poll_mode=1`. F is ahead of both B and H in every round at both depths.
+- B is CPU-only (stock fork main 2f7ea8b0b), H is the hook build with the hook off, F is the hook build with the
+  FPGA on.
+- Every run is llama-bench, place8k, q8_0 KV, 8 threads, 64-token runs, interleaved in rotated order (section 5),
+  with xdma `poll_mode=1`.
+- The table is without the first sample of each invocation (measure1 also without invocation B1).
+- **F is ahead of both B and H in every round of both measurements at both depths.**
 
 Correctness was checked on five lab prompts × 128 greedy tokens. Tokens, the hash of every step's full logits and
 the final logits are **identical** to the CPU-only baseline. A second check recomputed **87.2 M** FPGA rows with
@@ -129,7 +133,7 @@ Times in µs per call at the chosen shares, from the hook's summary in measureme
 | op time with the FPGA (sweep 7 F, median) | 643 | 628 | 643 |
 
 Each call saves about 29–47 µs, about 4.7 ms of the ~205 ms token on the 118 hooked matmuls. The net measured
-gain is about 3.7 ms (1.8 %).
+gain is about 2.6–3.7 ms (1.2–1.9 %).
 
 ## 5. Measurements
 
@@ -148,6 +152,19 @@ Analysis: `host/m1-step5/analyze_bench.py`, with all variants in `docs/data/m1-s
 - With all samples: F vs H +1.67 % (depth 0) and +1.50 % (depth 8192); F vs B +1.71 % (depth 8192).
 - The paired per-round differences are positive in every round.
 
+**Replicate** (`windows/measure3.sh`, 12:32 UTC, 40 minutes after measure1, with a fresh driver reload):
+- the same three configurations;
+- a 5-repetition warm-up instead of 1, so no invocation had to be dropped;
+- the other rotation: HFB, BHF, FBH.
+
+Results (`analysis_measure3.txt`):
+- All samples: F vs B **+1.61 %** (depth 0, t 8.1) and **+1.25 %** (depth 8192).
+- Without first samples: +1.71 % and +1.21 % (t 3.6).
+- F vs H: +1.82 % / +1.33 %.
+- Every round is positive.
+- Depth 8192 came out smaller than in measure1 (+1.2 % against +1.75 %). B and H agree with each other within
+  0.1 %, so the spread between the two measurements is the honest uncertainty: **+1.2 to +1.9 %**.
+
 **Interrupt mode** (`windows/measure2.sh`, xdma `poll_mode=0`, depth 0, H F H F): H 4.736 / 4.708 against
 F 4.699 / 4.734 t/s, so no gain. Gate/down calls spend 83–93 µs on the activation H2C, and thread 0 waits 18–26 µs
 for the rows.
@@ -163,11 +180,11 @@ for the rows.
 | sweep4, sweep5 | helper thread, poll mode | hooked ops faster, but the rest of the token slower by 4–5 ms, even at a 0.4 % share and with the helper pinned to an E-core |
 | sweep6 | helper with timing diagnostics (`FWE_DIAG`, since removed) | dry runs drift 191 → 206 ms per token within a window: the PL2 → PL1 step |
 | sweep7 | thread 0 drives the card (this design), poll mode | 8.5 %: −0.4 to −1.7 ms per token vs neighbouring dry runs; 10 %: FPGA too slow, waits |
-| measure1 | as sweep7, llama-bench, interleaved | +1.8 % (above) |
+| measure1, measure3 | as sweep7, llama-bench, interleaved | +1.2 to +1.9 % (above) |
 
 The helper-thread version is in commit acc07b6 for reference.
 
-## 6. Why +1.8 % and not the README's 13–15 %
+## 6. Why +1.2 to +1.9 % and not the README's 13–15 %
 
 1. **Fair share.** One IQ4_XS FFN matrix (47.4 MB) takes the 8 CPU threads about 675 µs, which is about 70 GB/s.
    The engine streams at 7.66 GB/s. So even with zero overhead the FPGA can only take 7.66 / (70 + 7.66) = 9.9 % of
@@ -184,7 +201,7 @@ The helper-thread version is in commit acc07b6 for reference.
    `split.py`; partly thread-0 bookkeeping, see section 5).
 
 **Estimates** (from the numbers above; not measured). Each is a saving per 205 ms token, and the t/s speed-up
-T / (T − s) − 1 it would give. The measured +1.8 % corresponds to about 3.6 ms.
+T / (T − s) − 1 it would give. The measured +1.2 to +1.9 % corresponds to about 2.5–3.8 ms.
 - Zero per-call overhead, for example a descriptor queue: the share rises to the 9.9 % fair share, about 67 µs per
   call, 7.9 ms per token, **+4.0 %**.
 - Every CPU FFN matmul eligible (129 ms per token of CPU FFN at about 70 GB/s), zero overhead: 12.8 ms, **+6.7 %**.
@@ -218,8 +235,9 @@ sudo ~/fwe-hw/host/fwe-test/build/fwe_test id && sudo ~/fwe-hw/host/fwe-test/bui
 # windows (each stops and restarts llama-fpga); scripts use /home/xero/m1s5 paths
 F=~/m1s5/fwe/host/m1-step5
 bash $F/window.sh correct1 bash $F/windows/correct1.sh   # needs out/base_a: refs.sh with a stock fwe_ref first
-bash $F/window.sh measure1 bash $F/windows/measure1.sh
+bash $F/window.sh measure1 bash $F/windows/measure1.sh       # or measure3.sh (replicate; longer warm-up)
 python3 $F/analyze_bench.py ~/m1s5/logs --skip B1 --drop-first
+python3 $F/analyze_bench.py ~/m1s5/logs --prefix r --drop-first
 ```
 
 The baseline references `base_a`/`base_b` came from an `fwe_ref` built against `~/llama-ab`, the production tree at

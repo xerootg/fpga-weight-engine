@@ -1,0 +1,24 @@
+=== window measure3: bash /home/xero/m1s5/measure3.sh
+--- state before 2026-12-10T12:31:58Z
+loadavg: 1.80 2.30 3.70
+top cpu:  500 ps; 4.5 kubelet; 4.2 containerd; 2.2 rke2; 1.3 llama-server;
+llama-fpga: active
+gpu: 5580 MiB, 6144 MiB, 35
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+--- state stopped 2026-12-10T12:31:59Z
+loadavg: 1.81 2.29 3.69
+top cpu:  4.5 kubelet; 4.2 containerd; 2.2 rke2; 0.5 alloy; 0.4 speaker;
+llama-fpga: inactive
+gpu: 0 MiB, 6144 MiB, 35
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+command exit code: 0
+--- state after 2026-12-10T13:00:55Z
+loadavg: 5.41 5.40 5.05
+top cpu:  109 llama-server; 4.2 kubelet; 3.9 containerd; 2.1 rke2; 0.5 alloy;
+llama-fpga: active
+gpu: 5580 MiB, 6144 MiB, 53
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+health: {"status":"ok"}

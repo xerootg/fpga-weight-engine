@@ -32,7 +32,7 @@ tokens per second against the CPU + GPU baseline, with output checked against th
 Rough expectation (estimate, to be measured): with a 32-bit DDR4-2666 bus (about 10.7 GB/s peak), the FPGA can take
 about 1.6 to 1.8 GB of weights per token in parallel with the CPU, about 13 to 15% faster decode.
 
-Measured (step 5, 2026-12-10): **+1.8% decode** with bit-identical output. The FPGA takes 8.5 to 9.5% of the rows
+Measured (step 5, 2026-12-10): **+1.2 to +1.9% decode** (two interleaved measurements) with bit-identical output. The FPGA takes 8.5 to 9.5% of the rows
 of every IQ4_XS FFN matmul, about 0.5 GB per token. It can only work while the CPU is in such a matmul, and its 7.66
 GB/s is about a tenth of the CPU's. See `docs/m1-step5.md` (section 6) for the gap and what would close it.
 
