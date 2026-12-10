@@ -163,7 +163,7 @@ rows.
 | Range | Use |
 |---|---|
 | `0x0000_0000 .. 0x7FEF_FFFF` | weight slices, each matrix 4 KiB aligned |
-| `0x7FF0_0000`, `0x7FF0_8000` | activation slots 0 and 1 (32 KiB each) |
+| `0x7FF0_0000`, `0x7FF1_0000` | activation slots 0 and 1 (64 KiB each; the largest blob, NB = 128, is 33,280 B) |
 | `0x7FF8_0000`, `0x7FFC_0000` | result slots 0 and 1 (256 KiB each, 65,536 rows) |
 
 ## 4. Control and status registers

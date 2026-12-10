@@ -55,9 +55,12 @@ constexpr double CLK_HZ = 333.25e6;         // MIG ui_clk with DDR4-2666 (block 
 
 // Host DDR4 map (section 3.3).
 constexpr uint64_t W_REGION_END = 0x7FF00000;
-constexpr uint64_t ACT_SLOT[2] = {0x7FF00000, 0x7FF08000};
+constexpr uint64_t ACT_SLOT[2] = {0x7FF00000, 0x7FF10000};
+constexpr uint64_t ACT_SLOT_BYTES = 0x10000;
 constexpr uint64_t RES_SLOT[2] = {0x7FF80000, 0x7FFC0000};
 constexpr uint64_t RES_SLOT_BYTES = 0x40000;
+static_assert((8 * 128 + 128 / 8) * 32 <= ACT_SLOT_BYTES, "an NB = 128 activation must fit a slot");
+static_assert(ACT_SLOT[1] + ACT_SLOT_BYTES <= RES_SLOT[0], "activation slots overlap the result slots");
 
 double now_us() {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -205,6 +208,11 @@ HwJob stage(const Dev & d, const Job & jb, uint64_t w_base, int sel, bool load, 
     h.res_base = RES_SLOT[res_slot];
     if (load) {
         const std::vector<uint8_t> blob = refgen::act_blob(jb);
+        if (blob.size() > ACT_SLOT_BYTES) {
+            fprintf(stderr, "activation of %zu bytes does not fit a %" PRIu64 "-byte slot\n", blob.size(),
+                    ACT_SLOT_BYTES);
+            exit(1);
+        }
         d.h2c(h.act_base, blob.data(), blob.size());
     }
     return h;
