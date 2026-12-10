@@ -86,11 +86,22 @@ set wns [get_property SLACK [get_timing_paths -delay_type max]]
 set whs [get_property SLACK [get_timing_paths -delay_type min]]
 puts "BUILDNOTE WNS=$wns WHS=$whs"
 # A timing-failed bitstream gives flaky results instead of a clean stop: rename it so the reload recipe cannot
-# pick it up by accident.
-set bits [glob -nocomplain [get_property DIRECTORY [get_runs impl_1]]/*.bit]
+# pick it up by accident. fpga_sio's write_bitstream tcl.post hook (copy_bitstream_mask_and_debug_probes.tcl)
+# has already copied it three directories up from the run directory, so quarantine that copy too.
+set impl_dir [get_property DIRECTORY [get_runs impl_1]]
+set bits [glob -nocomplain $impl_dir/*.bit]
 if {$wns eq "" || $whs eq "" || $wns < 0 || $whs < 0} {
-  foreach b $bits { file rename -force $b $b.timing_fail }
-  puts "BUILDNOTE TIMING_FAIL (bitstream renamed to *.bit.timing_fail)"
+  set root [file normalize $impl_dir/../../..]
+  foreach b $bits {
+    foreach c [list $b $root/[file tail $b]] {
+      if {[file exists $c]} {
+        file rename -force $c $c.timing_fail
+        puts "BUILDNOTE QUARANTINED $c.timing_fail"
+      }
+    }
+  }
+  puts "BUILDNOTE TIMING_FAIL"
+  error "timing not met (WNS=$wns WHS=$whs): bitstreams renamed to *.bit.timing_fail"
 } else {
   foreach b $bits { puts "BUILDNOTE BIT $b" }
   puts "BUILDNOTE TIMING_OK"

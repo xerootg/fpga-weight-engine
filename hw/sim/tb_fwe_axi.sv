@@ -7,7 +7,8 @@
 // last beat, WSTRB full except on a job's last beat, RREADY never low while RVALID is high, DONE only after the
 // last write response.
 // Sequence: ID/PARAMS/SCRATCH; every job with LOAD_ACT (halves alternate) and again without LOAD_ACT; two jobs
-// resident in the two halves at once; bad configurations (ERR_CFG, no AXI traffic); CLEAR; START while busy.
+// resident in the two halves at once; bad configurations (ERR_CFG, no AXI traffic); CLEAR; START while busy;
+// stray beats; RLAST errors; a dot-core error not leaking into the next job; results ending exactly at 2 GiB.
 // Every result row is compared bit for bit with ggml's AVX2 kernel output, and the bytes after the last row of a
 // partial beat must stay untouched.
 // Plusargs: +VEC=<dir> +SEED=<n> +LATMIN=<cycles> +LATMAX=<cycles> +RGAP=<%> +ARSTALL=<%> +AWSTALL=<%>
@@ -239,6 +240,7 @@ module tb_fwe_axi #(
   typedef struct {
     string name;
     int nb, groups, rows, beats;
+    int reps;   // the weight stream holds the vector job's groups this many times over (results repeat too)
     longint w_base, act_base, res_base;
   } job_t;
   job_t jobs[$];
@@ -292,7 +294,7 @@ module tb_fwe_axi #(
   endtask
 
   task automatic run_job(input job_t jb, input bit load, input bit sel, input string tag,
-                         input logic [5:0] exp_err = 6'd0);
+                         input logic [5:0] exp_err = 6'd0, input bit cmp = 1);
     logic [31:0] st, v, cyc_w, beats_w, sd, so, lat, outst, rows_wr, ctot, cact, cdr;
     int fd, r, bad, rows_p, nbeats;
     logic [31:0] e_cpu, e_gen;
@@ -333,19 +335,26 @@ module tb_fwe_axi #(
     if (!load && cact != 0) fail($sformatf("%s %s: CYC_ACT %0d without LOAD_ACT", jb.name, tag, cact));
     // compare
     bad = 0;
-    fd = $fopen({vec, "/", jb.name, ".exp.hex"}, "r");
-    for (int i = 0; i < rows_p; i++) begin
-      logic [255:0] b;
-      logic [31:0] got;
-      r = $fscanf(fd, "%h %h\n", e_cpu, e_gen);
-      b = mem_rd(jb.res_base / 32 + i / 8);
-      got = b[32 * (i % 8) +: 32];
-      if (got !== e_cpu) begin
-        bad++;
-        if (bad <= 5) fail($sformatf("%s %s row %0d: got %08x expected %08x", jb.name, tag, i, got, e_cpu));
+    if (cmp) begin
+      logic [31:0] exp_rows[$];
+      fd = $fopen({vec, "/", jb.name, ".exp.hex"}, "r");
+      for (int i = 0; i < rows_p / jb.reps; i++) begin
+        r = $fscanf(fd, "%h %h\n", e_cpu, e_gen);
+        exp_rows.push_back(e_cpu);
+      end
+      $fclose(fd);
+      for (int i = 0; i < rows_p; i++) begin
+        logic [255:0] b;
+        logic [31:0] got;
+        b = mem_rd(jb.res_base / 32 + i / 8);
+        got = b[32 * (i % 8) +: 32];
+        if (got !== exp_rows[i % exp_rows.size()]) begin
+          bad++;
+          if (bad <= 5) fail($sformatf("%s %s row %0d: got %08x expected %08x", jb.name, tag, i, got,
+                                       exp_rows[i % exp_rows.size()]));
+        end
       end
     end
-    $fclose(fd);
     begin
       logic [255:0] b;
       for (int i = rows_p; i < 8 * nbeats; i++) begin
@@ -418,7 +427,7 @@ module tb_fwe_axi #(
       job_t jb;
       r = $fscanf(fj, "%s %d %d %d %d\n", name, nb, groups, rows, beats);
       if (r != 5) break;
-      jb.name = name; jb.nb = nb; jb.groups = groups; jb.rows = rows; jb.beats = beats;
+      jb.name = name; jb.nb = nb; jb.groups = groups; jb.rows = rows; jb.beats = beats; jb.reps = 1;
       jb.w_base = 64'h0100_0000 + 64'h0010_0000 * jobs.size();
       jb.act_base = 64'h7FF0_0000 + 64'h0001_0000 * jobs.size() + 64'h7E0;
       jb.res_base = 64'h7FF8_0000 + 64'h0001_0000 * (jobs.size() % 8);
@@ -525,6 +534,57 @@ module tb_fwe_axi #(
     flip_rlast = 1;
     run_job(jobs[3], 1, 1, "rlast", 6'b000100);
     axil_write(A_CTRL, 32'h4);
+
+    // A dot-core error must not leak into the next job: the core's sticky flags still show the previous job until
+    // it is started again, several states after START. A NaN activation scale raises ERR_SPECIAL; the following
+    // clean job must report no error, after START alone and after CLEAR.
+    begin
+      job_t j;
+      longint sa;
+      logic [255:0] keep, nan;
+      j = jobs[1];
+      sa = j.act_base / 32 + 8 * j.nb;
+      keep = mem_rd(sa);
+      nan = keep;
+      nan[31:0] = 32'h7fc0_0000;
+      mem[sa] = nan;
+      run_job(j, 1, 0, "nan", 6'b000001, 0);
+      mem[sa] = keep;
+      run_job(j, 1, 0, "after-nan");
+      mem[sa] = nan;
+      run_job(j, 1, 1, "nan", 6'b000001, 0);
+      mem[sa] = keep;
+      axil_write(A_CTRL, 32'h4);
+      axil_read(A_STATUS, st);
+      if (st[7:1] != 0) fail($sformatf("CLEAR left STATUS %08x", st));
+      run_job(j, 1, 1, "cleared");
+    end
+
+    // Results at the top of the address space: 256 groups (an even count, 4 KiB of results) at RES_BASE
+    // 0x7FFFF000 end exactly at 2 GiB and must be accepted; 257 groups must be refused. The weight stream is the
+    // 'edge' job repeated 64 times, so the result rows repeat with it.
+    begin
+      job_t j;
+      int e;
+      logic [255:0] keep[$];
+      e = -1;
+      foreach (jobs[i]) if (jobs[i].name == "edge") e = i;
+      if (e < 0) $fatal(1, "jobs.txt has no 'edge' job");
+      j = jobs[e];
+      j.reps = 256 / j.groups;
+      j.groups = 256;
+      j.beats = jobs[e].beats * j.reps;
+      j.w_base = 64'h0200_0000;
+      j.res_base = 64'h7FFF_F000;
+      for (int c = 0; c < j.reps; c++)
+        for (int i = 0; i < jobs[e].beats; i++) mem[j.w_base / 32 + c * jobs[e].beats + i] = mem_rd(jobs[e].w_base / 32 + i);
+      // the last vector job's weights reach into this page
+      for (int b = 0; b < 128; b++) keep.push_back(mem_rd(j.res_base / 32 + b));
+      run_job(j, 1, 0, "top");
+      bad_cfg(j, "257 groups at the top", j.w_base, (j.beats + jobs[e].beats / jobs[e].groups) * 32, j.nb, 257,
+              j.act_base, j.res_base, 0);
+      for (int b = 0; b < 128; b++) mem[j.res_base / 32 + b] = keep[b];
+    end
 
     begin
       logic [31:0] lo, hi, lo2, hi2;

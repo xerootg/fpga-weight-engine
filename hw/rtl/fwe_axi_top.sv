@@ -193,6 +193,10 @@ module fwe_axi_top #(
   // ---------------- job control ----------------
   logic d_done_seen;
   logic busy;
+  // The core clears err_special/err_internal on its start and recomputes err_align three cycles later, so its
+  // flags still show the previous job until d_arm[3]; collect them only from then on.
+  logic [3:0] d_arm;
+  logic       d_armed;
   assign busy = (st != S_IDLE);
 
   always_ff @(posedge clk) begin
@@ -210,12 +214,16 @@ module fwe_axi_top #(
       a_wd_en <= 1'b0;
       sc_busy <= 1'b0;
       d_done_seen <= 1'b0;
+      d_arm <= '0;
+      d_armed <= 1'b0;
     end else begin
       d_start <= 1'b0;
       wr_start <= 1'b0;
       rd_cmd_valid <= 1'b0;
       a_wr_en <= 1'b0;
       a_wd_en <= 1'b0;
+      d_arm <= {d_arm[2:0], d_start};
+      if (d_arm[3]) d_armed <= 1'b1;
 
       if (ctrl_clear && st == S_IDLE) begin
         st_done <= 1'b0;
@@ -225,9 +233,12 @@ module fwe_axi_top #(
 
       // sticky error collection while a job runs
       if (busy) begin
-        if (d_special) e_special <= 1'b1;
-        if (d_align) e_align <= 1'b1;
-        if (d_internal || f_overflow || rd_err_rlast) e_internal <= 1'b1;
+        if (d_armed) begin
+          if (d_special) e_special <= 1'b1;
+          if (d_align) e_align <= 1'b1;
+          if (d_internal) e_internal <= 1'b1;
+        end
+        if (f_overflow || rd_err_rlast) e_internal <= 1'b1;
         if (wr_err || (rd_accept && m_axi_rresp != 2'b00)) e_axi <= 1'b1;
       end
       if (rd_err_stray || wr_err_stray) e_stray <= 1'b1;   // not cleared by START
@@ -263,6 +274,7 @@ module fwe_axi_top #(
             st_done    <= 1'b0;
             {e_special, e_align, e_internal, e_axi, e_cfg} <= '0;
             d_done_seen <= 1'b0;
+            d_armed <= 1'b0;
             st <= S_CHK1;
           end
         end
@@ -275,7 +287,8 @@ module fwe_axi_top #(
         S_CHK2: begin
           j_wlen_exp <= 35'(j_gn) * 35'd544;
           j_w_end    <= 33'(j_w_base) + 33'(j_w_len);
-          j_res_end  <= 33'(j_res_base) + 33'({j_groups, 4'd0}) + 33'd16;
+          // 16 bytes per group; an odd group count ends in a half-written beat, padded to 32 bytes
+          j_res_end  <= 33'(j_res_base) + 33'({j_groups, 4'd0}) + (j_groups[0] ? 33'd16 : 33'd0);
           j_act_end  <= 33'(j_act_base) + 33'({j_act_beats, 5'd0});
           st <= S_CHK3;
         end

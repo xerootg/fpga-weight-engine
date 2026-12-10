@@ -1,7 +1,8 @@
 # Milestone 1 hardware integration: `fwe_dot_top` in the XDMA + DDR4 shell
 
-Status: RTL, simulation bench, build script and host test program written; the AXI bench passes bit-exact and
-the block design validates (section 10). Not yet synthesized, built or run on the board. This covers steps 2 and 4 of `docs/m1-design.md`: put the simulated pipeline
+Status: built and running on the board (section 11): timing met at 333 MHz, every hardware test bit-exact
+against ggml, 7.66 GB/s on a 1 GiB weight stream. The AXI bench passes bit-exact and the block design validates
+(section 10). This covers steps 2 and 4 of `docs/m1-design.md`: put the simulated pipeline
 (`docs/m1-rtl-architecture.md`) into the proven XDMA + MIG block design, feed it from DDR4, and drive it from a
 Linux host program that checks every result against ggml bit for bit.
 

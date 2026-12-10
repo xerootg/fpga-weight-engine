@@ -398,6 +398,11 @@ int mode_bw(const Dev & d, int mib, int calls) {
         jb.K = 17408;
         const uint64_t per_group = 4ull * jb.nb() * refgen::IQ4XS_BYTES;
         jb.rows = 4 * (int)std::min<uint64_t>(65535, std::max<uint64_t>(1, ((uint64_t)mib << 20) / per_group));
+        if ((uint64_t)jb.rows_padded() * 4 > RES_SLOT_BYTES * 2) {
+            fprintf(stderr, "too many rows: %d MiB needs %d result rows, at most %" PRIu64 " fit\n", mib,
+                    jb.rows_padded(), RES_SLOT_BYTES * 2 / 4);
+            return 1;
+        }
         std::vector<float> x(jb.K);
         for (auto & v : x) v = refgen::gauss();
         refgen::quant_acts(jb, x);
@@ -407,7 +412,6 @@ int mode_bw(const Dev & d, int mib, int calls) {
         for (int r = 0; r < jb.rows_padded(); ++r) exp[r] = refgen::dot_cpu(jb, r);
         HwJob h = stage(d, jb, 0, 0, true, 0);
         h.res_base = RES_SLOT[0];
-        if ((uint64_t)jb.rows_padded() * 4 > RES_SLOT_BYTES * 2) { fprintf(stderr, "too many rows\n"); return 1; }
         for (int rep = 0; rep < 3; ++rep) {
             h.load = rep == 0;
             const Counters c = run_job(d, h);
@@ -445,10 +449,8 @@ int mode_bw(const Dev & d, int mib, int calls) {
             call.add(now_us() - t0);
             wall.add(c.wall_us);
             eng.add(c.total / CLK_HZ * 1e6);
-            if (i == 0) {
-                bad += check(d, jb, h, c, "slice", &exp);
-                print_counters(s.name, h, c);
-            }
+            bad += check(d, jb, h, c, "slice", &exp);
+            if (i == 0) print_counters(s.name, h, c);
         }
         printf("  %-8s %d calls: call median %.1f us p99 %.1f us | START..DONE median %.1f us | engine median %.1f us"
                " | host overhead median %.1f us\n",
