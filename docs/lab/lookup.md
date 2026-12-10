@@ -136,7 +136,10 @@ inputs, not K state copies.
 `agent_session.py` (driven by `sess.sh`, `holdS.sh`): the E_tool prompt (2216 tokens: system prompt, three tool
 schemas, a `read_file` result with the whole file), then a 6-turn tool-use session with `cache_prompt: true`. The
 tool results are canned and depend only on the tool name (`edit_file` → "OK", `run_shell` → a fixed pytest
-failure, `read_file` → the file), so a config's transcript is deterministic. Before the session, three cold
+failure, `read_file` → the file), so a config's transcript is deterministic. The script now also checks each call
+(strict JSON object with a name and arguments, closed by its tag), answers a malformed one with an error result, and
+records the outcome in a `call` column. The runs below predate that check; `agent.csv` keeps only an md5 of each
+turn's text, so the archive cannot show whether any call was malformed. Before the session, three cold
 prefill probes of the same 2216 tokens (`cache_prompt: false`, `n_predict 1`). Four configs, two repeats each,
 interleaved, one lock hold, idle box (`agent.csv`).
 

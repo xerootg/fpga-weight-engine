@@ -4,31 +4,60 @@
 # For tool-call outputs: is each <tool_call> JSON valid and identical to the dense one. For everything:
 # first divergence (from the CSV) and difflib similarity of the text.
 # SPDX-License-Identifier: GPL-3.0-only
-import csv, difflib, json, os, re, sys
+import csv, difflib, json, os, sys
 
 pre = sys.argv[1]
 dense = open(f"{pre}_gen_dense.txt").read()
 
 
+OPEN, CLOSE = "<tool_call>", "</tool_call>"
+
+
+def _not_json(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+DEC = json.JSONDecoder(parse_constant=_not_json)
+
+
+def _skip_ws(t, i):
+    while i < len(t) and t[i] in " \t\r\n":
+        i += 1
+    return i
+
+
 def calls(t):
-    # an opening tag without its closing tag (a generation cut off inside a call) or a stray closing tag is invalid
-    out, start = [], None
-    for m in re.finditer(r"<(/?)tool_call>", t):
-        if not m.group(1):
-            if start is not None:
-                out.append("INVALID")
-            start = m.end()
-        elif start is None:
+    # Each payload is decoded before its closing tag is looked for, so tags inside JSON strings are not delimiters.
+    # Invalid: a payload that is not strict JSON (NaN and infinities are rejected), one not followed by its closing
+    # tag (a generation cut off inside a call), and a closing tag without an opening one.
+    out, pos = [], 0
+    while True:
+        o, c = t.find(OPEN, pos), t.find(CLOSE, pos)
+        if o < 0 and c < 0:
+            return out
+        if c >= 0 and (o < 0 or c < o):
             out.append("INVALID")
-        else:
-            try:
-                out.append(json.loads(t[start:m.start()]))
-            except ValueError:
-                out.append("INVALID")
-            start = None
-    if start is not None:
+            pos = c + len(CLOSE)
+            continue
+        start = o + len(OPEN)
+        try:
+            obj, end = DEC.raw_decode(t, _skip_ws(t, start))
+            end = _skip_ws(t, end)
+            if t.startswith(CLOSE, end):
+                out.append(obj)
+                pos = end + len(CLOSE)
+                continue
+        except ValueError:
+            pass
         out.append("INVALID")
-    return out
+        # resume at the next tag; a closing tag that comes first belongs to this call
+        o, c = t.find(OPEN, start), t.find(CLOSE, start)
+        if c >= 0 and (o < 0 or c < o):
+            pos = c + len(CLOSE)
+        elif o >= 0:
+            pos = o
+        else:
+            return out
 
 
 def gen_file(cfg):
