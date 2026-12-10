@@ -306,15 +306,20 @@ code), and even then a sorted suffix array on NVMe costs ~log2(n) ≈ 30 random 
 
 Layers 11/31/51, last 256 tokens (192 to train, 64 to test), energy proxy h_i² of the SwiGLU output.
 
-| layer | budget | oracle (own top-k) | static hot set | nearest train token (exact cos) | SimHash-256 nearest |
-|---|---|---|---|---|---|
-| 11 | 30% | 0.95 | 0.42 | 0.38 | 0.36 |
-| 31 | 30% | 0.93 | 0.41 | 0.36 | 0.34 |
-| 51 | 30% | 0.96 | 0.68 | 0.57 | 0.55 |
+| layer | budget | oracle (own top-k) | static hot set | nearest train token (exact cos) | SimHash-256 nearest | best train token (hindsight) |
+|---|---|---|---|---|---|---|
+| 11 | 30% | 0.95 | 0.42 | 0.38 | 0.36 | 0.45 |
+| 31 | 30% | 0.93 | 0.41 | 0.36 | 0.34 | 0.42 |
+| 51 | 30% | 0.96 | 0.68 | 0.57 | 0.55 | 0.64 |
 
 - A token's FFN input is unlike every other token's: mean nearest-neighbour cosine 0.27 (layer 11), 0.50
-  (layer 31), 0.38 (layer 51). So any memo keyed on a hash of the input (reuse the active set of a similar earlier
-  token) is *worse than a fixed hot set*. **Negative.**
+  (layer 31), 0.38 (layer 51). Reusing the active set of the most similar earlier token loses to a fixed hot set:
+  with SimHash at every point, with exact cosine at 14 of the 15 (layer 31 at 5%: 0.106 against 0.105).
+- The last column is the ceiling for any memo that reuses one earlier token's active set, whatever its key: per
+  test token, the train token whose set captures the most energy, picked with hindsight. Across the 15 budget and
+  layer points (5–50%, `ffn_sig.csv`), it ranges from 0.044 below the hot set to 0.049 above it, and it stays far
+  below the oracle. A perfect key would buy a few points at small budgets; a real hash of the input does worse
+  than the hot set. **Negative.**
 - The oracle column is the interesting part: once h is computed, the top 30% of neurons carry 93–96% of the energy
   and the top 50% carry 98–99%. That supports *exact* down-projection column skipping (compute gate and up, then read
   only the ffn_down columns with large |h|). That needs no prediction and no hashing. It needs ffn_down stored
@@ -349,7 +354,8 @@ The 2 GB of FPGA DDR could hold a ~1.7 G-entry filter at 1% false positives, but
 - **Weight dedup** (`data/hashing/weight_dedup.txt`): lm_head Q5_K has 4,966,400 blocks and all of them are unique;
   of 19.9 M 32-byte chunks of the 4-bit plane, only one repeats. Quantized weights are noise-like, as the README says.
   **Negative, permanently.**
-- **Activation memoization across tokens:** ruled out by the cosine numbers in idea 3.
+- **Activation memoization across tokens:** ruled out in idea 3; even the best earlier token, picked with
+  hindsight, is within 0.05 of a fixed hot set.
 - **lm_head pruning** (output.weight, 874 MB as Q5_K, 6.5% of all bytes per token). The test used real final
   hidden states (256 positions) against the dequantized matrix. The targets exclude the 276 special tokens
   (ids ≥ 248,044), which are always read: on this prompt `<|im_end|>` is the raw argmax at every position, a quirk

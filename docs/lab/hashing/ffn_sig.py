@@ -5,7 +5,9 @@ x = FFN input (attn_post_norm), h = SwiGLU output (17,408 neurons). Energy proxy
 Predictors for the top-k neuron set of a test token:
   static : neurons ranked by mean h^2 over train tokens (one fixed hot set)
   nn-simhash-b : active set of the train token whose b-bit SimHash of x is nearest (Hamming)
-  nn-exact : active set of the train token with the highest cosine(x) (upper bound for any x-hash)
+  nn-exact : active set of the train token with the highest cosine(x) (what an ideal SimHash would find)
+  nn-best : the train token whose active set captures the most energy, chosen per test token with hindsight;
+            the ceiling for any memo that reuses one earlier token's active set, whatever its key
 Metric: energy of the test token's h captured by the predicted set of size k.
 GPL-3.0-only."""
 import sys, os, csv
@@ -34,6 +36,9 @@ for L in (11, 31, 51):
             sel = np.argsort(-E[tr][j])[:k]
             e = E[192 + i]; acc.append(e[sel].sum() / e.sum())
         o["nn_exact"] = float(np.mean(acc))
+        M = np.zeros((192, 17408), np.float32)
+        M[np.arange(192)[:, None], np.argsort(-E[tr], axis=1)[:, :k]] = 1
+        o["nn_best"] = float(((E[te] @ M.T) / E[te].sum(1, keepdims=True)).max(1).mean())
         for b in (16, 64, 256):
             R = rng.standard_normal((5120, b)).astype(np.float32)
             C = (X @ R) > 0
