@@ -287,7 +287,7 @@ It sources `create_project.tcl` as the proven `build-ddr4-2666/build.tcl` does, 
 `NUM_CLKS 3` on `axi_smc_1`, creates `fwe_0`, connects it, reassigns the addresses (GPIO 1 to 4 KiB, engine at
 0x6000), validates and saves the block design, prints the address map (`BUILDNOTE MAP` lines) and the engine's
 interface parameters. `validate` stops there; `full` (default) then runs implementation to bitstream with
-`-jobs` (2 by default) and writes `timing.rpt`, `util.rpt` and `util_hier.rpt`.
+`-jobs` (1 by default) and writes `timing.rpt`, `util.rpt` and `util_hier.rpt`.
 
 Notes:
 
@@ -296,8 +296,10 @@ Notes:
 - `reg0` is the default segment name IP Integrator gives an inferred AXI-Lite slave; the `BUILDNOTE LITE` lines
   print the final map so a renamed segment shows up in the log, and `validate_bd_design` fails on an overlap.
 - The glob takes `hw/rtl/` only; testbenches live in `hw/sim/` and never enter the build.
-- The build runs only under the box's RAM rules (flock, 27 GB cgroup, `-jobs 2`). The BASIC licence has no
-  incremental compile, so every build is a full run of about 40 minutes or more.
+- The build runs only under the box's RAM rules (flock, 27 GB cgroup, 1 job). With 2 jobs, the DDR4 and XDMA IP
+  syntheses can overlap, each with up to 7 processes of 2.4-4.6 GB; one build hit the 27 GB cap that way and was
+  OOM-killed after 4 minutes. With 1 job the build takes about 23 minutes. The BASIC licence has no incremental
+  compile, so every build is a full run.
 
 ## 7. Simulation before the build
 
@@ -427,6 +429,12 @@ use `BEATS_W / (BEATS_W + STALL_DDR + STALL_OUT)` for the streaming rate and `RD
 First full build (Vivado 2026.1, `hw/shell/build_fwe.tcl`, 2 jobs): timing met at 333 MHz on the first try,
 WNS +0.117 ns, WHS +0.010 ns. Utilization: 58,851 LUTs (27%), 94 block RAM tiles (20%), 34 DSPs (2%).
 MIG calibrated at DDR4-2666 with DQS gate tracking running. Loaded over JTAG with the hot-plug reload recipe.
+
+Rebuilt with the handshake-counted stray responses and the activation length checks (1 job): WNS +0.191 ns,
+WHS +0.010 ns. The engine grows by 9 LUTs and 35 registers (`fwe_0`: 19,144 LUTs, 14,648 registers); the total
+LUT count stays at 58,851. After reloading, H0, H1, H2 and both H4 rows gave the same results as the table below:
+the same job, row and mismatch counts, 7.66 GB/s and 0.719 beats per cycle on the 1 GiB stream, and call
+medians of 923.5 us (`ffn_up`) and 925.9 us (`ffn_down`).
 
 | test | result |
 |---|---|

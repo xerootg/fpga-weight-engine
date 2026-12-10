@@ -93,6 +93,8 @@ module tb_fwe_axi #(
   always @(posedge clk) begin
     cyc <= cyc + 1;
     if (rst) begin
+      // each process has its own RNG: seed this one too, or +SEED would not change the memory timing
+      process::self().srandom(seed + 1);
       m_axi_arready <= 0; m_axi_awready <= 0; m_axi_wready <= 0; m_axi_rvalid <= 0; m_axi_bvalid <= 0;
     end else begin
       // ---- read address

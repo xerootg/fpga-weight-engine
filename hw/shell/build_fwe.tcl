@@ -6,10 +6,11 @@
 #   vivado -mode batch -nojournal -source <repo>/hw/shell/build_fwe.tcl \
 #          -tclargs <fpga_sio checkout> <repo> [jobs] [full|validate]
 # validate: create the project, edit and validate the block design, print the address map, stop (no synthesis).
-# full:     the same, then synthesis, implementation and bitstream (about 20 GB of RAM with -jobs 2).
+# full:     the same, then synthesis, implementation and bitstream. The default 1 job stays under a 27 GB cap;
+#           with 2 the DDR4 and XDMA IP syntheses can run together (up to 7 processes each) and exceed it.
 set sio  [file normalize [lindex $argv 0]]
 set repo [file normalize [lindex $argv 1]]
-set jobs [expr {[llength $argv] > 2 ? [lindex $argv 2] : 2}]
+set jobs [expr {[llength $argv] > 2 ? [lindex $argv 2] : 1}]
 set mode [expr {[llength $argv] > 3 ? [lindex $argv 3] : "full"}]
 if {$mode ni {full validate}} { error "mode must be full or validate" }
 
