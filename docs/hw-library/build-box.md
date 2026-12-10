@@ -21,5 +21,8 @@ Source tags as in [README.md](README.md).
   time [measured: `~/fpga-build/fwe-b128/run.log`, 00:29:55–00:53:14 on 2026-12-10].
 - The decode profile puts 57.9% of decode time in CPU layers, which are memory-bound: 8.92 GB of weights per pass,
   127 ms floor at 70 GB/s, against 40.6–49.8 GB/s achieved [measured: STATUS.md 2026-12-10 07:50 UTC].
-- The host reset twice on 2026-12-10 during bulk XDMA C2H reads; see [board.md](board.md). After a reset the FPGA
-  needs its bitstream reloaded (`~/fwe-run/reload_and_test.sh <bit> <label> quick`).
+- The host panicked and rebooted twice on 2026-12-10 because a reader called `preadv` on an xdma device (a driver
+  bug; see [board.md](board.md)). The box is set to `panic_on_oops=1`, `kernel.panic=10`, so any kernel oops
+  reboots it within about 10 s. After a reboot, read `/var/lib/systemd/pstore/` for the crash log (the journal won't
+  have it), and reload the FPGA bitstream (`~/fwe-run/reload_and_test.sh <bit> <label> quick`)
+  [measured: `sysctl kernel.panic kernel.panic_on_oops`, 2026-12-10].

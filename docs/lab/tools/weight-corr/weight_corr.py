@@ -116,7 +116,7 @@ print("| role | type | tensors (layers) | K | rho_row | rho_col | H_raw | H_drow
 print("|---|---|---|---|---|---|---|---|---|---|---|")
 for role, qtype in PLAN:
     if role == "output":
-        names = ["output.weight"]
+        names = [n for n in ("output.weight",) if n in by_name and by_name[n].tensor_type.name == qtype]
     else:
         cands = [f"blk.{i}.{role}.weight" for i in range(n_layer)]
         cands = [n for n in cands if n in by_name and by_name[n].tensor_type.name == qtype]

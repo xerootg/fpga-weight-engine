@@ -17,9 +17,12 @@ The block design around the engine (from fpga_sio's `XCKU5P_SINGLE_QSFP_dma_ddr4
 ## Address map
 
 - DDR4: AXI 0x0000_0000–0x7FFF_FFFF (2 GiB) for both the XDMA and the engine [measured: `BUILDNOTE` address map].
-- Engine registers: 4 KiB at BAR0 + 0x6000; the map runs from ID at 0x000 to FREE_HI at 0x074
-  [measured: `host/fwe-test/fwe_test.cpp`].
-- Nothing is mapped above 2 GiB. Out-of-range XDMA reads were part of the first host reset; see [board.md](board.md).
+- Engine: an **8 KiB segment** at BAR0 + 0x6000–0x7FFF, matching the engine's 13-bit AXI-Lite address
+  [measured: `hw/shell/build_fwe.tcl`, `assign_bd_address -offset 0x00006000 -range 0x00002000`;
+  `hw/rtl/fwe_axi_top.sv` `s_axil_araddr[12:0]`]. The implemented registers occupy only 0x000 (ID) to 0x074
+  (FREE_HI) [measured: `host/fwe-test/fwe_test.cpp`]; the rest of the segment is reserved, not free for other IP.
+- Nothing is mapped above 2 GiB; keep XDMA transfers inside the DDR4 window. (The 2026-12-10 host resets were an
+  xdma driver bug triggered by `preadv`, not out-of-range reads; see [board.md](board.md).)
 
 ## Outstanding-transaction limits
 
@@ -31,6 +34,7 @@ The block design around the engine (from fpga_sio's `XCKU5P_SINGLE_QSFP_dma_ddr4
 | `fwe_axi_wrap` defaults | `BURST=64`, `RDEPTH=512`, `FDEPTH=512`, `WDEPTH=32` | [measured: `hw/rtl/fwe_axi_wrap.v`] |
 
 32 bursts × 64 beats = 2,048 beats may be in flight through the SmartConnect, so it is not the cap. The engine's own
-512-beat credit is the tightest limit upstream of the MIG, and the H4 counters show it stays full (`OUTST_MAX = 512`).
-At 70 cycles of unloaded latency, 134 beats in flight would be enough to cover it; see
-[mig-ddr4.md](mig-ddr4.md) for the efficiency analysis.
+512-beat credit is the tightest configured limit upstream of the MIG. The H4 counters show it reached 512 at least
+once (`OUTST_MAX` is a peak, not an average), so they do not show whether it stays full during the stream. At 70
+cycles of unloaded latency, 134 beats in flight would be enough; whether the credit is the bottleneck under load is
+open. See [mig-ddr4.md](mig-ddr4.md) for the efficiency analysis and the measurements that would settle it.

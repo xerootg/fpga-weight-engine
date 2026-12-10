@@ -30,13 +30,23 @@ project's main research direction. **M1 is not changed by anything here; this fi
 
 ### What makes them parallel on an FPGA
 
-- **Bitshift trellises (CPTC, QTIP, XOR-Trellis):** the state for value *n* is the 16-bit window of the code
-  bitstream at bit *nK* [datasheet: QTIP arXiv:2406.11235 §3.1; CPTC arXiv:2611.22019 §3.2]. Every value of a
-  256-bit beat can be decoded at once, each lane taking a fixed slice of the beat plus 16 − K bits carried over from
-  the previous beat. Tail-biting blocks also need the block's first 16 − K bits at the block's end.
-- **IQ*_KT:** each group of 8 (IQ2_KT) or 4 (IQ3_KT, IQ4_KT) weights has a seed, and weight *j* is
-  `seed · A^j mod 2^32` with A = 0xCBAC1FED [datasheet: ik_llama `convert.cu` `trellis_next_int`]. The serial chain
-  in the code becomes one multiply by a per-position constant, so all weights of a group decode in parallel.
+- **Bitshift trellises (CPTC, QTIP, XOR-Trellis):** a trellis with L-bit state, K bits per weight and V weights per
+  step advances K·V bits per step. The state for step *m* is the L-bit (here 16-bit) window of the code bitstream at
+  bit *m·K·V*, and each step emits V weights [datasheet: QTIP arXiv:2406.11235 §3.1; CPTC arXiv:2611.22019 §3.2].
+  - **Scalar decoders (V = 1):** CPTC, QTIP 1MAD and 3INST, XOR-Trellis. One weight per step; windows every K bits.
+  - **Vector decoder (V = 2):** QTIP HYB. Two weights per step; windows every 2K bits, so a beat holds half as many
+    decoder steps as weights [datasheet: QTIP §3.1.2; reference code builds transitions with `K * V`].
+  - Every step of a 256-bit beat can be decoded at once, each decoder taking a fixed slice of the beat plus L − K·V
+    bits carried over from the previous beat. Tail-biting blocks also need the block's first L − K·V bits at the
+    block's end.
+- **IQ*_KT:** each group of weights has its own seed, and weight *j* of the group is `seed · A^j mod 2^32` with
+  A = 0xCBAC1FED [datasheet: ik_llama `convert.cu` `trellis_next_int`].
+  - Group sizes in the current code: **IQ2_KT and IQ3_KT, 8 weights per seed** (one 16-bit `ql` seed plus 4096,
+    loop `j < 8`). **IQ4_KT, 4 weights per seed**, two seeds per 8 weights (15-bit index plus an offset of 4096 or
+    36,864, loop `j < 4`) [datasheet: `dequantize_group_iq2t`, `dequantize_block_iq3_kt`, `dequantize_block_iq4_kt`].
+    PR #113's "IQ3_KT: groups of 4, L=12" describes the earlier version.
+  - The serial chain in the code becomes one multiply by a per-position constant, so all weights of a group decode in
+    parallel without restarting the recurrence mid-group.
 
 ### Decode primitives
 
@@ -60,7 +70,7 @@ project's main research direction. **M1 is not changed by anything here; this fi
 | CPTC, K fixed per bitstream | 0 (constant-coefficient shift-add, low 16 bits only) | about 130 | 64 B | int8 |
 | **QTIP 1MAD** | 1 (16 × 26 part of the 16 × 32 LCG, b on the C port) | about 50: high-part partial product, byte sum | none | int11: needs 11 × 8 products, wider than M1's |
 | **QTIP 3INST** | 1 (LCG) | about 170: mask/XOR, an FP16 adder | none | FP16: needs an FP product path; bit-exactness means replicating FP16 rounding |
-| **QTIP HYB** | 0.5 (one 16 × 16 square per 2 weights) | about 10 | 0.25 RAMB18 (1 RAMB18 holds 512 × 36 = the 2 KiB table; dual-port, so 2 decoders share it, each giving 2 weights) | FP16 pairs, or an int8 table in our own variant [assumption: unknown quality effect] |
+| **QTIP HYB** | 0.5 (one 16 × 16 square per 2 weights) | about 10 | 0.5 RAMB18 per weight: one RAMB18 per 2-weight decoder, because a RAMB18 at 512 × 36 (simple dual-port) has only one read port; or one RAMB36 at 1K × 36 (true dual-port, two read ports) shared by 2 decoders [datasheet: UG573, block RAM port widths] | FP16 pairs, or an int8 table in our own variant [assumption: unknown quality effect] |
 | **XOR-Trellis** | 0 | about 9 (4 four-input parities plus a 6-input palette function per output bit; the paper counts about 14 XOR2 gates before the lookup) | none (fixed palette in logic) | int5: products narrower than int8 |
 | **IQ*_KT** | about 1 (17 × 26 part of the seed × constant product) | about 45: 17 × 6 high part, 6-bit field sum; +10 for the IQ3_KT sign | none | int8: the existing path as is |
 
@@ -75,7 +85,7 @@ A beat is 256 bits; lanes = weights per beat = 256 / bits per weight.
 | CPTC K=4 | 4 | 64 | 128 (7%) | 4 KiB | about 2–4k |
 | QTIP 1MAD K=2 / 4 | 2 / 4 | 128 / 64 | 128 / 64 | 0 | about 6.4k / 3.2k, plus wider products |
 | QTIP 3INST K=2 / 4 | 2 / 4 | 128 / 64 | 128 / 64, plus FP products | 0 | about 22k / 11k, plus FP products |
-| QTIP HYB K=2 / 4 | 2 / 4 | 128 / 64 (64 / 32 decoders) | 64 / 32 | 32 / 16 RAMB18 (7% / 3%) | about 1.3k / 0.6k, plus FP or int conversion |
+| QTIP HYB K=2 / 4 | 2 / 4 | 128 / 64 (64 / 32 decoders) | 64 / 32 | 64 / 32 RAMB18, or 32 / 16 RAMB36 (6.7% / 3.3% of 480 RAMB36) | about 1.3k / 0.6k, plus FP or int conversion |
 | XOR-Trellis | 2.25 (one E5M3 scale per 32 weights) | 113.8 | 0 | 0 | about 1k |
 | IQ2_KT | 2.125 | 120.5 | about 121 | 0 | about 5.4k |
 | IQ3_KT | 3.125 | 81.9 | about 82 | 0 | about 4.5k |

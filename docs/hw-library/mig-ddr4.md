@@ -48,7 +48,7 @@ The DDR4 controller in the `fwe` bitstream (inherited from fpga_sio's `XCKU5P_SI
 
 ## Measured read efficiency (engine, `fwe_test bw 1024 20`, 1 GiB sequential)
 
-| Bitstream | Burst | Beats/cycle | GB/s | `stall_ddr` (cycles) | `OUTST_MAX` | First-beat latency, idle | Source |
+| Bitstream | Burst | Beats/cycle | GB/s | `stall_ddr` (cycles) | `OUTST_MAX` (peak) | First-beat latency, idle | Source |
 |---|---|---|---|---|---|---|---|
 | `burst64-3e068db` | 64 | 0.719 | 7.66 | 13,136,773 | 512 | 70–78 cycles | [measured: `~/fwe-run/burst64-restore.log`, 2026-12-10] |
 | `burst128-1ec5e62` | 128 | 0.719 | 7.66 | 13,138,094 | 512 | 70–80 cycles | [measured: `~/fwe-run/burst128-1ec5e62.log`, 2026-12-10] |
@@ -69,12 +69,18 @@ The DDR4 controller in the `fwe` bitstream (inherited from fpga_sio's `XCKU5P_SI
 
 About 20 points of the 28% loss are not explained by the DRAM itself.
 
-### Little's law check
+### Is the engine's 512-beat credit the limit? Not yet known
 
-512 beats in flight at 0.719 beats/cycle means a loaded latency of about 712 cycles, against 70 unloaded. Covering 70
-cycles of latency plus one 64-beat burst needs about 134 beats in flight; the engine keeps 512. So the engine's
-credit limit is not what holds throughput down: the stream queues somewhere below the engine, which serves about
-0.72 beats/cycle [measured: H4 counters; the arithmetic is ours].
+- `OUTST_MAX` is a **peak**: `fwe_axi_top.sv` latches the largest `rd_inflight` seen
+  [measured: `hw/rtl/fwe_axi_top.sv`, `if (rd_inflight > c_outst)`]. A peak of 512 shows the credit window filled at
+  least once. It does not show that the window stays full, so it gives no mean loaded latency for Little's law.
+- What the arithmetic does give: covering 70 cycles of unloaded latency plus one 64-beat burst needs about 134 beats in
+  flight, well under 512 [assumption: holds only if loaded latency stays near the unloaded 70–80 cycles].
+- If the window really does stay full at 0.719 beats/cycle, the mean loaded latency is about 712 cycles and the
+  stream queues below the engine. If it doesn't, the engine itself (credit return, FIFO drain) could be the limit.
+- **To settle it** (each needs a rebuild): add an average-occupancy counter (sum of `rd_inflight` per cycle) or a
+  loaded-latency counter, or sweep `RDEPTH` (256, 512, 1024). Throughput that moves with `RDEPTH` points at the engine;
+  flat throughput with a full window points below it.
 
 ## Dead ends
 
@@ -83,10 +89,11 @@ credit limit is not what holds throughput down: the stream queues somewhere belo
   count, the SmartConnect transactions and the MIG AXI commands, and throughput stayed at 0.719 with `stall_ddr`
   within 0.01%. The loss is a rate limit, not a per-transaction cost [measured: `~/fwe-run/burst128-1ec5e62.log`,
   2026-12-10].
-- **Engine-versus-DMA contention test: abandoned.** The idea was to read DDR4 over XDMA C2H (through the
-  SmartConnect's other port) while the engine streams; a combined rate above 7.66 GB/s would prove the MIG has
-  headroom. The `dd` reader managed only about 1–2 GB/s, and bulk C2H reads reset the host twice (see
-  [board.md](board.md)). Not repeatable safely on this host.
+- **Engine-versus-DMA contention test: paused, not a dead end.** The idea is to read DDR4 over XDMA C2H (through
+  the SmartConnect's other port) while the engine streams; a combined rate above 7.66 GB/s would show the MIG has
+  headroom. The first attempt crashed the host twice, but the cause was the reader's `preadv` call hitting an xdma
+  driver bug, not the DMA traffic (see [board.md](board.md)). The `dd` reader (plain `read()`) ran safely but managed
+  only about 1–2 GB/s. Redo it with a `pread()` reader using large chunks.
 
 ## Peer result: Li et al., DATE 2025 (arXiv:2502.10659)
 
@@ -105,13 +112,16 @@ Two differences limit the comparison:
 - Their controller is the Zynq UltraScale+ PS hard DDR controller, a different design from the soft MIG.
 - Their 85% is end-to-end decode speed against the bandwidth-bound limit, not a raw stream benchmark.
 
-**Conclusion:** none of their techniques explains or closes our 72%; the gap is inside the MIG path. They do show that
-an UltraScale+ DDR4 system can stream at 85% or more.
+**Conclusion:** the techniques we could adopt are already in place or tested, so none of them closes our 72%. They do
+show that an UltraScale+ DDR4 system can stream at 85% or more. Where our loss sits, in the engine's credit loop or
+below it in the SmartConnect and MIG, is still open (see the credit section above).
 
 ## Open: where the 20 points go
 
-Candidates, all inside the MIG or at its AXI front end (each needs a rebuild):
+Candidates (each needs a rebuild):
 
+0. The engine itself: settle the credit question first (average-occupancy counter or `RDEPTH` sweep, above). Do this
+   before the MIG experiments below, which assume the loss is below the engine.
 1. The AXI front end's read path with `Ordering = Normal`: the controller may reorder, and the AXI shim restores
    order. Try `Ordering = Strict`.
 2. Controller command issue: whether the controller sustains one CAS per `ui_clk` when alternating two bank groups

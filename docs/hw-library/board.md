@@ -44,15 +44,25 @@ IBERT run on quads 224 and 227 with a loopback module.]
 - XDMA BARs: BAR0 32 KiB (user, AXI-Lite; engine at offset 0x6000), BAR2 64 KiB (XDMA config)
   [measured: xdma probe in the kernel log, 2026-12-10].
 - DDR4 is at AXI 0..2 GiB behind `/xdma_0/M_AXI` [measured: `BUILDNOTE` address map].
-- **Bulk XDMA C2H reads from user space reset the host twice on 2026-12-10** [measured: STATUS.md incident entries
-  of 2026-12-10 09:05 and 09:10 UTC]:
-  - 00:59:55: `dd` reads of 1 GiB from 1.5 GiB, the last ones past the end of DDR4. The host reset within a second.
-  - About 01:04: one 16 MiB `preadv` at 1.5 GiB, in range. The host reset.
-  - Both resets left no kernel log, and the FPGA came back with the factory design.
-  - Before that, 64 MiB `dd` reads at 1.5–1.75 GiB ran for about 16 s without trouble. `fwe_test`'s small result
-    reads, and its 1 GiB H2C staging, have never failed.
-  - Cause unknown; a serial console or BMC log is needed. **Do not run bulk C2H from user space on this host** until
-    it is understood.
+- **Never call `readv`, `preadv` or `preadv2` (including Python's `os.preadv`) on the xdma character devices: it
+  panics the kernel.** Use `read()`/`pread()` (as `dd` and `fwe_test` do), which take the driver's ordinary path.
+  - Mechanism: the vectored calls go through the driver's `read_iter` (aio) path, which returns `-EIOCBQUEUED` even
+    for a synchronous request. The kernel hits `BUG at fs/read_write.c:742` in `do_iter_readv_writev`. Then the
+    driver's completion worker (`engine_service_work` → `async_io_handler`) calls the request's `ki_complete`, which
+    is NULL for a synchronous request: a NULL-pointer oops at RIP 0x0. With `panic_on_oops=1` and `kernel.panic=10`
+    the box reboots 10 s later, and the FPGA comes back with the factory design
+    [measured: EFI pstore records in `/var/lib/systemd/pstore/179689320x` and `179689345x` on seattle-4,
+    2026-12-10; `~/dma_ip_drivers/XDMA/linux-kernel/xdma/cdev_sgdma.c` returns `-EIOCBQUEUED` at lines 509 and 583].
+  - This caused both host resets on 2026-12-10. In both the crashing process was `python3` (the bulk C2H reader) in
+    syscall 0x147 (`preadv2`): at 00:59:55 at offset 0x60000000 (1.5 GiB), and at about 01:04. Earlier notes blamed
+    `dd`, out-of-range reads and the hardware; all three were wrong [measured: pstore records above; STATUS.md
+    2026-12-10 09:50 UTC].
+  - Bulk C2H with `read()`/`pread()` is fine: 64 MiB `dd` reads at 1.5–1.75 GiB ran for about 16 s, and `fwe_test`
+    (small `pread` result reads, 1 GiB `pwrite` H2C staging) has never failed.
+- **Crash logs on this host:** a panic happens before the journal flushes, so `journalctl -k -b -1` shows nothing.
+  The kernel's last messages are saved to EFI variables (`efi_pstore`) and archived at the next boot by
+  `systemd-pstore` into `/var/lib/systemd/pstore/<id>/<n>/dmesg.txt` (root only). Read those first after any
+  unexpected reset [measured: seattle-4, 2026-12-10].
 - PCIe hot plug works on the FPGA slot. The JTAG reload recipe (rmmod xdma, program, `echo 1 > /sys/bus/pci/rescan`,
   insmod xdma) has worked every time, including after a host reset
   [measured: `~/fwe-run/reload_and_test.sh` runs, 2026-12-10].
