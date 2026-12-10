@@ -1,0 +1,108 @@
+# rep 1 unpinned 10.20 8.42 6.96
+# M=17408 N=5120 bytes=47.3 MB threads=8 maxrel_err=1.12e-04
+mode,K,ms_median,ms_min,ms_per_col,GBps
+decode_once,1,0.618,0.588,0.000,76.6
+decode_once,2,0.593,0.586,-0.025,79.8
+decode_once,4,0.820,0.813,0.067,57.8
+decode_once,8,1.473,1.466,0.122,32.1
+decode_once,16,3.147,3.075,0.169,15.0
+per_column,1,0.540,0.532,0.000,87.7
+per_column,2,0.943,0.922,0.404,50.2
+per_column,4,1.610,1.600,0.357,29.4
+per_column,8,3.165,3.061,0.375,15.0
+per_column,16,6.183,6.095,0.376,7.7
+once_vnni16,1,0.536,0.529,0.000,88.3
+once_vnni16,2,0.591,0.580,0.055,80.1
+once_vnni16,4,0.774,0.730,0.079,61.2
+once_vnni16,8,1.446,1.394,0.130,32.7
+once_vnni16,16,3.015,2.952,0.165,15.7
+# rep 1 pinned P-cores 10.20 8.42 6.96
+# M=17408 N=5120 bytes=47.3 MB threads=8 maxrel_err=1.12e-04
+mode,K,ms_median,ms_min,ms_per_col,GBps
+decode_once,1,0.519,0.502,0.000,91.3
+decode_once,2,0.591,0.582,0.072,80.2
+decode_once,4,0.820,0.813,0.100,57.8
+decode_once,8,1.470,1.456,0.136,32.2
+decode_once,16,3.205,3.113,0.179,14.8
+per_column,1,0.510,0.503,0.000,92.8
+per_column,2,0.870,0.863,0.359,54.5
+per_column,4,1.612,1.594,0.367,29.4
+per_column,8,3.150,3.061,0.377,15.0
+per_column,16,7.401,6.271,0.459,6.4
+once_vnni16,1,0.631,0.625,0.000,75.1
+once_vnni16,2,0.733,0.725,0.103,64.6
+once_vnni16,4,0.973,0.941,0.114,48.6
+once_vnni16,8,1.891,1.837,0.180,25.0
+once_vnni16,16,4.079,3.926,0.230,11.6
+# rep 1 ffn_down shape 5120 x 17408
+# M=5120 N=17408 bytes=47.3 MB threads=8 maxrel_err=7.56e-05
+mode,K,ms_median,ms_min,ms_per_col,GBps
+decode_once,1,0.582,0.522,0.000,81.3
+decode_once,2,0.687,0.634,0.105,68.9
+decode_once,4,0.859,0.802,0.092,55.1
+decode_once,8,1.528,1.502,0.135,31.0
+decode_once,16,3.071,2.983,0.166,15.4
+per_column,1,0.526,0.519,0.000,90.0
+per_column,2,0.956,0.934,0.429,49.5
+per_column,4,1.924,1.880,0.466,24.6
+per_column,8,3.927,3.802,0.486,12.1
+per_column,16,8.470,8.252,0.530,5.6
+once_vnni16,1,0.636,0.627,0.000,74.4
+once_vnni16,2,0.772,0.739,0.136,61.3
+once_vnni16,4,1.039,1.032,0.134,45.6
+once_vnni16,8,1.921,1.871,0.183,24.7
+once_vnni16,16,4.136,4.005,0.233,11.4
+# rep 2 unpinned 10.02 8.42 6.96
+# M=17408 N=5120 bytes=47.3 MB threads=8 maxrel_err=1.12e-04
+mode,K,ms_median,ms_min,ms_per_col,GBps
+decode_once,1,0.512,0.498,0.000,92.5
+decode_once,2,0.590,0.581,0.078,80.3
+decode_once,4,0.828,0.816,0.106,57.2
+decode_once,8,1.466,1.454,0.136,32.3
+decode_once,16,3.188,3.083,0.178,14.9
+per_column,1,0.563,0.554,0.000,84.1
+per_column,2,0.953,0.929,0.390,49.7
+per_column,4,1.875,1.823,0.437,25.3
+per_column,8,3.894,3.702,0.476,12.2
+per_column,16,8.501,8.130,0.529,5.6
+once_vnni16,1,0.649,0.638,0.000,73.0
+once_vnni16,2,0.748,0.742,0.100,63.3
+once_vnni16,4,0.979,0.972,0.110,48.3
+once_vnni16,8,2.012,1.892,0.195,23.5
+once_vnni16,16,4.053,3.932,0.227,11.7
+# rep 2 pinned P-cores 10.02 8.42 6.96
+# M=17408 N=5120 bytes=47.3 MB threads=8 maxrel_err=1.12e-04
+mode,K,ms_median,ms_min,ms_per_col,GBps
+decode_once,1,0.510,0.500,0.000,92.9
+decode_once,2,0.593,0.587,0.084,79.8
+decode_once,4,0.825,0.821,0.105,57.4
+decode_once,8,1.466,1.459,0.137,32.3
+decode_once,16,3.265,3.234,0.184,14.5
+per_column,1,0.532,0.523,0.000,89.1
+per_column,2,0.951,0.931,0.420,49.8
+per_column,4,1.865,1.821,0.444,25.4
+per_column,8,3.867,3.686,0.477,12.2
+per_column,16,8.219,7.976,0.513,5.8
+once_vnni16,1,0.661,0.653,0.000,71.6
+once_vnni16,2,0.774,0.766,0.113,61.2
+once_vnni16,4,1.001,0.994,0.113,47.3
+once_vnni16,8,1.916,1.902,0.179,24.7
+once_vnni16,16,4.064,4.050,0.227,11.6
+# rep 2 ffn_down shape 5120 x 17408
+# M=5120 N=17408 bytes=47.3 MB threads=8 maxrel_err=7.56e-05
+mode,K,ms_median,ms_min,ms_per_col,GBps
+decode_once,1,0.626,0.610,0.000,75.6
+decode_once,2,0.721,0.699,0.095,65.7
+decode_once,4,0.977,0.942,0.117,48.5
+decode_once,8,1.701,1.518,0.154,27.8
+decode_once,16,3.192,3.013,0.171,14.8
+per_column,1,0.526,0.518,0.000,89.9
+per_column,2,0.936,0.915,0.409,50.6
+per_column,4,1.893,1.842,0.456,25.0
+per_column,8,4.034,3.788,0.501,11.7
+per_column,16,8.190,7.957,0.511,5.8
+once_vnni16,1,0.654,0.630,0.000,72.3
+once_vnni16,2,0.770,0.761,0.116,61.5
+once_vnni16,4,1.039,1.029,0.128,45.6
+once_vnni16,8,1.957,1.877,0.186,24.2
+once_vnni16,16,4.341,4.196,0.246,10.9

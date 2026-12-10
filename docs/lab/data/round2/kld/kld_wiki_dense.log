@@ -1,0 +1,83 @@
+0.00.075.179 E ggml_cuda_init: failed to initialize CUDA: no CUDA-capable device is detected
+warning: no usable GPU found, --gpu-layers option will be ignored
+warning: one possible reason is that llama.cpp was compiled without GPU support
+warning: consult docs/build.md for compilation instructions
+0.00.712.571 W model has unused tensor blk.64.attn_norm.weight (size = 20480 bytes) -- ignoring
+0.00.712.578 W model has unused tensor blk.64.post_attention_norm.weight (size = 20480 bytes) -- ignoring
+0.00.712.583 W model has unused tensor blk.64.attn_q.weight (size = 51609600 bytes) -- ignoring
+0.00.712.585 W model has unused tensor blk.64.attn_k.weight (size = 5570560 bytes) -- ignoring
+0.00.712.587 W model has unused tensor blk.64.attn_v.weight (size = 5570560 bytes) -- ignoring
+0.00.712.614 W model has unused tensor blk.64.attn_output.weight (size = 25804800 bytes) -- ignoring
+0.00.712.616 W model has unused tensor blk.64.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.00.712.618 W model has unused tensor blk.64.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.00.712.620 W model has unused tensor blk.64.ffn_gate.weight (size = 73113600 bytes) -- ignoring
+0.00.712.622 W model has unused tensor blk.64.ffn_down.weight (size = 73113600 bytes) -- ignoring
+0.00.712.624 W model has unused tensor blk.64.ffn_up.weight (size = 73113600 bytes) -- ignoring
+0.00.712.627 W model has unused tensor blk.64.nextn.eh_proj.weight (size = 43008000 bytes) -- ignoring
+0.00.712.629 W model has unused tensor blk.64.nextn.enorm.weight (size = 20480 bytes) -- ignoring
+0.00.712.631 W model has unused tensor blk.64.nextn.hnorm.weight (size = 20480 bytes) -- ignoring
+0.00.712.637 W model has unused tensor blk.64.nextn.shared_head_norm.weight (size = 20480 bytes) -- ignoring
+0.01.621.542 I cmn          init: llama threadpool init, n_threads = 16
+0.01.974.356 I 
+0.01.974.457 I system_info: n_threads = 16 (n_threads_batch = 16) / 20 | CUDA : ARCHS = 860 | USE_GRAPHS = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.02.006.396 I kl_divergence: computing over 16 chunks, n_ctx=512, batch_size=512, n_seq=1
+0.31.879.694 I kl_divergence: 29.87 seconds per pass - ETA 7.95 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       4.2851 ±    0.6077      -0.00960 ±    0.01127       0.01473 ±    0.00253     3.596 ±  0.902 %    92.941 ±  1.607 %
+   2       6.1551 ±    0.7336       0.01437 ±    0.01041       0.02143 ±    0.00418     3.927 ±  0.567 %    92.549 ±  1.164 %
+   3       5.8580 ±    0.5572       0.00588 ±    0.00986       0.02870 ±    0.00360     5.558 ±  0.736 %    92.157 ±  0.973 %
+   4       5.8000 ±    0.4511       0.00237 ±    0.00800       0.02614 ±    0.00278     5.097 ±  0.605 %    92.255 ±  0.837 %
+   5       5.8167 ±    0.3925       0.00658 ±    0.00677       0.02429 ±    0.00229     4.834 ±  0.518 %    92.627 ±  0.732 %
+   6       6.0588 ±    0.3733       0.00838 ±    0.00610       0.02357 ±    0.00193     4.636 ±  0.452 %    92.418 ±  0.677 %
+   7       6.2141 ±    0.3525       0.01152 ±    0.00571       0.02403 ±    0.00171     4.543 ±  0.398 %    91.933 ±  0.645 %
+   8       6.6812 ±    0.3635       0.01169 ±    0.00516       0.02291 ±    0.00151     4.371 ±  0.363 %    92.255 ±  0.592 %
+   9       7.0655 ±    0.3663       0.01139 ±    0.00471       0.02163 ±    0.00134     4.194 ±  0.337 %    92.593 ±  0.547 %
+  10       7.4158 ±    0.3639       0.01000 ±    0.00433       0.02069 ±    0.00122     4.056 ±  0.314 %    92.588 ±  0.519 %
+  11       7.2994 ±    0.3380       0.01000 ±    0.00401       0.02003 ±    0.00111     3.961 ±  0.293 %    92.906 ±  0.485 %
+  12       7.3561 ±    0.3273       0.01045 ±    0.00387       0.02034 ±    0.00107     3.956 ±  0.274 %    93.105 ±  0.458 %
+  13       7.6968 ±    0.3335       0.01117 ±    0.00376       0.02023 ±    0.00100     3.881 ±  0.258 %    93.183 ±  0.438 %
+  14       7.3126 ±    0.3031       0.01143 ±    0.00361       0.02001 ±    0.00096     3.877 ±  0.242 %    93.361 ±  0.417 %
+  15       7.2771 ±    0.2910       0.01079 ±    0.00345       0.01954 ±    0.00090     3.823 ±  0.230 %    93.464 ±  0.400 %
+  16       7.4322 ±    0.2913       0.00792 ±    0.00342       0.01967 ±    0.00086     3.778 ±  0.219 %    93.358 ±  0.390 %
+
+====== Perplexity statistics ======
+Mean PPL(Q)                   :   7.432235 ±   0.291294
+Mean PPL(base)                :   7.373594 ±   0.289529
+Cor(ln(PPL(Q)), ln(PPL(base))):  99.62%
+Mean ln(PPL(Q)/PPL(base))     :   0.007921 ±   0.003419
+Mean PPL(Q)/PPL(base)         :   1.007953 ±   0.003446
+Mean PPL(Q)-PPL(base)         :   0.058641 ±   0.025367
+
+====== KL divergence statistics ======
+Mean    KLD:   0.019668 ±   0.000859
+Maximum KLD:   1.933914
+99.9%   KLD:   0.638810
+99.0%   KLD:   0.208007
+95.0%   KLD:   0.071306
+90.0%   KLD:   0.038943
+Median  KLD:   0.008438
+10.0%   KLD:   0.000292
+ 5.0%   KLD:   0.000064
+ 1.0%   KLD:   0.000004
+ 0.1%   KLD:  -0.000000
+Minimum KLD:  -0.000007
+
+====== Token probability statistics ======
+Mean    Δp: -0.245 ± 0.059 %
+Maximum Δp: 30.308%
+99.9%   Δp: 23.665%
+99.0%   Δp:  9.798%
+95.0%   Δp:  4.369%
+90.0%   Δp:  2.493%
+75.0%   Δp:  0.553%
+Median  Δp: -0.003%
+25.0%   Δp: -0.875%
+10.0%   Δp: -3.142%
+ 5.0%   Δp: -5.105%
+ 1.0%   Δp: -12.275%
+ 0.1%   Δp: -33.656%
+Minimum Δp: -66.029%
+RMS Δp    :  3.778 ± 0.219 %
+Same top p: 93.358 ± 0.390 %
+

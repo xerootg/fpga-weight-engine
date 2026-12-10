@@ -1,0 +1,1 @@
+{"prompt": "<|im_start|>user\nWrite a C header and source file for a small stack bytecode VM: an enum of 32 opcodes (PUSH, POP, DUP, SWAP, ADD, SUB, MUL, DIV and so on), a const char * table of their names, and a switch-based dispatch loop with one case per opcode, each with a one-line comment. Output only the code.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"}
