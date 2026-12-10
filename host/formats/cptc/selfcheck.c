@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Self-check on unit-variance Gaussian data: generate a table with Lloyd's iteration on the trellis, then
+ * measure MSE and effective bits Keff = -log4(MSE) (paper Eq. 1, exact for the Gaussian) on held-out seeds.
+ *   selfcheck -K 4 [-L 16] [-T 256] [-t train_blocks] [-r rounds] [-d damped] [-n snap_rounds]
+ *             [-e eval_blocks] [-s eval_seeds] [-v] */
+#include "cptc.h"
+#include "cptc_enc.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* arXiv:2611.22019 Table 2, CPTC row (L=16, T=256, Q=6, E2M5 table), K = 1..6. */
+static const double paper_keff[7] = {0, 0.950, 1.948, 2.943, 3.934, 4.913, 5.802};
+
+static float *gaussian_set(uint64_t seed, size_t n)
+{
+    cptc_rng r;
+    cptc_rng_seed(&r, seed);
+    float *x = malloc(n * sizeof *x);
+    if (!x) {
+        perror("malloc");
+        exit(1);
+    }
+    for (size_t i = 0; i < n; i++)
+        x[i] = (float)cptc_rng_normal(&r);
+    return x;
+}
+
+static double now(void)
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+/* Mean Keff over the evaluation seeds, and their spread. */
+static double evaluate(cptc_enc *e, const cptc_params *p, unsigned T, size_t nblk, unsigned nseeds, double *mse_out,
+                       double *spread)
+{
+    double ksum = 0, kmin = INFINITY, kmax = -INFINITY, msum = 0;
+    cptc_enc_set_params(e, p);
+    for (unsigned s = 0; s < nseeds; s++) {
+        float *x = gaussian_set(1 + s, nblk * T); /* evaluation seeds 1.. ; training uses 1000 + K */
+        double mse = cptc_encode_set(e, x, nblk, NULL, NULL) / ((double)nblk * T);
+        double k = -0.5 * log2(mse);
+        ksum += k;
+        msum += mse;
+        kmin = fmin(kmin, k);
+        kmax = fmax(kmax, k);
+        free(x);
+    }
+    *mse_out = msum / nseeds;
+    *spread = kmax - kmin;
+    return ksum / nseeds;
+}
+
+int main(int argc, char **argv)
+{
+    unsigned K = 4, L = 16, T = 256, rounds = 20, damped = 10, snap = 10, nseeds = 3, verbose = 0;
+    size_t ntrain = 1024, neval = 4096;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        unsigned long v = (i + 1 < argc) ? strtoul(argv[i + 1], NULL, 0) : 0;
+        if (!strcmp(a, "-v")) {
+            verbose = 1;
+            continue;
+        }
+        if (i + 1 >= argc || a[0] != '-' || strlen(a) != 2) {
+            fprintf(stderr, "usage: see the comment at the top of selfcheck.c\n");
+            return 2;
+        }
+        switch (a[1]) {
+        case 'K': K = (unsigned)v; break;
+        case 'L': L = (unsigned)v; break;
+        case 'T': T = (unsigned)v; break;
+        case 't': ntrain = v; break;
+        case 'r': rounds = (unsigned)v; break;
+        case 'd': damped = (unsigned)v; break;
+        case 'n': snap = (unsigned)v; break;
+        case 'e': neval = v; break;
+        case 's': nseeds = (unsigned)v; break;
+        default: fprintf(stderr, "unknown option %s\n", a); return 2;
+        }
+        i++;
+    }
+    cptc_params p = {0};
+    if (L < 7 || !cptc_coeffs(L, K, &p.a0, &p.a1)) {
+        fprintf(stderr, "need 7 <= L <= 16 and 1 <= K <= 6\n");
+        return 2;
+    }
+    cptc_enc *e = cptc_enc_new(L, K, T);
+    if (!e) {
+        fprintf(stderr, "cptc_enc_new failed\n");
+        return 1;
+    }
+    double t0 = now();
+    cptc_start_table(&p, K);
+    cptc_params start = p;
+
+    float *xt = gaussian_set(1000 + K, ntrain * T);
+    cptc_lloyd_opts o = {.rounds = rounds, .damped = damped, .snap = 0, .scale = 2.0f, .verbose = (int)verbose};
+    double tr_float = cptc_lloyd(e, &p, xt, ntrain, &o);
+    cptc_params flt = p;
+    o.rounds = snap;
+    o.damped = 0;
+    o.snap = 1;
+    double tr_e2m5 = snap ? cptc_lloyd(e, &p, xt, ntrain, &o) : NAN;
+    cptc_params e2m5 = p;
+    free(xt);
+    double t1 = now();
+
+    struct { const char *name; const cptc_params *p; double tr; } rows[3] = {
+        {"start (Eq. 2, rescaled)", &start, NAN}, {"Lloyd, float table", &flt, tr_float},
+        {"Lloyd, E2M5 table (scale 2)", &e2m5, tr_e2m5}};
+    printf("K=%u L=%u T=%u pair %04X,%04X: train %zu x %u samples (%u+%u float, %u E2M5 rounds), "
+           "eval %u seeds x %zu samples\n",
+           K, L, T, p.a0, p.a1, ntrain, T, rounds, damped, snap, nseeds, neval * T);
+    for (int r = 0; r < 3; r++) {
+        if (r == 2 && !snap)
+            continue;
+        double mse, spread, k = evaluate(e, rows[r].p, T, neval, nseeds, &mse, &spread);
+        printf("  %-28s eval MSE %.6f  Keff %.4f (seed spread %.4f)  train Keff %.4f", rows[r].name, mse, k, spread,
+               -0.5 * log2(rows[r].tr));
+        if (L == 16)
+            printf("  paper %.3f  diff %+.4f", paper_keff[K], k - paper_keff[K]);
+        printf("\n");
+    }
+    printf("  E2M5 table (stored value = 2 x entry), T_down[0..63]:");
+    for (unsigned j = 0; j < CPTC_HALF; j++)
+        printf("%s%02X", j % 16 ? " " : "\n    ", cptc_float_to_e2m5(e2m5.t[j] * 2.0f));
+    printf("\n  time: train %.0f s, total %.0f s\n", t1 - t0, now() - t0);
+    cptc_enc_free(e);
+    return 0;
+}
