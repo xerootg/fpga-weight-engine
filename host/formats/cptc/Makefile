@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # CPTC reference decoder/encoder (README.md).
-#   make test        unit tests, then a quick self-check at K = 2, 3, 4 (about a minute)
+#   make test        unit tests, then a quick, small-sample self-check at K = 2, 3, 4 (about a minute)
 #   make selfcheck   the README self-check run (tens of minutes per K; SELFCHECK_ARGS to change)
 BUILD ?= build
 CC ?= cc
 CFLAGS ?= -O3 -march=native
 CFLAGS += -std=c11 -Wall -Wextra
 LDLIBS += -lm
-QUICK_ARGS ?= -t 64 -r 4 -d 0 -n 2 -e 128 -s 1
+QUICK_ARGS ?= -t 64 -r 4 -d 0 -n 2 -e 512 -s 1
 SELFCHECK_ARGS ?= -t 2048 -r 20 -d 10 -n 10 -e 16384 -s 3
 
 LIB := cptc.c cptc_enc.c

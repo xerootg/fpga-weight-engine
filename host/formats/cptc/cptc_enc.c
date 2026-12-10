@@ -67,7 +67,8 @@ void cptc_enc_set_params(cptc_enc *e, const cptc_params *p)
     }
 }
 
-/* The recursion runs backward in time so that both inner loops are contiguous: with s_{t+1} =
+/* ASSUMPTION: float32 path metrics, ties to the lowest index.
+ * The recursion runs backward in time so that both inner loops are contiguous: with s_{t+1} =
  * (s_t >> K) | (n << (L-K)), the best continuation of s_t depends only on v = s_t >> K. */
 static inline void reduce(const float *D, float *M, uint8_t *bt, size_t nu, unsigned nn)
 {
@@ -173,7 +174,8 @@ double cptc_encode_block(cptc_enc *e, const float *x, uint8_t *buf, size_t bitof
     for (unsigned t = 0; t < T; t++)
         e->xr[t] = x[(t + h) % T];
     cptc_viterbi(e, e->xr, -1, st);
-    long pin = (long)(st[(T - h) % T] & lowmask); /* rotated position of value 0 */
+    /* ASSUMPTION: the seam is the block's first L-K bits, taken from the rotated path at value 0's position. */
+    long pin = (long)(st[(T - h) % T] & lowmask);
     cptc_viterbi(e, x, pin, st);
     double sse = 0;
     for (unsigned t = 0; t < T; t++) {
@@ -247,6 +249,7 @@ void cptc_start_table(cptc_params *p, unsigned K)
         full[i] = h[i] > 0 ? (phi(a) - phi(b)) / (G1 - G0) : (isinf(a) ? b : a);
         G0 = G1;
     }
+    /* ASSUMPTION: App. A.2's garbled "p (1 + 2/n)(1 - 4^-K)" is read as a square root. */
     double n = (double)L - K + 1, scale = sqrt((1 + 2 / n) * (1 - pow(4, -(double)K)));
     for (unsigned j = 0; j < CPTC_HALF; j++)
         p->t[j] = (float)(scale * 0.5 * (full[j] - full[CPTC_NIDX - 1 - j]));
@@ -258,7 +261,7 @@ float cptc_snap_e2m5(float v, float scale)
 }
 
 /* Mirrored cells j and 126-j hold +t and -t, so the pooled least-squares entry is (S_j - S_m) / (N_j + N_m).
- * The centre cell is its own mirror and pools to 0. */
+ * ASSUMPTION: the centre cell is its own mirror (T[63] = -T[63]) and is trained to 0. */
 static void lloyd_update(float *t, const double *sum, const double *cnt)
 {
     for (unsigned j = 0; j < CPTC_HALF - 1; j++) {
@@ -294,7 +297,7 @@ double cptc_lloyd(cptc_enc *e, cptc_params *p, const float *x, size_t nblk, cons
         memcpy(nt, p->t, sizeof nt);
         lloyd_update(nt, sum, cnt);
         for (unsigned j = 0; j < CPTC_HALF; j++) {
-            float v = r >= o->rounds ? 0.5f * (p->t[j] + nt[j]) : nt[j];
+            float v = r >= o->rounds ? 0.5f * (p->t[j] + nt[j]) : nt[j]; /* ASSUMPTION: damping 1/2 */
             p->t[j] = o->snap ? cptc_snap_e2m5(v, o->scale) : v;
         }
     }

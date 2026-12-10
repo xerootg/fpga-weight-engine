@@ -41,8 +41,8 @@ static inline float cptc_decode_value(const cptc_params *p, uint32_t q)
     return cptc_lookup(p->t, cptc_index(p, q & 0xffffu));
 }
 
-/* Stream bit k is bit (k % 8) of byte k / 8: a 32-byte beat read as a little-endian 256-bit integer holds
- * stream bit k at bit k % 256. Reads/writes n <= 32 bits starting at bit pos, LSB first. */
+/* ASSUMPTION: stream bit k is bit (k % 8) of byte k / 8, so a 32-byte beat read as a little-endian 256-bit
+ * integer holds stream bit k at bit k % 256. Reads/writes n <= 32 bits starting at bit pos, LSB first. */
 uint32_t cptc_get_bits(const uint8_t *buf, size_t pos, unsigned n);
 void cptc_put_bits(uint8_t *buf, size_t pos, unsigned n, uint32_t v);
 
@@ -61,9 +61,11 @@ typedef struct {
     uint64_t reg;  /* oldest pending bit at bit 0 */
 } cptc_lane;
 
-/* A lane started bitpos bits into a block (bitpos = 0 at the block start) needs as carry the c bits of the
- * block just before bitpos, c = cptc_lane_carry_bits(K, bitpos, &t0); t0 is the index within the block of
- * the first value it emits. For K | 16 and bitpos >= 16 this is c = 16 - K. */
+/* ASSUMPTION: blocks are contiguous and T*K is a multiple of 256, so blocks start on beat boundaries.
+ * ASSUMPTION: a lane emits value t when block bit tK + 15 arrives. A lane started bitpos bits into a block
+ * (bitpos = 0 at the block start) then needs as carry the c bits of the block just before bitpos,
+ * c = cptc_lane_carry_bits(K, bitpos, &t0); t0 is the index within the block of the first value it emits.
+ * At a beat boundary after the first, c = 16 - K if K divides 256, else 16 - K <= c <= 15. */
 unsigned cptc_lane_carry_bits(unsigned K, size_t bitpos, size_t *t0);
 void cptc_lane_init(cptc_lane *ln, const cptc_params *p, unsigned K, uint32_t carry, unsigned ncarry);
 /* Push n <= 32 stream bits; returns the number of values written to out. */
@@ -74,7 +76,8 @@ size_t cptc_lane_push_beat(cptc_lane *ln, const uint8_t beat[32], float *out);
  * ready for the next block. */
 size_t cptc_lane_finish_block(cptc_lane *ln, uint32_t head, float *out);
 
-/* E2M5: [sign:1][exp:2, bias 1][mantissa:5], subnormals, no infinities, magnitude 0x7F is NaN (paper §5.1). */
+/* E2M5 (paper §5.1): sign, 2 exponent bits (bias 1), 5 mantissa bits, subnormals, no infinities, all-ones
+ * magnitude is NaN. ASSUMPTION: field order [sign:1][exp:2][mantissa:5]. */
 float cptc_e2m5_to_float(uint8_t b);
 uint8_t cptc_float_to_e2m5(float v);  /* round to nearest, saturating at +-7.75 */
 

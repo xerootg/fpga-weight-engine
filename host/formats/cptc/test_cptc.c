@@ -286,6 +286,33 @@ static void test_viterbi_bruteforce(void)
     cptc_enc_free(e);
 }
 
+/* The two-pass seam choice against the exact tail-biting optimum (all 2^(L-K) seams) at L = 12, T = 256, the
+ * setting of QTIP's Table 2 (arXiv:2406.11235), which reports the two as nearly equal. */
+static void test_twopass_vs_exact(void)
+{
+    enum { T = 256, NBLK = 4 };
+    const unsigned L = 12, K = 4;
+    cptc_params p;
+    params_for(&p, L, K);
+    cptc_enc *e = cptc_enc_new(L, K, T);
+    cptc_enc_set_params(e, &p);
+    float x[T];
+    uint32_t st[T];
+    double two = 0, exact = 0;
+    for (int b = 0; b < NBLK; b++) {
+        gaussian(x, T);
+        double c2 = cptc_encode_block(e, x, NULL, 0, NULL, st);
+        double ce = cptc_viterbi_exact_tb(e, x, st);
+        CHECK(c2 >= ce - 1e-4, "two-pass %g below exact optimum %g", c2, ce);
+        two += c2;
+        exact += ce;
+    }
+    CHECK(two <= exact * 1.01, "two-pass MSE %g more than 1%% above exact %g", two / (NBLK * T), exact / (NBLK * T));
+    printf("  tail-biting L=%u K=%u: two-pass MSE %.6f, exact %.6f (%d blocks)\n", L, K, two / (NBLK * T),
+           exact / (NBLK * T), NBLK);
+    cptc_enc_free(e);
+}
+
 /* Encode Gaussian blocks at L = 16, decode with Algorithm 2 and with beat lanes, compare. */
 static void test_roundtrip(void)
 {
@@ -346,6 +373,7 @@ int main(void)
     test_tailbiting_windows();
     test_lanes();
     test_viterbi_bruteforce();
+    test_twopass_vs_exact();
     test_roundtrip();
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;

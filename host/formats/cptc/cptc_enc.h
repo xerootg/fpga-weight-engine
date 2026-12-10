@@ -51,7 +51,8 @@ typedef struct {
  * (measured in the encode pass that used it) in p, and that MSE. */
 double cptc_lloyd(cptc_enc *e, cptc_params *p, const float *x, size_t nblk, const cptc_lloyd_opts *o);
 
-/* Deterministic N(0,1) source: xoshiro256** seeded by splitmix64, Box-Muller. */
+/* Deterministic N(0,1) source. ASSUMPTION: xoshiro256** seeded by splitmix64 with Box-Muller, not the paper's
+ * Philox, so the samples differ from the paper's. */
 typedef struct { uint64_t s[4]; int have; double spare; } cptc_rng;
 void cptc_rng_seed(cptc_rng *r, uint64_t seed);
 uint64_t cptc_rng_u64(cptc_rng *r);
