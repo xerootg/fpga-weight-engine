@@ -2,9 +2,10 @@
 /* Self-check on unit-variance Gaussian data: generate a table with Lloyd's iteration on the trellis, then
  * measure MSE and effective bits Keff = -log4(MSE) (paper Eq. 1, exact for the Gaussian) on held-out seeds.
  *   selfcheck -K 4 [-L 16] [-T 256] [-k pair_column] [-t train_blocks] [-r rounds] [-d damped]
- *             [-n snap_rounds] [-e eval_blocks] [-s eval_seeds] [-i table_in] [-o table_out] [-v]
- * -k: Table 6 column (1..6, 0 = unified; default K). -i: start Lloyd from a float table written by -o instead of
- * Equation (2). */
+ *             [-n snap_rounds] [-c e2m5_scale] [-e eval_blocks] [-s eval_seeds] [-i table_in] [-o table_out]
+ *             [-q] [-v]
+ * -k: Table 6 column (1..6, 0 = unified; default K). -c: E2M5 storage scale (default 2). -i: start Lloyd from a
+ * float table written by -o instead of Equation (2). -q: evaluate the final table only. */
 #include "cptc.h"
 #include "cptc_enc.h"
 
@@ -64,13 +65,18 @@ static double evaluate(cptc_enc *e, const cptc_params *p, unsigned T, size_t nbl
 int main(int argc, char **argv)
 {
     unsigned K = 4, L = 16, T = 256, rounds = 20, damped = 10, snap = 10, nseeds = 3, verbose = 0, col = 99;
+    unsigned last_only = 0;
     size_t ntrain = 1024, neval = 4096;
+    float scale = 2.0f;
     const char *fin = NULL, *fout = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         unsigned long v = (i + 1 < argc) ? strtoul(argv[i + 1], NULL, 0) : 0;
-        if (!strcmp(a, "-v")) {
-            verbose = 1;
+        if (!strcmp(a, "-v") || !strcmp(a, "-q")) {
+            if (a[1] == 'v')
+                verbose = 1;
+            else
+                last_only = 1;
             continue;
         }
         if (i + 1 >= argc || a[0] != '-' || strlen(a) != 2) {
@@ -88,6 +94,7 @@ int main(int argc, char **argv)
         case 'e': neval = v; break;
         case 's': nseeds = (unsigned)v; break;
         case 'k': col = (unsigned)v; break;
+        case 'c': scale = strtof(argv[i + 1], NULL); break;
         case 'i': fin = argv[i + 1]; break;
         case 'o': fout = argv[i + 1]; break;
         default: fprintf(stderr, "unknown option %s\n", a); return 2;
@@ -120,7 +127,7 @@ int main(int argc, char **argv)
     cptc_params start = p;
 
     float *xt = gaussian_set(1000 + K, ntrain * T);
-    cptc_lloyd_opts o = {.rounds = rounds, .damped = damped, .snap = 0, .scale = 2.0f, .verbose = (int)verbose};
+    cptc_lloyd_opts o = {.rounds = rounds, .damped = damped, .snap = 0, .scale = scale, .verbose = (int)verbose};
     double tr_float = cptc_lloyd(e, &p, xt, ntrain, &o);
     cptc_params flt = p;
     if (fout) {
@@ -143,26 +150,29 @@ int main(int argc, char **argv)
     struct { const char *name; const cptc_params *p; double tr; } rows[3] = {
         {fin ? "start (table from -i)" : "start (Eq. 2, rescaled)", &start, NAN},
         {"Lloyd, float table", &flt, tr_float},
-        {"Lloyd, E2M5 table (scale 2)", &e2m5, tr_e2m5}};
+        {"Lloyd, E2M5 table", &e2m5, tr_e2m5}};
+    int nrows = snap ? 3 : 2, fail = 0;
     printf("K=%u L=%u T=%u pair %04X,%04X: train %zu x %u samples (%u+%u float, %u E2M5 rounds), "
            "eval %u seeds x %zu samples\n",
            K, L, T, p.a0, p.a1, ntrain, T, rounds, damped, snap, nseeds, neval * T);
-    for (int r = 0; r < 3; r++) {
-        if (r == 2 && !snap)
-            continue;
+    for (int r = last_only ? nrows - 1 : 0; r < nrows; r++) {
         double mse, spread, k = evaluate(e, rows[r].p, T, neval, nseeds, &mse, &spread);
         printf("  %-28s eval MSE %.6f  Keff %.4f (seed spread %.4f)  train Keff %.4f", rows[r].name, mse, k, spread,
                -0.5 * log2(rows[r].tr));
         if (L == 16 && (col == K || col == 0)) {
             double ref = col ? paper_keff[K] : paper_unified[K];
             printf("  paper %.3f  diff %+.4f", ref, k - ref);
+            if (k < ref - 0.02) {
+                printf("  FAIL: more than 0.02 bits below the paper");
+                fail = 1;
+            }
         }
         printf("\n");
     }
-    printf("  E2M5 table (stored value = 2 x entry), T_down[0..63]:");
+    printf("  E2M5 table (stored value = %g x entry), T_down[0..63]:", scale);
     for (unsigned j = 0; j < CPTC_HALF; j++)
-        printf("%s%02X", j % 16 ? " " : "\n    ", cptc_float_to_e2m5(e2m5.t[j] * 2.0f));
+        printf("%s%02X", j % 16 ? " " : "\n    ", cptc_float_to_e2m5(rows[nrows - 1].p->t[j] * scale));
     printf("\n  time: train %.0f s, total %.0f s\n", t1 - t0, now() - t0);
     cptc_enc_free(e);
-    return 0;
+    return fail;
 }

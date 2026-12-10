@@ -12,8 +12,8 @@ software only: nothing here touches the board. Source tags as in `docs/hw-librar
 | `selfcheck.c` | Gaussian self-check: trains a table, reports MSE and effective bits against the paper. |
 
 ```
-make test        # unit tests, then a quick self-check at K = 2, 3, 4 (about 30 s)
-make selfcheck   # the run behind the table below (about 40 CPU-minutes per K)
+make test        # unit tests, then a quick self-check at K = 2, 3, 4 (about a minute)
+make selfcheck   # the run behind the table below (about 45 CPU-minutes per K)
 ```
 
 ## Decoder
@@ -117,21 +117,61 @@ Table 2]. Other paper figures for the same setting: 1.95 / 2.94 / 3.93 in FP16 a
 
 Reading:
 
-- Every cell is within 0.002 bits of the paper. The paper's seed spread is about 0.0005 bits [datasheet: §4.1], so
-  the remaining 0.001 at K = 2 and 3 is real but small. [assumption: it comes from the shorter table generation
-  here (30 float rounds on 2^19 samples, against the paper's 50 on 2^22) and the missing final E2M5 neighbour
-  search; the K = 2 Lloyd run was still gaining about 0.0001 bits per two rounds when it stopped
-  [measured: `selfcheck -v` log]]
-- Snapping to E2M5 costs 0.0015 bits at K = 4 and nothing measurable at K = 2 [measured: table above]. Snapped Lloyd
-  rounds do not recover it: each update is smaller than half a grid step, so it snaps back to the same entry
-  [measured: the 10 snapped rounds all scored the same training MSE]. The paper's final pass moves single entries
-  to a neighbouring grid value while the error falls [datasheet: App. A.2]; that pass is not implemented here.
+- Every cell is within 0.002 bits of the paper. The paper's seed spread is about 0.0005 bits [datasheet: §4.1] and
+  its figures are rounded to 0.001, so the remaining 0.001 at K = 2 and 3 is probably real but small, and it is
+  not explained. One candidate is ruled out: the K = 2 Lloyd run was still gaining training score when it stopped,
+  but 40 more rounds (30 plain, 10 damped, then 10 snapped) raised the training score from 1.9462 to 1.9470 and left
+  the held-out score unchanged, 1.9472 before and after on seed 1 [measured: `selfcheck -K 2 -i <E2M5 table above>
+  -t 2048 -r 30 -d 10 -n 10 -e 16384 -s 1`]. [assumption: untested candidates are the paper's 8× larger training
+  set with held-out selection and its Philox samples]
+- Snapping to E2M5 costs 0.0015 bits at K = 4 and nothing measurable at K = 2 [measured: table above]. For
+  comparison, the paper's own E2M5 and FP16 tables differ by 0.001 bits at K = 4 in the Q = 7 rows of Table 2
+  (3.934 against 3.935) [datasheet: Table 2]. Three attempts to recover it here gave nothing
+  [measured: `selfcheck` runs on the K = 4 table above, 2026-12-10]:
+  - Snapped Lloyd rounds: each update is smaller than half a grid step and snaps back, so all 10 rounds scored the
+    same training MSE.
+  - The paper's final pass, moving single entries to a neighbouring grid value while the training error falls
+    [datasheet: App. A.2]: one pass on the 2^19 training samples made 7 moves and raised the training score by
+    0.0003 bits, but the held-out score went from 3.9324 to 3.9323 (3 seeds × 2^22). It was removed again.
+  - Scale 1.875 instead of 2, i.e. range ±4.13 instead of ±3.875: a float table re-trained from the snapped one
+    wants its outermost entry at −4.09, which scale 2 clips. Held-out score 3.9322 against 3.9324 at scale 2
+    (3 seeds × 2^22), so clipping is not the cost either.
 - The Equation (2) table alone already gets within 0.002 bits of the paper's generated tables at L = 16, consistent
   with the paper's remark that Lloyd matters most at small depth [datasheet: §3.3].
 
+**Depth sweep at K = 4.** This exercises the Table 6 pairs of the other depths and the decoder's L < 16 path
+(coefficients with 16 − L trailing zeros). [measured: `selfcheck -K 4 -L l -t 1024 -r 15 -d 5 -n 0 -e 4096 -s 1`,
+float tables, one seed of 2^20 samples, 2026-12-10; L = 16 from the table above]
+
+| L | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| Ours, Eq. (2) start table | 3.7452 | 3.7870 | 3.8383 | 3.8651 | 3.8874 | 3.9046 | 3.9163 | 3.9266 | 3.9338 |
+| Ours, after Lloyd | 3.7674 | 3.8046 | 3.8377 | 3.8650 | 3.8872 | 3.9042 | 3.9162 | 3.9262 | 3.9339 |
+| Paper, Table 11 | 3.77 | 3.81 | 3.84 | 3.86 (3.865 in App. D.3) | 3.89 | 3.90 | 3.92 | 3.93 | 3.93 |
+
+[datasheet: arXiv:2611.22019 Table 11, App. D.3] Every depth matches the paper's two-decimal figure except L = 9,
+which is 0.005 short. Lloyd helps only at L ≤ 9 with this budget, as the paper's §3.3 leads one to expect; at
+L ≥ 10 its eval score equals the start table's within noise (about ±0.001 at 2^20 samples).
+
 `make test` runs the same self-check on far fewer samples (2^14 training, 2^17 evaluation, one seed). Its Keff
 carries about ±0.003 bits of sampling noise (one standard deviation, sqrt(2/n)/(2 ln 2) for n = 2^17 roughly
-Gaussian errors), so use it as a smoke test only.
+Gaussian errors), and its 2^14 training samples overfit (training score up to 0.02 bits above held-out), so it is a
+smoke test: `selfcheck` exits non-zero if any L = 16 score is more than 0.02 bits below the paper's.
+
+**Generated tables** (E2M5 codes, stored value = 2 × entry, T↓[0..63]) from the self-check run above
+[measured: `make selfcheck`, 2026-12-10]:
+
+```
+K=2: FC F2 EB F1 EB EE E7 E6 E7 E4 E3 E2 E3 DD DB DD DB DB D6 D5 D3 D2 D2 D0 CE CC CC CD CB C6 C7 C5
+     C3 C2 C2 C0 BE BA BA BB B6 B3 B4 B0 AA AD A6 A4 A2 A0 9E 9B 9B 98 98 95 91 90 8B 89 89 86 82 00
+K=3: FE F9 F4 F2 ED ED EA E8 E8 E6 E4 E3 E3 E0 E1 DE DC DB D9 D8 D5 D4 D4 D1 D0 CE CD CC CB C9 C8 C6
+     C5 C4 C3 C1 C1 BD BC B8 B7 B5 B3 B2 AD AC A9 A6 A3 A4 9F 9D 9B 99 97 95 91 8F 8C 8B 88 85 82 00
+K=4: FE FA F6 F2 EF ED EB E9 E8 E6 E5 E4 E3 E1 E1 E0 DD DC DA D9 D7 D6 D4 D2 D1 D0 CE CD CC CA C9 C7
+     C6 C5 C4 C2 C1 C0 BD BB B9 B6 B4 B1 AF AD AB A7 A5 A3 A0 9F 9C 99 97 95 92 8F 8E 8A 88 85 83 00
+```
+
+Entries are not monotone in the rarely visited outer cells (e.g. K = 2, T↓[2..3]); Lloyd puts each entry at the
+mean of the samples the Viterbi assigns to its cell, and the decoder does not need an ordered table.
 
 ## Tests
 
