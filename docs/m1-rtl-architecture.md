@@ -161,7 +161,7 @@ low. The weight input is AXI4-Stream (`tdata`, `tvalid`, `tready`, `tlast`).
 
 | Module | Function | Ports (besides clk/rst) |
 |---|---|---|
-| `fwe_dot_top` | Wires the pipeline; holds job registers | `s_axis_w_*` (256b), activation write port, `m_axis_res_*` (32b), `cfg_nb[6:0]` (super-blocks per row, 1..64), `cfg_groups[15:0]` (row groups), `cfg_act_sel`, `start`, `busy`, `done`, `err_special` |
+| `fwe_dot_top` | Wires the pipeline; holds job registers | `s_axis_w_*` (256b), activation write port, `m_axis_res_*` (32b), `cfg_nb[7:0]` (super-blocks per row, 1..128), `cfg_groups[15:0]` (row groups), `cfg_act_sel`, `start`, `busy`, `done`, `err_special` |
 | `iq4xs_realign` | Beat-to-block gearbox, section 2.1 | in: `s_tdata[255:0]`, `s_tvalid`, `s_tready`, `s_tlast`; out: `hdr[63:0]`, `chunk[255:0]`, `cidx[1:0]`, `blk_last`, `valid`, `ready`, `err_align` (tlast not on a group boundary) |
 | `iq4xs_decode` | Nibble to int8 through the table (64 x 4-input LUT functions), scale bits to two signed `ls - 32`, fp16 `d` to fp32 bits. Element order for chunk `c`: byte `i` (0..15) low nibble is element `i` and high nibble element `16+i` of sub-block `2c`; bytes 16..31 do the same for sub-block `2c+1` | in: `hdr`, `chunk`, `cidx`, `valid`, `ready`; out: `w[64][7:0]`, `ls0[5:0]`, `ls1[5:0]` (signed), `d32[31:0]` (on `cidx == 0`), tags |
 | `act_buf` | Ping-pong activation buffer, section 2.2 | write: `wr_en`, `wr_buf`, `wr_addr[7:0]`, `wr_data[511:0]` (qs), `wd_en`, `wd_addr[5:0]`, `wd_data[31:0]` (scales); read: `rd_buf`, `rd_addr[7:0]` → `rd_qs[511:0]`, `rd_d[31:0]`, 2-cycle latency |
@@ -309,7 +309,7 @@ RTL is in `hw/rtl/`, benches and scripts in `hw/sim/`, the reference generator i
   (13). A first version with three functional stages synthesized to about 160 MHz.
 - **Job start is pipelined**: `start` latches the configuration and the word and beat counts are computed over
   three cycles (`busy` is high from the cycle after `start`; the input opens when the counts are loaded).
-  `cfg_nb` above 64 raises `err_align` and the job does not run.
+  `cfg_nb` of 0 or above 128 raises `err_align` and the job does not run.
 - **`lane_accum` has three stages** (scale products, their sum, accumulator), matching the budget in section 6;
   the accumulator add is the only loop.
 - **`iq4xs_realign` accepts a beat while at most 8 lanes are held**, so `s_axis_w_tready` depends on registers
@@ -339,7 +339,9 @@ the AVX2 kernel (0 mismatches in every run so far).
 | `k5120` | 5,120 | 17 (20) | same, 20 super-blocks per row |
 | `edge` | 512 | 14 (16) | activations all -127 then an all-zero super-block (`d8 = 0`); rows at the lane bound (scale -32 and +31, kvalue -127 and 113), `d = +0`, `d = -0`, smallest subnormal and largest finite fp16 `d`, random raw blocks |
 | `tiny` | 512 | 12 (12) | activations near 1e-36 and small fp16 `d`, so `D` and partial sums are subnormal |
-| `k16384` | 16,384 | 7 (8) | same, 64 super-blocks per row (the `cfg_nb` maximum) |
+| `k16384` | 16,384 | 7 (8) | same, 64 super-blocks per row |
+| `k17408` | 17,408 | 9 (12) | same, 68 super-blocks per row (`ffn_down` of the 27B target) |
+| `k32768` | 32,768 | 4 (4) | same, 128 super-blocks per row (the `cfg_nb` maximum) |
 | `rand` | 1,024 | 61 (64) | random raw blocks: every scale and nibble pattern, both signs of `d` |
 
 `host/refgen/fmagen.c` writes `fp32_fma` vectors checked against glibc `fmaf` (correctly rounded): all 5,832

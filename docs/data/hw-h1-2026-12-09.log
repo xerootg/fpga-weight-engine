@@ -1,0 +1,19 @@
+  k256 load      nb=  1 groups=    5 load=1 sel=0  W 4.30 GB/s  beats/cyc 0.403  stall_ddr 32 stall_out 0 rd_lat 90 outst 94 act 98 drain 133 total 356 cyc  wall 5.8 us
+  k256 resident  nb=  1 groups=    5 load=0 sel=0  W 4.60 GB/s  beats/cyc 0.431  stall_ddr 32 stall_out 0 rd_lat 78 outst 85 act 0 drain 133 total 338 cyc  wall 9.5 us
+  k4096 load     nb= 16 groups=    4 load=1 sel=1  W 6.84 GB/s  beats/cyc 0.642  stall_ddr 342 stall_out 0 rd_lat 242 outst 511 act 274 drain 132 total 1844 cyc  wall 9.3 us
+  k4096 resident nb= 16 groups=    4 load=0 sel=1  W 7.02 GB/s  beats/cyc 0.659  stall_ddr 485 stall_out 0 rd_lat 77 outst 512 act 0 drain 132 total 1792 cyc  wall 7.9 us
+  k5120 load     nb= 20 groups=    5 load=1 sel=0  W 6.80 GB/s  beats/cyc 0.638  stall_ddr 650 stall_out 0 rd_lat 288 outst 511 act 323 drain 133 total 2814 cyc  wall 12.0 us
+  k5120 resident nb= 20 groups=    5 load=0 sel=0  W 7.64 GB/s  beats/cyc 0.716  stall_ddr 576 stall_out 0 rd_lat 96 outst 512 act 0 drain 132 total 2514 cyc  wall 10.6 us
+  k16384 load    nb= 64 groups=    2 load=1 sel=1  W 6.43 GB/s  beats/cyc 0.603  stall_ddr 764 stall_out 0 rd_lat 597 outst 512 act 844 drain 130 total 3922 cyc  wall 19.3 us
+  k16384 resident nb= 64 groups=    2 load=0 sel=1  W 7.50 GB/s  beats/cyc 0.703  stall_ddr 840 stall_out 0 rd_lat 78 outst 512 act 0 drain 130 total 3234 cyc  wall 13.3 us
+  k17408 load    nb= 68 groups=    3 load=1 sel=0  W 6.81 GB/s  beats/cyc 0.638  stall_ddr 1297 stall_out 0 rd_lat 595 outst 512 act 887 drain 131 total 5791 cyc  wall 21.2 us
+  k17408 resident nb= 68 groups=    3 load=0 sel=0  W 7.52 GB/s  beats/cyc 0.705  stall_ddr 1370 stall_out 0 rd_lat 77 outst 512 act 0 drain 132 total 5057 cyc  wall 33.9 us
+  k32768 load    nb=128 groups=    1 load=1 sel=1  W 6.45 GB/s  beats/cyc 0.605  stall_ddr 696 stall_out 0 rd_lat 596 outst 512 act 1598 drain 130 total 4608 cyc  wall 17.1 us
+  k32768 resident nb=128 groups=    1 load=0 sel=1  W 7.50 GB/s  beats/cyc 0.703  stall_ddr 841 stall_out 0 rd_lat 77 outst 512 act 0 drain 131 total 3235 cyc  wall 13.2 us
+  edge load      nb=  2 groups=    4 load=1 sel=0  W 5.05 GB/s  beats/cyc 0.474  stall_ddr 46 stall_out 0 rd_lat 99 outst 153 act 109 drain 130 total 429 cyc  wall 4.0 us
+  edge resident  nb=  2 groups=    4 load=0 sel=0  W 5.51 GB/s  beats/cyc 0.517  stall_ddr 48 stall_out 0 rd_lat 77 outst 136 act 0 drain 131 total 402 cyc  wall 4.0 us
+  tiny load      nb=  2 groups=    3 load=1 sel=1  W 4.49 GB/s  beats/cyc 0.421  stall_ddr 36 stall_out 0 rd_lat 99 outst 119 act 108 drain 130 total 384 cyc  wall 9.2 us
+  tiny resident  nb=  2 groups=    3 load=0 sel=1  W 4.94 GB/s  beats/cyc 0.464  stall_ddr 38 stall_out 0 rd_lat 78 outst 102 act 0 drain 132 total 360 cyc  wall 8.5 us
+  rand load      nb=  4 groups=   16 load=1 sel=0  W 6.93 GB/s  beats/cyc 0.650  stall_ddr 457 stall_out 0 rd_lat 118 outst 511 act 134 drain 140 total 1827 cyc  wall 7.8 us
+  rand resident  nb=  4 groups=   16 load=0 sel=0  W 7.55 GB/s  beats/cyc 0.708  stall_ddr 368 stall_out 0 rd_lat 78 outst 512 act 0 drain 138 total 1682 cyc  wall 13.8 us
+H1 jobs=18 rows=344 mismatches=0 PASS

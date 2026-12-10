@@ -32,11 +32,11 @@ module fwe_dot_top #(
     // activation buffer write port
     input  logic         act_wr_en,
     input  logic         act_wr_buf,
-    input  logic [7:0]   act_wr_addr,
+    input  logic [8:0]   act_wr_addr,
     input  logic [511:0] act_wr_data,
     input  logic         act_wd_en,
     input  logic         act_wd_buf,
-    input  logic [5:0]   act_wd_addr,
+    input  logic [6:0]   act_wd_addr,
     input  logic [31:0]  act_wd_data,
     // results
     output logic [31:0]  m_axis_res_tdata,
@@ -44,14 +44,14 @@ module fwe_dot_top #(
     input  logic         m_axis_res_tready,
     output logic         m_axis_res_tlast,
     // job control
-    input  logic [6:0]   cfg_nb,       // super-blocks per row, 1..64 (above 64 raises err_align)
+    input  logic [7:0]   cfg_nb,       // super-blocks per row, 1..128 (0 or above 128 raises err_align)
     input  logic [15:0]  cfg_groups,   // row groups of R rows
     input  logic         cfg_act_sel,  // act_buf half to read
     input  logic         start,
     output logic         busy,
     output logic         done,
     output logic         err_special,  // sticky: NaN/Inf seen
-    output logic         err_align,    // sticky: tlast mismatch, block count not a multiple of 4, cfg_nb > 64
+    output logic         err_align,    // sticky: tlast mismatch, block count not a multiple of 4, cfg_nb 0 or > 128
     output logic         err_internal  // sticky: pipeline invariant violated (should never happen)
 );
   import fwe_pkg::*;
@@ -62,18 +62,18 @@ module fwe_dot_top #(
   localparam int CW = $clog2(FDEPTH + 2 * R + 1);
 
   // ---------------- job registers and counters ----------------
-  logic [6:0]   nb_q;
+  logic [7:0]   nb_q;
   logic [15:0]  groups_q;
   logic         sel_q;
   logic [31:0]  words_left, beats_left, rows_last, rows_pushed;
   logic [1:0]   c_cnt;
   logic [SW-1:0] slot_cnt;
-  logic [6:0]   j_cnt;
+  logic [7:0]   j_cnt;
   logic [CW-1:0] reserved; // result FIFO entries reserved and not yet popped
   logic         credit_ok;  // reserved + R <= FDEPTH, registered
   logic         run;        // counters loaded, stream open
   logic [2:0]   setup;      // job start pipeline: setup[i] is high i+1 cycles after start
-  logic [22:0]  gn_q;       // groups * nb
+  logic [23:0]  gn_q;       // groups * nb
   logic [31:0]  blocks_q;   // groups * R * nb
   logic         words_nz, beats_nz;
 
@@ -86,7 +86,7 @@ module fwe_dot_top #(
   logic [1:0]   ra_cidx;
   logic         ra_valid, ra_ready;
 
-  wire grp_start = (ra_cidx == 2'd0) && (slot_cnt == '0) && (j_cnt == 7'd0);
+  wire grp_start = (ra_cidx == 2'd0) && (slot_cnt == '0) && (j_cnt == 8'd0);
   assign ra_ready = run && words_nz && (!grp_start || credit_ok);
   wire ra_fire = ra_valid && ra_ready;
 
@@ -126,7 +126,7 @@ module fwe_dot_top #(
         j_cnt       <= '0;
       end
       if (setup[0]) begin
-        gn_q       <= 23'(groups_q) * 23'(nb_q);
+        gn_q       <= 24'(groups_q) * 24'(nb_q);
         rows_last  <= 32'(groups_q) * R - 1;
       end
       if (setup[1]) blocks_q <= 32'(gn_q) * R;
@@ -135,8 +135,8 @@ module fwe_dot_top #(
         beats_left <= (blocks_q << 2) + (blocks_q >> 2);  // blocks * 17 / 4, exact for a multiple of 4
         words_nz   <= (blocks_q != 0);
         beats_nz   <= (blocks_q != 0);
-        run        <= (blocks_q != 0) && (nb_q <= 7'd64);
-        err_align  <= (blocks_q[1:0] != 2'd0) || (nb_q > 7'd64);
+        run        <= (blocks_q != 0) && (nb_q <= 8'd128);
+        err_align  <= (blocks_q[1:0] != 2'd0) || (nb_q > 8'd128) || (blocks_q == 0);
       end else begin
         if (beat_fire) begin
           beats_left <= beats_left - 1;
@@ -150,7 +150,7 @@ module fwe_dot_top #(
           if (c_cnt == 2'd3) begin
             if (slot_cnt == SW'(R - 1)) begin
               slot_cnt <= '0;
-              j_cnt <= (j_cnt == nb_q - 7'd1) ? 7'd0 : j_cnt + 7'd1;
+              j_cnt <= (j_cnt == nb_q - 8'd1) ? 8'd0 : j_cnt + 8'd1;
             end else begin
               slot_cnt <= slot_cnt + 1'b1;
             end
@@ -179,12 +179,12 @@ module fwe_dot_top #(
     .clk(clk),
     .wr_en(act_wr_en), .wr_buf(act_wr_buf), .wr_addr(act_wr_addr), .wr_data(act_wr_data),
     .wd_en(act_wd_en), .wd_buf(act_wd_buf), .wd_addr(act_wd_addr), .wd_data(act_wd_data),
-    .rd_buf(sel_q), .rd_addr({j_cnt[5:0], ra_cidx}), .rd_daddr(j_cnt[5:0]),
+    .rd_buf(sel_q), .rd_addr({j_cnt[6:0], ra_cidx}), .rd_daddr(j_cnt[6:0]),
     .rd_qs(act_qs), .rd_d(act_d));
 
   // ---------------- decode ----------------
   localparam int TW = SW + 2;  // {slot, first_sb, last_sb}
-  wire [TW-1:0] tag0 = {slot_cnt, j_cnt == 7'd0, j_cnt == nb_q - 7'd1};
+  wire [TW-1:0] tag0 = {slot_cnt, j_cnt == 8'd0, j_cnt == nb_q - 8'd1};
 
   logic             dec_valid;
   logic [63:0][7:0] dec_w;
