@@ -8,7 +8,8 @@
 // last write response.
 // Sequence: ID/PARAMS/SCRATCH; every job with LOAD_ACT (halves alternate) and again without LOAD_ACT; two jobs
 // resident in the two halves at once; bad configurations (ERR_CFG, no AXI traffic); CLEAR; START while busy;
-// stray beats; RLAST errors; a dot-core error not leaking into the next job; results ending exactly at 2 GiB.
+// stray beats; RLAST errors; a dot-core error not leaking into the next job; SLVERR on activation reads, weight
+// reads and the last write response (ERR_AXI); results ending exactly at 2 GiB.
 // Every result row is compared bit for bit with ggml's AVX2 kernel output, and the bytes after the last row of a
 // partial beat must stay untouched.
 // Plusargs: +VEC=<dir> +SEED=<n> +LATMIN=<cycles> +LATMAX=<cycles> +RGAP=<%> +ARSTALL=<%> +AWSTALL=<%>
@@ -58,7 +59,8 @@ module tb_fwe_axi #(
   logic [255:0] mem [longint];   // key: byte address / 32
   typedef struct { longint addr; int len; longint due; } burst_t;
   burst_t arq[$], awq[$];
-  longint bq[$];
+  typedef struct { longint due; longint end_addr; } bresp_t;   // end_addr: byte address after the burst
+  bresp_t bq[$];
   longint cyc = 0;
   int     r_beat = 0, w_beat = 0;
   longint ar_count = 0, aw_count = 0, b_count = 0, r_count = 0, w_count = 0, partial_strb = 0;
@@ -67,6 +69,10 @@ module tb_fwe_axi #(
   // fault injection: one R beat or one B with nothing outstanding (what a DDR4 reset with traffic in flight
   // leaves behind), and RLAST inverted on the next R beat
   bit inj_r = 0, inj_b = 0, flip_rlast = 0, stray_r_out = 0, stray_b_out = 0;
+  // error responses: SLVERR on the first R beat read from [rresp_lo, rresp_hi), and on the write response of the
+  // burst that ends the current result region
+  bit inj_rresp = 0, inj_bresp = 0;
+  longint rresp_lo = 0, rresp_hi = 0;
 
   function automatic logic [255:0] mem_rd(input longint beat_addr);
     if (mem.exists(beat_addr)) return mem[beat_addr];
@@ -114,16 +120,24 @@ module tb_fwe_axi #(
         m_axi_rvalid <= 1;
         m_axi_rdata  <= {8{32'hdead_beef}};
         m_axi_rlast  <= 1;
+        m_axi_rresp  <= 2'b00;
         stray_r_out = 1;
         inj_r = 0;
       end else if (arq.size() > 0 && arq[0].due <= cyc && $urandom_range(99) >= rgap) begin
+        longint ra;
+        ra = arq[0].addr + 32 * r_beat;
         m_axi_rvalid <= 1;
-        m_axi_rdata  <= mem_rd(arq[0].addr / 32 + r_beat);
+        m_axi_rdata  <= mem_rd(ra / 32);
         m_axi_rlast  <= (r_beat == arq[0].len - 1) ^ flip_rlast;
         flip_rlast = 0;
+        if (inj_rresp && ra >= rresp_lo && ra < rresp_hi) begin
+          m_axi_rresp <= 2'b10;
+          inj_rresp = 0;
+        end else m_axi_rresp <= 2'b00;
       end else begin
         m_axi_rvalid <= 0;
         m_axi_rdata  <= 'x;
+        m_axi_rresp  <= 2'b00;
       end
       // ---- write address
       if (m_axi_awvalid && m_axi_awready) begin
@@ -155,9 +169,9 @@ module tb_fwe_axi #(
           w_count++;
           w_beat++;
           if (w_beat == awq[0].len) begin
+            bq.push_back('{cyc + $urandom_range(bdly, 1), awq[0].addr + 32 * awq[0].len});
             void'(awq.pop_front());
             w_beat = 0;
-            bq.push_back(cyc + $urandom_range(bdly, 1));
           end
         end
       end
@@ -166,16 +180,19 @@ module tb_fwe_axi #(
       if (m_axi_bvalid && m_axi_bready) begin
         if (stray_b_out) stray_b_out = 0;
         else begin
+          if (m_axi_bresp != 2'b00) inj_bresp = 0;
           void'(bq.pop_front());
           b_count++;
         end
       end
       if (inj_b && bq.size() == 0 && !stray_b_out) begin
         m_axi_bvalid <= 1;
+        m_axi_bresp  <= 2'b00;
         stray_b_out = 1;
         inj_b = 0;
       end else begin
-        m_axi_bvalid <= (bq.size() > 0) && (bq[0] <= cyc);
+        m_axi_bvalid <= (bq.size() > 0) && (bq[0].due <= cyc);
+        m_axi_bresp  <= (inj_bresp && bq.size() > 0 && bq[0].end_addr == res_hi) ? 2'b10 : 2'b00;
       end
     end
   end
@@ -558,6 +575,32 @@ module tb_fwe_axi #(
       axil_read(A_STATUS, st);
       if (st[7:1] != 0) fail($sformatf("CLEAR left STATUS %08x", st));
       run_job(j, 1, 1, "cleared");
+    end
+
+    // SLVERR on an activation read, a weight read and the job's last write response: each sets ERR_AXI, DONE still
+    // waits for the last write response (the memory model checks that), and the next START or an idle CLEAR clears
+    // it. The model still returns the right data, so the results are compared as usual.
+    begin
+      job_t j;
+      j = jobs[1];
+      rresp_lo = j.act_base;
+      rresp_hi = j.act_base + 32 * 8 * j.nb;
+      inj_rresp = 1;
+      run_job(j, 1, 0, "rresp-act", 6'b001000);
+      if (inj_rresp) fail("activation SLVERR not injected");
+      run_job(j, 0, 0, "after-rresp");
+      rresp_lo = j.w_base + 32 * (j.beats / 2);
+      rresp_hi = j.w_base + 32 * j.beats;
+      inj_rresp = 1;
+      run_job(j, 0, 0, "rresp-w", 6'b001000);
+      if (inj_rresp) fail("weight SLVERR not injected");
+      axil_write(A_CTRL, 32'h4);
+      axil_read(A_STATUS, st);
+      if (st[7:1] != 0) fail($sformatf("CLEAR left STATUS %08x", st));
+      inj_bresp = 1;
+      run_job(j, 0, 1, "bresp-last", 6'b001000);
+      if (inj_bresp) fail("final BRESP SLVERR not injected");
+      run_job(j, 0, 1, "after-bresp");
     end
 
     // Results at the top of the address space: 256 groups (an even count, 4 KiB of results) at RES_BASE
