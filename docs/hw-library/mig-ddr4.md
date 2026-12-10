@@ -88,6 +88,26 @@ credit limit is not what holds throughput down: the stream queues somewhere belo
   headroom. The `dd` reader managed only about 1–2 GB/s, and bulk C2H reads reset the host twice (see
   [board.md](board.md)). Not repeatable safely on this host.
 
+## Peer result: Li et al., DATE 2025 (arXiv:2502.10659)
+
+They reach 85% of theoretical bandwidth on a KV260 with 64-bit DDR4-2400 (19.2 GB/s) [datasheet: arXiv:2502.10659 §I,
+Table II]. What they did and how it maps to us:
+
+| Their technique | Where | Applies to us? |
+|---|---|---|
+| Weights, scales and zero-points interleaved into one sequential stream, so every transfer is a large consecutive burst and no small metadata fetches happen (Fig. 4A: 512-bit transactions; one scale transaction covers 2,048 weights) | [datasheet: arXiv:2502.10659 §IV-B] | **Already done.** IQ4_XS blocks carry `d` and the scales inside each 136-byte block, and each engine job is one consecutive address stream in 2 KiB bursts [measured: `hw/rtl/fwe_axi_rd.sv`]. |
+| Large bursts (an AXI DataMover per port) | [datasheet: arXiv:2502.10659 §VI-A, §VII-B] | **Tested, no effect here.** BURST=128 gave the same 0.719 as BURST=64 (dead end above). |
+| Four 128-bit HP ports at 300 MHz (4 × 4.8 GB/s) read in parallel and concatenated to 512 bits; commands split four ways | [datasheet: arXiv:2502.10659 §VI-A] | **Not directly.** The MIG has one AXI slave. A variant worth one build: two engine read streams with distinct AXI IDs, merged by the SmartConnect, would show whether the MIG's single-ID in-order read return is the limit [assumption: untested; nothing in the paper speaks to the MIG]. |
+| KV-cache scale/zero packs gathered in an on-chip FIFO and written back bus-aligned every 16 tokens | [datasheet: arXiv:2502.10659 §IV-B2] | Not relevant: the engine writes only small result blocks. |
+
+Two differences limit the comparison:
+
+- Their controller is the Zynq UltraScale+ PS hard DDR controller, a different design from the soft MIG.
+- Their 85% is end-to-end decode speed against the bandwidth-bound limit, not a raw stream benchmark.
+
+**Conclusion:** none of their techniques explains or closes our 72%; the gap is inside the MIG path. They do show that
+an UltraScale+ DDR4 system can stream at 85% or more.
+
 ## Open: where the 20 points go
 
 Candidates, all inside the MIG or at its AXI front end (each needs a rebuild):
@@ -98,3 +118,4 @@ Candidates, all inside the MIG or at its AXI front end (each needs a rebuild):
    (x16 parts have only 2) [assumption: unknown; PG150's efficiency figures would say].
 3. An ILA on the MIG native interface (`app_en`, `app_rdy`, `app_rd_data_valid`) would show whether the bubbles are
    at `app_rdy` (controller back-pressure) or in the read-data return.
+4. Two engine read streams with distinct AXI IDs (from Li et al.'s multi-port idea, above).
