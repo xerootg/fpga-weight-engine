@@ -4,8 +4,9 @@
 
 usage: compare.py REF_DIR TEST_DIR [prompt ...]
 For each prompt, REF_DIR/<prompt>.tsv and TEST_DIR/<prompt>.tsv are compared step by step (token, hash of all
-logits, top-k logits as hex floats), and the .last.f32 files byte for byte. Prints one line per prompt with the
-first divergence, if any; exits 1 if anything differs.
+logits, top-k logits as hex floats), and the .last.f32 files byte for byte when both exist (they are not kept in
+git; then last_logits_equal=n/a and the per-step hashes decide). Prints one line per prompt with the first
+divergence, if any; exits 1 if anything differs.
 """
 import os
 import sys
@@ -35,8 +36,9 @@ def main():
                 break
         if first is None and len(a) != len(b):
             first = f"length {len(a)} vs {len(b)}"
-        same_last = open(f"{ref}/{n}.last.f32", "rb").read() == open(f"{test}/{n}.last.f32", "rb").read()
-        ok = first is None and same_last
+        la, lb = f"{ref}/{n}.last.f32", f"{test}/{n}.last.f32"
+        same_last = open(la, "rb").read() == open(lb, "rb").read() if os.path.exists(la) and os.path.exists(lb) else "n/a"
+        ok = first is None and same_last is not False
         bad += not ok
         tokens_same = sum(1 for x, y in zip(a, b) if x[1] == y[1])
         print(f"{n}: {'IDENTICAL' if ok else 'DIFFERENT'} steps={len(a)}/{len(b)} tokens_equal={tokens_same} "
