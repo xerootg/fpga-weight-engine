@@ -23,9 +23,14 @@ def qblk(x, bits):
     return (np.clip(np.round(y / sc), -m - 1, m) * sc).reshape(x.shape)
 rows = []
 fracs = (0.01, 0.02, 0.05, 0.1)
+DMAX = 16
 for L in [int(x) for x in a.layers.split(",")]:
     K, V, Q = load(f"Kcur-{L}", (NKV, D)), load(f"Vcur-{L}", (NKV, D)), load(f"Qcur-{L}", (NH, D))
     nq = Q.shape[0]; qpos = N - nq + np.arange(nq)
+    # the stale query of the oldest position used is DMAX rows further back; a negative index would wrap silently
+    if not 1 <= a.nq <= nq - DMAX:
+        sys.exit(f"kv_stale: layer {L} has {nq} query rows; --nq must be 1..{nq - DMAX} "
+                 f"(stale queries reach {DMAX} rows back)")
     for kvh in range(NKV):
         Kh, Vh = np.ascontiguousarray(K[:, kvh]), np.ascontiguousarray(V[:, kvh])
         sc = np.abs(Kh).max(1, keepdims=True) / 7 + 1e-12
@@ -42,7 +47,7 @@ for L in [int(x) for x in a.layers.split(",")]:
                     sb = Kq[b][:nk] @ q / 16.0; wb = np.exp(sb - sb.max()); wb /= wb.sum()
                     e = np.linalg.norm(wb @ Vq[b][:nk] - o) / on
                     acc.setdefault((f"kv_q{b}_full", 0, 1.0), []).append((1.0, 1.0, e))
-                for d in (0, 1, 4, 16):
+                for d in (0, 1, 4, DMAX):
                     qs = Q[qi - d, h]; nks = nk - d
                     for strat in ("oracle", "k4"):
                         if strat == "oracle":

@@ -11,6 +11,7 @@ dense = open(f"{pre}_gen_dense.txt").read()
 
 
 OPEN, CLOSE = "<tool_call>", "</tool_call>"
+INVALID = object()
 
 
 def _not_json(name):
@@ -36,7 +37,7 @@ def calls(t):
         if o < 0 and c < 0:
             return out
         if c >= 0 and (o < 0 or c < o):
-            out.append("INVALID")
+            out.append(INVALID)
             pos = c + len(CLOSE)
             continue
         start = o + len(OPEN)
@@ -49,7 +50,7 @@ def calls(t):
                 continue
         except ValueError:
             pass
-        out.append("INVALID")
+        out.append(INVALID)
         # resume at the next tag; a closing tag that comes first belongs to this call
         o, c = t.find(OPEN, start), t.find(CLOSE, start)
         if c >= 0 and (o < 0 or c < o):
@@ -58,6 +59,11 @@ def calls(t):
             pos = o
         else:
             return out
+
+
+def canon(c):
+    # JSON text with sorted keys: 1, 1.0 and true compare equal as Python objects but are different arguments
+    return [None if x is INVALID else json.dumps(x, sort_keys=True) for x in c]
 
 
 def gen_file(cfg):
@@ -73,6 +79,6 @@ for cfg, div, n, same in rows:
     t = open(gen_file(cfg)).read()
     c = calls(t)
     sim = difflib.SequenceMatcher(None, dense, t).ratio()
-    valid = all(x != "INVALID" for x in c) if c else ""
-    ident = (c == dc) if dc else ""
+    valid = all(x is not INVALID for x in c) if c else ""
+    ident = (canon(c) == canon(dc)) if dc else ""
     print(f"{cfg},{div},{n},{sim:.3f},{len(c)},{valid},{ident}")
