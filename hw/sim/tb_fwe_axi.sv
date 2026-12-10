@@ -69,6 +69,7 @@ module tb_fwe_axi #(
   // fault injection: one R beat or one B with nothing outstanding (what a DDR4 reset with traffic in flight
   // leaves behind), and RLAST inverted on the next R beat
   bit inj_r = 0, inj_b = 0, flip_rlast = 0, stray_r_out = 0, stray_b_out = 0;
+  bit hold_ar = 0, hold_aw = 0;   // ARREADY / AWREADY held low
   // error responses: SLVERR on the first R beat read from [rresp_lo, rresp_hi), and on the write response of the
   // burst that ends the current result region
   bit inj_rresp = 0, inj_bresp = 0;
@@ -100,7 +101,7 @@ module tb_fwe_axi #(
         arq.push_back('{longint'(m_axi_araddr), int'(m_axi_arlen) + 1, cyc + $urandom_range(lat_max, lat_min)});
         ar_count++;
       end
-      m_axi_arready <= ($urandom_range(99) >= arstall);
+      m_axi_arready <= !hold_ar && ($urandom_range(99) >= arstall);
       // ---- read data
       if (m_axi_rvalid && !m_axi_rready) fail("RREADY low while RVALID high");
       if (m_axi_rvalid && m_axi_rready) begin
@@ -146,7 +147,7 @@ module tb_fwe_axi #(
         awq.push_back('{longint'(m_axi_awaddr), int'(m_axi_awlen) + 1, 0});
         aw_count++;
       end
-      m_axi_awready <= ($urandom_range(99) >= awstall);
+      m_axi_awready <= !hold_aw && ($urandom_range(99) >= awstall);
       // ---- write data
       if (m_axi_wvalid && m_axi_wready) begin
         longint a;
@@ -396,7 +397,7 @@ module tb_fwe_axi #(
   // A configuration the engine must refuse: DONE and ERR_CFG at once, no AXI traffic.
   task automatic bad_cfg(input job_t jb, input string what, input logic [31:0] w_base, input logic [31:0] w_len,
                          input logic [31:0] nb, input logic [31:0] groups, input logic [31:0] act_base,
-                         input logic [31:0] res_base, input bit load);
+                         input logic [31:0] res_base, input bit load, input int act_nb = -1);
     logic [31:0] st;
     longint ar0, aw0;
     ar0 = ar_count;
@@ -406,7 +407,7 @@ module tb_fwe_axi #(
     axil_write(A_NB, nb);
     axil_write(A_GROUPS, groups);
     axil_write(A_ACT_BASE, act_base);
-    axil_write(A_ACT_NB, 32'(jb.nb));
+    axil_write(A_ACT_NB, 32'(act_nb < 0 ? jb.nb : act_nb));
     axil_write(A_RES_BASE, res_base);
     axil_write(A_JOB_SEQ, 32'(seq));
     axil_write(A_CTRL, load ? 32'h3 : 32'h1);
@@ -473,6 +474,10 @@ module tb_fwe_axi #(
     if (v != 0) fail("unmapped register not zero");
     axil_read(A_STATUS, v);
     if (v[1:0] != 0) fail($sformatf("STATUS after reset %08x", v));
+    // a resident job needs its half loaded with at least NB blocks; nothing is loaded after reset
+    axil_write(A_ACT_SEL, 32'd0);
+    bad_cfg(jobs[1], "resident half not loaded since reset", jobs[1].w_base, jobs[1].beats * 32, jobs[1].nb,
+            jobs[1].groups, jobs[1].act_base, jobs[1].res_base, 0);
 
     // every job with LOAD_ACT, then again from the resident activation
     foreach (jobs[i]) begin
@@ -491,6 +496,9 @@ module tb_fwe_axi #(
       longint wl;
       j = jobs[1];
       wl = j.beats * 32;
+      if (j.nb < 2 || j.nb >= 128) fail($sformatf("vector job 1 needs 2 <= nb < 128 (nb %0d)", j.nb));
+      // half 0 then holds j.nb blocks, so the resident cases below are refused for their own reason only
+      run_job(j, 1, 0, "prime");
       bad_cfg(j, "W_LEN + 544", j.w_base, wl + 544, j.nb, j.groups, j.act_base, j.res_base, 1);
       bad_cfg(j, "W_BASE not 4 KiB aligned", j.w_base + 32, wl, j.nb, j.groups, j.act_base, j.res_base, 1);
       bad_cfg(j, "NB = 0", j.w_base, wl, 0, j.groups, j.act_base, j.res_base, 1);
@@ -508,6 +516,9 @@ module tb_fwe_axi #(
       // (j.act_base may sit further into its page than the result region reaches).
       bad_cfg(j, "result overlaps the activation", j.w_base, wl, j.nb, j.groups, j.act_base[31:0] & ~32'hfff,
               j.act_base[31:0] & ~32'hfff, 1);
+      bad_cfg(j, "ACT_NB below NB with LOAD_ACT", j.w_base, wl, j.nb, j.groups, j.act_base, j.res_base, 1, j.nb - 1);
+      bad_cfg(j, "NB above the resident activation", j.w_base, j.groups * (j.nb + 1) * 544, j.nb + 1, j.groups,
+              j.act_base, j.res_base, 0);
     end
     axil_write(A_CTRL, 32'h4);
     axil_read(A_STATUS, st);
@@ -547,6 +558,43 @@ module tb_fwe_axi #(
     axil_read(A_STATUS, st);
     if (st[7:1] != 0) fail($sformatf("CLEAR left STATUS %08x", st));
     run_job(jobs[2], 0, 0, "cleared");
+    // A stray R while the job's first AR waits for ARREADY, and a stray B while its first AW waits for AWREADY:
+    // neither may be taken for the job's own response.
+    begin
+      longint n0;
+      hold_ar = 1;
+      repeat (5) @(posedge clk);
+      n0 = ar_count;
+      fork
+        run_job(jobs[2], 1, 0, "stray-r-ar", 6'b100000);
+        begin
+          wait (m_axi_arvalid);
+          repeat (5) @(posedge clk);
+          inj_r = 1;
+          wait (!inj_r && !stray_r_out);
+          repeat (5) @(posedge clk);
+          if (!m_axi_arvalid || ar_count != n0) fail("first AR not held during the stray R");
+          hold_ar = 0;
+        end
+      join
+      axil_write(A_CTRL, 32'h4);
+      hold_aw = 1;
+      repeat (5) @(posedge clk);
+      n0 = aw_count;
+      fork
+        run_job(jobs[2], 0, 0, "stray-b-aw", 6'b100000);
+        begin
+          wait (m_axi_awvalid);
+          repeat (5) @(posedge clk);
+          inj_b = 1;
+          wait (!inj_b && !stray_b_out);
+          repeat (5) @(posedge clk);
+          if (!m_axi_awvalid || aw_count != n0) fail("first AW not held during the stray B");
+          hold_aw = 0;
+        end
+      join
+      axil_write(A_CTRL, 32'h4);
+    end
     // RLAST on the wrong beat: ERR_INTERNAL, data still in order
     flip_rlast = 1;
     run_job(jobs[3], 1, 1, "rlast", 6'b000100);

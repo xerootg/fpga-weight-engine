@@ -67,7 +67,7 @@ module fwe_axi_wr #(
   logic [31:0] base_q;
   logic [31:0] pushed, aw_beats, w_sent;   // beats
   logic [3:0]  w_in_burst;
-  logic [15:0] b_out;                      // AWs issued whose B has not returned
+  logic [15:0] b_out;                      // AWs accepted whose B has not returned
   wire  [31:0] unissued = pushed - aw_beats;
   wire         aw_all = last_pushed && (unissued == 0);
   wire         aw_issue = !awvalid && ((unissued >= 32'd16) || (last_pushed && unissued != 0));
@@ -144,8 +144,10 @@ module fwe_axi_wr #(
         end
         done <= aw_all && !awvalid && (w_sent == aw_beats) && (b_out == 0) && !aw_issue && !w_fire;
       end
-      // a B with nothing outstanding (left over from a reset) must not wrap the count and hang the next job
-      b_out <= b_out + (aw_issue ? 16'd1 : 16'd0) - ((bvalid && b_out != 0) ? 16'd1 : 16'd0);
+      // A B with nothing outstanding (left over from a reset) must not wrap the count and hang the next job.
+      // Counted from the AW handshake: a B while the first AW still waits for AWREADY is stray, and must not
+      // stand in for the real response.
+      b_out <= b_out + (aw_fire ? 16'd1 : 16'd0) - ((bvalid && b_out != 0) ? 16'd1 : 16'd0);
     end
   end
 

@@ -183,7 +183,7 @@ registers are ignored; unmapped offsets read 0 with `OKAY` (no `SLVERR`, so a st
 | 0x01C | `GROUPS` | RW | row groups of 4 (`cfg_groups`), 1..65535 |
 | 0x020 | `ACT_SEL` | RW | bit0: `act_buf` half used by the job and written by `LOAD_ACT` |
 | 0x024 | `ACT_BASE` | RW | activation byte address, 32-byte aligned |
-| 0x028 | `ACT_NB` | RW | super-blocks to copy (normally `NB`) |
+| 0x028 | `ACT_NB` | RW | super-blocks to copy with `LOAD_ACT`, at least `NB` (normally `NB`) |
 | 0x02C | `RES_BASE` | RW | result byte address, 4 KiB aligned |
 | 0x030 | `JOB_SEQ` | RW | host tag, echoed in `STATUS` |
 | 0x034 | `SCRATCH` | RW | no effect; for AXI-Lite timing tests |
@@ -226,12 +226,19 @@ Defences in the RTL against what a reset can leave behind:
 - An R beat that arrives while no read is outstanding is dropped (not pushed into the read FIFO) and an R beat
   or B response with nothing outstanding sets the sticky `ERR_STRAY` (STATUS bit 7). `START` does not clear it;
   `CLEAR` does. A stray B no longer wraps the writer's response count (which would hang the next job).
+  Outstanding reads and writes are counted from the `AR` / `AW` handshake, not from when the address is
+  presented: a stray beat that arrives while the job's first address still waits for `ARREADY` / `AWREADY` is
+  dropped too, instead of being taken as the job's data or as its write response (which would let `DONE` rise
+  before the real `BRESP`).
 - `RLAST` is checked against the length of each issued burst (a 32-entry queue of `ARLEN`, which also caps the
   reads in flight at 32 bursts); a mismatch sets `ERR_INTERNAL`.
 - The AXI-Lite slave's ready signals are low while the engine is in reset, so a register access during the
   DDR4 reset waits instead of being accepted and lost (which would stall the BAR0 access for good).
 - `CHK3` also refuses (`ERR_CFG`) a result region that overlaps the job's weight region or, with `LOAD_ACT`,
   its activation region: the writer runs while weight reads are still issued and AR and AW are not ordered.
+- The dot core reads `NB` activation super-blocks, so `CHK3` refuses a job whose activation does not cover them:
+  `ACT_NB < NB` with `LOAD_ACT`, or, without it, more than the selected half last loaded (nothing after reset). A
+  partial or missing load would otherwise run on stale or uninitialized blocks without an error.
 
 The host's `DONE` poll waits for `DONE`, `BUSY` low **and** the job's own sequence number in STATUS[31:16]: the
 previous job's `DONE` stays set until `START` is processed, and `axi_smc_1` may deliver the STATUS read before
@@ -387,9 +394,12 @@ Results go back into this document (section 10) as they are measured.
 ### 10.1 Simulation (XSIM 2026.1, 4 GiB cap)
 
 `hw/sim/run_all.sh` runs the existing benches and then `tb_fwe_axi` three times. Every run passes bit-exact
-against the AVX2 kernel: 9 refgen jobs (including K = 17408, 68 super-blocks, and K = 32768, 128 super-blocks) with
-`LOAD_ACT` and again from the resident activation, two activations resident in the two halves, ten refused
-configurations (`ERR_CFG` with no AXI traffic), `CLEAR`, and `START` while busy; 23 jobs, 424 rows per run.
+against the AVX2 kernel, 39 jobs and 1,696 rows per run: 9 refgen jobs (including K = 17408, 68 super-blocks, and
+K = 32768, 128 super-blocks) with `LOAD_ACT` and again from the resident activation, two activations resident in the
+two halves, a 1,024-row job at the top of DDR4, 16 refused configurations (`ERR_CFG` with no AXI traffic), `CLEAR`,
+`START` while busy, and the error paths, each followed by a clean job: stray R and B beats (also while the job's
+first AR or AW is held), a wrong `RLAST`, `SLVERR` on the activation, the weights and the last write response
+(`ERR_AXI`), and a NaN activation scale (`ERR_SPECIAL`).
 
 | Profile | Burst | Weight beats per cycle, streaming | Note |
 |---|---|---|---|
@@ -398,7 +408,8 @@ configurations (`ERR_CFG` with no AXI traffic), `CLEAR`, and `START` while busy;
 | latency 30..60, no gaps, no stalls | 64 | **1.000** | `STALL_DDR = STALL_OUT = 0` |
 
 Also passed with 16- and 128-beat bursts. Four deliberate RTL faults were each caught: ignoring the 4 KiB rule,
-`DONE` before the last `BRESP`, swapped activation halves, and a full `WSTRB` on a partial last beat.
+`DONE` before the last `BRESP`, swapped activation halves, and a full `WSTRB` on a partial last beat. The RTL before
+the handshake-counted responses and the activation length check fails the five cases added with them.
 
 `CYC_W` includes the wait behind the activation copy when `LOAD_ACT` is set (the weight reads queue behind 553
 activation beats for K = 17408), so per-job `BEATS_W / CYC_W` is lower than the streaming rate; the host should

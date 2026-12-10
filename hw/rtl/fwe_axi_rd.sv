@@ -36,7 +36,7 @@ module fwe_axi_rd #(
     input  logic        pop,         // the FIFO head was consumed
     output logic        ar_fire,     // an AR was accepted this cycle
     output logic        ar_first,    // ... and it is the first AR of its command
-    output logic [15:0] inflight     // beats requested and not yet arrived
+    output logic [15:0] inflight     // beats of accepted ARs not yet arrived
 );
 
   localparam int CW = $clog2(DEPTH + 129) + 1;
@@ -72,7 +72,8 @@ module fwe_axi_rd #(
 
   wire issue = active && len_ok && !arvalid && !lq_full && ((used + CW'(len_q)) <= CW'(DEPTH));
   assign accept = rbeat && inflight_nz;
-  wire [15:0] inflight_next = inflight + (issue ? 16'(len_q) : 16'd0) - (accept ? 16'd1 : 16'd0);
+  // counted from the AR handshake, not from issue: an R beat while the first AR still waits for ARREADY is stray
+  wire [15:0] inflight_next = inflight + (ar_fire ? 16'(arlen) + 16'd1 : 16'd0) - (accept ? 16'd1 : 16'd0);
 
   always_ff @(posedge clk) begin
     if (issue) lq_mem[lq_wp[QW-1:0]] <= len_q - 8'd1;

@@ -102,6 +102,7 @@ module fwe_axi_top #(
   logic [7:0]  j_nb, j_act_nb;
   logic [15:0] j_groups;
   logic        j_sel, j_load;
+  logic [7:0]  h_nb [2];       // super-blocks last loaded into each activation half (0: none since reset)
   logic [23:0] j_gn;           // groups * nb
   logic [34:0] j_wlen_exp;     // groups * 4 * nb * 136
   logic [32:0] j_w_end, j_res_end, j_act_end;   // region ends (exclusive), bytes
@@ -216,6 +217,8 @@ module fwe_axi_top #(
       d_done_seen <= 1'b0;
       d_arm <= '0;
       d_armed <= 1'b0;
+      h_nb[0] <= '0;
+      h_nb[1] <= '0;
     end else begin
       d_start <= 1'b0;
       wr_start <= 1'b0;
@@ -302,16 +305,20 @@ module fwe_axi_top #(
                // the result region must not overlap the weights it is computed from (the writer runs while
                // weight reads are still issued, with no ordering between AR and AW)
                && !((j_res_end > 33'(j_w_base)) && (j_w_end > 33'(j_res_base)));
+          // the dot core reads NB activation blocks: the copy, or the resident half, must cover all of them
           if (j_load)
-            ok = ok && (j_act_base[4:0] == 5'd0) && (j_act_nb != 0) && (j_act_nb <= 8'(NB_MAX))
+            ok = ok && (j_act_base[4:0] == 5'd0) && (j_act_nb >= j_nb) && (j_act_nb <= 8'(NB_MAX))
                     && (j_act_end <= 33'h0_8000_0000)
                     && !((j_res_end > 33'(j_act_base)) && (j_act_end > 33'(j_res_base)));
+          else
+            ok = ok && (h_nb[j_sel] >= j_nb);
           if (!ok) begin
             e_cfg <= 1'b1;
             st_done <= 1'b1;
             done_seq <= j_seq[15:0];
             st <= S_IDLE;
           end else begin
+            if (j_load) h_nb[j_sel] <= j_act_nb;
             rd_q <= j_load ? 2'd0 : 2'd1;
             wr_start <= 1'b1;
             a_cnt <= '0;
