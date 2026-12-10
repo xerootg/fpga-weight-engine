@@ -1,0 +1,41 @@
+fatal: detected dubious ownership in repository at '/home/xero/m1s5/llama-hook'
+To add an exception for this directory, call:
+
+	git config --global --add safe.directory /home/xero/m1s5/llama-hook
+fatal: detected dubious ownership in repository at '/home/xero/m1s5/llama-hook'
+To add an exception for this directory, call:
+
+	git config --global --add safe.directory /home/xero/m1s5/llama-hook
+poll_mode 1; llama-hook  clean=0
+warmup depth     0  n_gen 32  5.035 +- 0.000 t/s  samples ['5.035']
+warmup depth  8192  n_gen 32  4.930 +- 0.000 t/s  samples ['4.930']
+B1 depth     0  n_gen 64  4.992 +- 0.069 t/s  samples ['5.027', '5.090', '4.986', '4.935', '4.924']
+B1 depth  8192  n_gen 64  4.700 +- 0.126 t/s  samples ['4.922', '4.677', '4.649', '4.625', '4.628']
+F1 depth     0  n_gen 64  4.788 +- 0.027 t/s  samples ['4.827', '4.783', '4.775', '4.755', '4.801']
+F1 depth  8192  n_gen 64  4.764 +- 0.149 t/s  samples ['5.028', '4.728', '4.671', '4.710', '4.684']
+H1 depth     0  n_gen 64  4.714 +- 0.042 t/s  samples ['4.760', '4.690', '4.723', '4.743', '4.653']
+H1 depth  8192  n_gen 64  4.705 +- 0.126 t/s  samples ['4.928', '4.654', '4.653', '4.627', '4.662']
+F2 depth     0  n_gen 64  4.792 +- 0.019 t/s  samples ['4.812', '4.788', '4.802', '4.796', '4.761']
+F2 depth  8192  n_gen 64  4.764 +- 0.143 t/s  samples ['5.019', '4.721', '4.701', '4.696', '4.683']
+H2 depth     0  n_gen 64  4.695 +- 0.021 t/s  samples ['4.678', '4.668', '4.697', '4.713', '4.718']
+H2 depth  8192  n_gen 64  4.693 +- 0.140 t/s  samples ['4.939', '4.601', '4.664', '4.638', '4.622']
+B2 depth     0  n_gen 64  4.700 +- 0.031 t/s  samples ['4.753', '4.687', '4.698', '4.671', '4.692']
+B2 depth  8192  n_gen 64  4.688 +- 0.148 t/s  samples ['4.950', '4.640', '4.595', '4.643', '4.612']
+H3 depth     0  n_gen 64  4.738 +- 0.015 t/s  samples ['4.748', '4.723', '4.759', '4.725', '4.737']
+H3 depth  8192  n_gen 64  4.698 +- 0.135 t/s  samples ['4.939', '4.655', '4.631', '4.639', '4.623']
+B3 depth     0  n_gen 64  4.715 +- 0.017 t/s  samples ['4.742', '4.700', '4.717', '4.713', '4.703']
+B3 depth  8192  n_gen 64  4.678 +- 0.122 t/s  samples ['4.896', '4.626', '4.625', '4.617', '4.625']
+F3 depth     0  n_gen 64  4.804 +- 0.024 t/s  samples ['4.833', '4.814', '4.814', '4.774', '4.785']
+F3 depth  8192  n_gen 64  4.778 +- 0.148 t/s  samples ['5.039', '4.741', '4.702', '4.678', '4.729']
+fwe_hook summary: 118 weights, 469.6 MiB of DDR4 used, upload 469.3 MiB in 0.21 s, decode calls per weight (= tokens) 642
+  ffn_gate  36   23112 0.0848  23112 |    26.8    25.8   525.6   571.3    54.3   625.7 |   644.9     3.9   4.66   99.1%
+  ffn_up    40   25680 0.0949   5778 |     7.3     6.1   587.7   613.4    19.6   633.0 |   631.5     4.5   3.65   86.9%
+  ffn_down  42   26964 0.0844  26964 |    31.1    29.3   524.3   590.2    39.0   629.2 |   643.1     4.0   4.01   99.0%
+fwe_hook summary: 118 weights, 469.6 MiB of DDR4 used, upload 469.3 MiB in 0.22 s, decode calls per weight (= tokens) 642
+  ffn_gate  36   23112 0.0848  23112 |    28.6    27.7   525.6   572.8    54.2   627.1 |   644.3     5.1   5.54   98.9%
+  ffn_up    40   25680 0.0949   5778 |     7.3     6.3   587.7   613.2    19.4   632.6 |   630.8     4.8   3.80   86.7%
+  ffn_down  42   26964 0.0844  26964 |    32.4    30.7   524.3   590.2    39.0   629.1 |   642.6     5.1   4.75   98.8%
+fwe_hook summary: 118 weights, 469.6 MiB of DDR4 used, upload 469.3 MiB in 0.23 s, decode calls per weight (= tokens) 642
+  ffn_gate  36   23112 0.0848  23112 |    29.3    28.4   525.6   574.0    57.4   631.5 |   646.5     5.5   5.84   98.8%
+  ffn_up    40   25680 0.0949   5778 |     7.4     6.4   587.7   613.4    19.2   632.6 |   630.9     4.9   3.84   86.0%
+  ffn_down  42   26964 0.0844  26964 |    32.3    30.6   524.3   588.9    40.7   629.7 |   641.7     5.0   4.66   98.8%
