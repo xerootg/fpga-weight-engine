@@ -25,7 +25,7 @@ test: all
 	$(BUILD)/test_cptc
 	printf 'nan %.0s' $$(seq 64) > $(BUILD)/nan_table.txt; \
 	$(BUILD)/selfcheck -K 4 -i $(BUILD)/nan_table.txt >/dev/null 2>&1; [ $$? -ne 0 ] || { echo "selfcheck accepted a NaN table"; exit 1; }; \
-	for a in "-s 0" "-e 0" "-t 0" "-T 0" "-c 0" "-c nan" "-c inf"; do \
+	for a in "-s 0" "-e 0" "-t 0" "-T 0" "-c 0" "-c nan" "-c inf" "-t 18014398509481985" "-e 18014398509481985"; do \
 	  $(BUILD)/selfcheck -K 4 $$a >/dev/null 2>&1; [ $$? -eq 2 ] || { echo "selfcheck accepted $$a"; exit 1; }; \
 	done; echo "selfcheck rejects zero counts, bad scales and non-finite tables: ok"
 	for k in 2 3 4; do $(BUILD)/selfcheck -K $$k $(QUICK_ARGS) || exit 1; done

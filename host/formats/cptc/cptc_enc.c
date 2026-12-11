@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,6 +24,13 @@ cptc_enc *cptc_enc_new(unsigned L, unsigned K, unsigned T)
 {
     if (L < 1 || L > CPTC_LMAX || K < 1 || K > 6 || K > L || T < 2 || (size_t)T * K < CPTC_LMAX)
         return NULL;
+    /* Buffer sizes below are products of T and the state counts; refuse a T that would wrap them (a 32-bit size_t
+     * wraps T * nu at T = 2^17 for L = 16, K = 1) or whose block bit count T * K does not fit the bit-offset type. */
+    {
+        size_t ns_chk = (size_t)1 << L, nu_chk = ns_chk >> K;
+        if (T > SIZE_MAX / nu_chk || T > SIZE_MAX / sizeof(uint32_t) || (uint64_t)T * K > UINT32_MAX)
+            return NULL;
+    }
     cptc_enc *e = calloc(1, sizeof *e);
     if (!e)
         return NULL;

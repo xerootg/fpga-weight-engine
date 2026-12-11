@@ -10,6 +10,7 @@
 #include "cptc_enc.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,6 +118,11 @@ int main(int argc, char **argv)
     }
     /* A zero or non-finite scale makes the snapped table NaN; Lloyd would then keep the unsnapped float table while
      * the report labels it E2M5. */
+    /* Sample counts are ntrain * T and neval * T floats; refuse counts whose byte size would wrap size_t. */
+    if (ntrain > SIZE_MAX / sizeof(float) / T || neval > SIZE_MAX / sizeof(float) / T) {
+        fprintf(stderr, "-t %zu or -e %zu times -T %u overflows the sample buffer size\n", ntrain, neval, T);
+        return 2;
+    }
     if (!(scale > 0.0f) || !isfinite(scale)) {
         fprintf(stderr, "need a finite -c scale > 0 (got %g)\n", (double)scale);
         return 2;
