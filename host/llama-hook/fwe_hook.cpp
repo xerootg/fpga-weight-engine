@@ -196,6 +196,7 @@ struct State {
     uint64_t upload_ns = 0, upload_bytes = 0, verify_rows = 0, verify_bad = 0;
     uint64_t fp_checks = 0, fp_ns = 0, fp_reloads = 0, graphs = 0;
     std::vector<TraceRow> trace;
+    bool trace_started = false;  // the trace file exists with its header (flush_trace appends from then on)
     std::mutex mu;  // held from fwe_hook_graph_begin to fwe_hook_graph_end: one CPU graph at a time
 
     // the call in flight (thread 0 only)
@@ -356,8 +357,11 @@ bool role_of(const char * name, Role & role) {
     return false;
 }
 
+void flush_trace();
+
 void reset_all() {
     fprintf(stderr, "fwe_hook: weights moved (model reloaded): dropping %zu slices and reloading\n", g.slices.size());
+    flush_trace();  // trace rows index the slices about to be deleted
     for (auto * s : g.slices) delete s;
     g.slices.clear();
     g.by_data.clear();
@@ -408,13 +412,18 @@ void consider(const ggml_tensor * w) {
     s->seen_graph = g.graphs;  // just uploaded: no recheck in this graph
 }
 
-void summary() {
-    if (!g.enabled) return;
-    if (!g.trace_path.empty()) {
-        FILE * f = fopen(g.trace_path.c_str(), "w");
-        if (f) {
+// Writes the trace rows collected so far (they index g.slices, so this must run before reset_all drops the slices)
+// and clears them. The first call creates the file with its header; later calls append.
+void flush_trace() {
+    if (g.trace_path.empty()) return;
+    if (g.trace.empty() && g.trace_started) return;  // nothing new; the file already holds this run's header
+    FILE * f = fopen(g.trace_path.c_str(), g.trace_started ? "a" : "w");
+    if (f) {
+        if (!g.trace_started)
             fprintf(f, "slice,name,rows_fpga,rows_total,load_act,in_loop,pre_ns,h2c_ns,engine_ns,done_ns,post_ns,"
                        "rows_ns,cpu_ns,wait_ns,polls\n");
+        g.trace_started = true;
+        {
             for (const auto & t : g.trace) {
                 const fwe_slice * s = g.slices[t.slice];
                 fprintf(f, "%u,%s,%" PRId64 ",%" PRId64 ",%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
@@ -422,9 +431,15 @@ void summary() {
                         t.slice, s->name.c_str(), s->n_fpga, s->ne01, t.load, t.in_loop, t.c.pre, t.c.h2c, t.c.engine,
                         t.c.done, t.c.post, t.c.rows, t.c.cpu, t.c.wait, t.c.polls);
             }
-            fclose(f);
         }
+        fclose(f);
     }
+    g.trace.clear();
+}
+
+void summary() {
+    if (!g.enabled) return;
+    flush_trace();
     if (g.quiet) return;
     uint64_t tokens = 0;
     for (auto * s : g.slices) tokens = std::max(tokens, s->calls);
