@@ -164,6 +164,16 @@ Results (`analysis_measure3.txt`):
 - Every round is positive.
 - Depth 8192 came out smaller than in measure1 (+1.2 % against +1.75 %). B and H agree with each other within
   0.1 %, so the spread between the two measurements is the honest uncertainty: **+1.2 to +1.9 %**.
+- **Significance (added 2026-12-11):** measure3 at depth 8192 is not significant on its own: Welch t = 1.2 with
+  all samples (t = 3.6 without first samples, n = 12 vs 8). The +1.2 to +1.9 % claim rests on depth 0 (t = 8.1 to
+  11.8) and on measure1 at depth 8192 (t = 9.6). Every paired round is positive in both measurements, which is
+  the stronger evidence for a small, consistent gain.
+
+**Honest alternatives for the same tokens per second (not measured here):** the CPU side runs at about 70 GB/s on
+DDR5-4800; DDR5-6400 modules would add 17-33 % of CPU bandwidth (the memory controller tops out around DDR5-5600
+to 6400 on this board, and the firmware exposes no voltage control: see the owner's BIOS notes), and raising PL1
+from 65 W removes the clock drop that costs every extra host thread 4-5 ms per token. Either is a bigger decode
+gain than the M1 row split as measured.
 
 **Interrupt mode** (`windows/measure2.sh`, xdma `poll_mode=0`, depth 0, H F H F): H 4.736 / 4.708 against
 F 4.699 / 4.734 t/s, so no gain. Gate/down calls spend 83–93 µs on the activation H2C, and thread 0 waits 18–26 µs
