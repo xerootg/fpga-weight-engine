@@ -1,0 +1,21 @@
+```python
+import time
+import pytest
+from job_queue import JobQueue, Worker, QUEUED, RUNNING, DONE, FAILED
+
+
+@pytest.fixture
+def queue():
+    q = JobQueue(":memory:")
+    yield q
+    q.close()
+
+
+def test_enqueue_and_get(queue):
+    job_id = queue.enqueue("test", {"key": "value"})
+    job = queue.get(job_id)
+    assert job is not None
+    assert job.id == job_id
+    assert job.kind == "test"
+    assert job.payload == {"key": "value"}
+    assert job.state == QUEUED

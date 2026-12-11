@@ -1,0 +1,13 @@
+```rust
+//! A token-bucket rate limiter implementation.
+//!
+//! This module provides a `RateLimiter` that uses the token-bucket model to
+//! enforce a maximum rate of requests. The bucket is refilled by a fixed amount
+//! of tokens per second, and tokens are consumed when requests are made.
+
+use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::sync::MutexLock;
+use std::sync::MutexLockError;
+use std::sync::dead::MutexLockErrorKind;
+use std::sync::dead::MutexLockError

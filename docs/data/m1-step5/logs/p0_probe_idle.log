@@ -1,0 +1,8 @@
+P0 per-call costs, 1000 iterations each, xdma poll_mode=0
+  H2C       64 B: median    59.85 us  p99    79.73 us
+  H2C     6144 B: median    61.69 us  p99   153.06 us
+  H2C    18432 B: median    61.32 us  p99    83.71 us
+  H2C  1048576 B: median   548.15 us  p99   600.26 us
+  C2H     9216 B: median    55.17 us  p99    76.06 us
+  1536 AXI-Lite writes + 1 read: median   105.32 us  p99   406.34 us (68.6 ns per write)
+  AXI-Lite read: median     1.17 us  p99     1.25 us
