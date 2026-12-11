@@ -156,7 +156,9 @@ L ≥ 10 its eval score equals the start table's within noise (about ±0.001 at 
 `make test` runs the same self-check on far fewer samples (2^14 training, 2^17 evaluation, one seed). Its Keff
 carries about ±0.003 bits of sampling noise (one standard deviation, sqrt(2/n)/(2 ln 2) for n = 2^17 roughly
 Gaussian errors), and its 2^14 training samples overfit (training score up to 0.02 bits above held-out), so it is a
-smoke test: `selfcheck` exits non-zero if any L = 16 score is more than 0.02 bits below the paper's.
+smoke test: `selfcheck` exits non-zero if any L = 16 score is more than 0.02 bits below the paper's. It also
+refuses (exit 2) zero training blocks, evaluation blocks, seeds or block size (`-t 0`, `-e 0`, `-s 0`, `-T 0`):
+those would divide by zero and produce a NaN score that the comparison cannot fail; `make test` checks the refusal.
 
 **Generated tables** (E2M5 codes, stored value = 2 × entry, T↓[0..63]) from the self-check run above
 [measured: `make selfcheck`, 2026-12-10]:
@@ -233,7 +235,8 @@ Every `ASSUMPTION:` in the code is listed here, together with the protocol devia
 6. **Starting-table scale.** The text extraction of App. A.2 shows "p (1 + 2/n)(1 − 4^−K)"; read as
    sqrt((1 + 2/n)(1 − 4^−K)).
 7. **E2M5 encoding.** Field order [sign][exp:2][mantissa:5]; round to nearest, ties to the smaller magnitude,
-   saturating at ±7.75. Table scale 2 [datasheet: App. C.3].
+   saturating at ±7.75 (magnitudes above 7.75, including infinities, are clamped before the nearest search, so
+   they give 0x7E / 0xFE; NaN gives the format's NaN code 0x7F). Table scale 2 [datasheet: App. C.3].
 8. **Viterbi.** float32 path metrics, ties to the lowest index; rotation by ⌊T/2⌋.
 9. **Table generation (deviation).** 20 plain + 10 damped Lloyd rounds (damping ½, not given in the paper) on 2^19
    samples, then 10 E2M5-snapped rounds, keeping the round with the lowest *training* MSE; the paper uses 30 + 20

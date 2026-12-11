@@ -79,6 +79,8 @@ size_t cptc_lane_finish_block(cptc_lane *ln, uint32_t head, float *out);
 /* E2M5 (paper §5.1): sign, 2 exponent bits (bias 1), 5 mantissa bits, subnormals, no infinities, all-ones
  * magnitude is NaN. ASSUMPTION: field order [sign:1][exp:2][mantissa:5]. */
 float cptc_e2m5_to_float(uint8_t b);
-uint8_t cptc_float_to_e2m5(float v);  /* round to nearest, saturating at +-7.75 */
+/* Round to nearest, saturating at +-7.75 (infinities and any larger magnitude give 0x7E / 0xFE); NaN gives
+ * the E2M5 NaN code 0x7F. */
+uint8_t cptc_float_to_e2m5(float v);
 
 #endif

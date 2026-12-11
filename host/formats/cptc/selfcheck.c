@@ -108,6 +108,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "need 7 <= L <= 16 and 1 <= K <= 6\n");
         return 2;
     }
+    /* Zero counts would divide by zero in evaluate() (and in Lloyd), giving NaN scores that pass the comparison
+     * below without evaluating any data. */
+    if (ntrain == 0 || neval == 0 || nseeds == 0 || T == 0) {
+        fprintf(stderr, "need -t, -e, -s and -T all > 0 (got -t %zu -e %zu -s %u -T %u)\n", ntrain, neval, nseeds,
+                T);
+        return 2;
+    }
     cptc_enc *e = cptc_enc_new(L, K, T);
     if (!e) {
         fprintf(stderr, "cptc_enc_new failed\n");

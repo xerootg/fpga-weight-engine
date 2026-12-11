@@ -152,10 +152,18 @@ float cptc_e2m5_to_float(uint8_t b)
     return (b & 0x80) ? -v : v;
 }
 
-/* ASSUMPTION: ties round to the smaller magnitude (only reachable through exact midpoints). */
+/* ASSUMPTION: ties round to the smaller magnitude (only reachable through exact midpoints).
+ * Magnitudes above 7.75 (including infinities) are clamped to 7.75 before the search, so they encode as the
+ * signed endpoint 0x7E / 0xFE; without the clamp the candidate distances of a huge input all round to the same
+ * binary32 value and the search degenerates to code 0. NaN encodes as the E2M5 NaN code 0x7F (sign bit clear):
+ * the format has a NaN and it is the only lossless choice. */
 uint8_t cptc_float_to_e2m5(float v)
 {
+    if (isnan(v))
+        return 0x7f;
     float a = fabsf(v), best = INFINITY;
+    if (a > 7.75f)
+        a = 7.75f;
     uint8_t code = 0;
     for (uint8_t c = 0; c < 0x7f; c++) {
         float d = fabsf(cptc_e2m5_to_float(c) - a);

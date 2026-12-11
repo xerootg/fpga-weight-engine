@@ -3,6 +3,7 @@
 #include "cptc.h"
 #include "cptc_enc.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -140,6 +141,15 @@ static void test_bits_and_e2m5(void)
               cptc_e2m5_to_float(0x61) == 4.125f && cptc_e2m5_to_float(0x01) == 1.0f / 32,
           "E2M5 steps 1/32, 1/16, 1/8");
     CHECK(cptc_float_to_e2m5(100.0f) == 0x7e && cptc_float_to_e2m5(-100.0f) == 0xfe, "E2M5 saturation");
+    CHECK(cptc_float_to_e2m5(7.75f) == 0x7e && cptc_float_to_e2m5(-7.75f) == 0xfe, "E2M5 exact endpoints");
+    CHECK(cptc_float_to_e2m5(7.76f) == 0x7e && cptc_float_to_e2m5(-7.76f) == 0xfe, "E2M5 just past the endpoints");
+    CHECK(cptc_float_to_e2m5(ldexpf(1.0f, 28)) == 0x7e && cptc_float_to_e2m5(-ldexpf(1.0f, 28)) == 0xfe,
+          "E2M5 saturation at +-2^28 (candidate distances all round equal)");
+    CHECK(cptc_float_to_e2m5(FLT_MAX) == 0x7e && cptc_float_to_e2m5(-FLT_MAX) == 0xfe, "E2M5 saturation at FLT_MAX");
+    CHECK(cptc_float_to_e2m5(INFINITY) == 0x7e && cptc_float_to_e2m5(-INFINITY) == 0xfe, "E2M5 saturation at +-inf");
+    CHECK(cptc_float_to_e2m5(NAN) == 0x7f && cptc_float_to_e2m5(-NAN) == 0x7f && isnan(cptc_e2m5_to_float(0x7f)),
+          "E2M5 NaN encodes as the NaN code 0x7F");
+    CHECK(cptc_float_to_e2m5(0.0f) == 0x00 && cptc_float_to_e2m5(-0.0f) == 0x00, "E2M5 signed zero");
 }
 
 /* Tail-biting windows: window t is bits [tK, tK+16) of b || b[0 .. 15-K]. */
