@@ -173,7 +173,8 @@ struct fwe_slice {
 namespace {
 
 struct State {
-    bool init = false, enabled = false, device = false, verify = false, quiet = false;
+    std::once_flag once;  // init runs exactly once, before any thread reads g.enabled or touches the mutex
+    bool enabled = false, device = false, verify = false, quiet = false;
     double share[N_ROLES] = {0, 0, 0};
     double engine_gbps = 7.6;
     std::string dev_path = "/dev/xdma0", trace_path;
@@ -196,7 +197,6 @@ struct State {
     uint64_t fp_checks = 0, fp_ns = 0, fp_reloads = 0, graphs = 0;
     std::vector<TraceRow> trace;
     std::mutex mu;  // held from fwe_hook_graph_begin to fwe_hook_graph_end: one CPU graph at a time
-    bool mu_held = false;
 
     // the call in flight (thread 0 only)
     fwe_slice * cur = nullptr;
@@ -306,9 +306,7 @@ void collect(uint32_t st, bool in_loop) {
     g.in_loop = in_loop;
 }
 
-void init_once() {
-    if (g.init) return;
-    g.init = true;
+void init() {
     const char * en = getenv("FWE_ENABLE");
     g.enabled = en && atoi(en) == 1;
     if (!g.enabled) return;
@@ -478,10 +476,9 @@ size_t fwe_hook_act_blob(const void * act_q8k, int nb, uint8_t * out) {
 }
 
 void fwe_hook_graph_begin(struct ggml_cgraph * graph) {
-    init_once();
+    std::call_once(g.once, init);
     if (!g.enabled) return;
     g.mu.lock();
-    g.mu_held = true;
     ++g.graphs;
     const uint64_t t0 = now_ns();
     const int n = ggml_graph_n_nodes(graph);
@@ -492,10 +489,10 @@ void fwe_hook_graph_begin(struct ggml_cgraph * graph) {
     g.fp_ns += now_ns() - t0;
 }
 
+// Called by the thread that called fwe_hook_graph_begin for this graph, so it is the holder of the mutex.
 void fwe_hook_graph_end(struct ggml_cgraph * graph) {
     (void)graph;
-    if (!g.enabled || !g.mu_held) return;
-    g.mu_held = false;
+    if (!g.enabled) return;
     g.mu.unlock();
 }
 
