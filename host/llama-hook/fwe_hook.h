@@ -15,7 +15,7 @@
 // single job state; registration, the per-slice checks and the job in flight all happen under that mutex.
 //
 // Weight identity: a slice is matched by data address and full layout (type, ne, nb). Each graph_begin also checks a
-// fingerprint of every registered slice's FPGA rows (FNV-1a over three sampled 4 KiB windows) against the host bytes,
+// fingerprint of the FPGA rows of every slice the graph uses (FNV-1a over three sampled 4 KiB windows) against the host,
 // so a weight rewritten in place (ggml_backend_tensor_set, a reload into the same allocation) is repacked and
 // uploaded again before it is used. A slice whose name reappears at a new address drops every slice and reloads.
 //
@@ -44,7 +44,7 @@ struct ggml_cgraph;
 struct fwe_slice;
 
 // Main thread, before the worker threads start: takes the hook mutex, registers (and uploads) eligible weights the
-// first time they appear and re-uploads any registered slice whose host bytes changed.
+// first time they appear and re-uploads any slice the graph uses whose host bytes changed.
 void fwe_hook_graph_begin(struct ggml_cgraph * graph);
 
 // Main thread, after every thread has finished the graph: releases the hook mutex.

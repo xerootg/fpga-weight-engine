@@ -167,7 +167,7 @@ struct fwe_slice {
     uint64_t expect_ns = 0;  // when to start checking for DONE, after START
     uint64_t fp = 0;         // fingerprint of the FPGA rows' host bytes at upload
     uint32_t index = 0;
-    uint64_t calls = 0, reloads = 0;
+    uint64_t calls = 0, reloads = 0, seen_graph = 0;  // seen_graph: last graph (g.graphs) that used this weight
 };
 
 namespace {
@@ -267,13 +267,12 @@ void upload(fwe_slice * s) {
     s->fp = fingerprint(s);
 }
 
-// graph_begin: every registered slice whose host bytes no longer match its fingerprint is uploaded again.
-void recheck_all() {
-    const uint64_t t0 = now_ns();
-    for (fwe_slice * s : g.slices) {
-        if (s->n_fpga == 0) continue;
-        ++g.fp_checks;
-        if (fingerprint(s) == s->fp) continue;
+// graph_begin: a slice this graph uses whose host bytes no longer match its fingerprint is uploaded again.
+void recheck(fwe_slice * s) {
+    if (s->n_fpga == 0 || s->seen_graph == g.graphs) return;
+    s->seen_graph = g.graphs;
+    ++g.fp_checks;
+    if (fingerprint(s) != s->fp) {
         if (g.fp_reloads == 0)
             fprintf(stderr, "fwe_hook: %s changed in place (fingerprint mismatch): repacking and uploading again "
                             "(further reloads are counted in the summary)\n", s->name.c_str());
@@ -281,7 +280,6 @@ void recheck_all() {
         ++s->reloads;
         upload(s);
     }
-    g.fp_ns += now_ns() - t0;
 }
 
 // DONE has been seen with STATUS st: check the job and copy its rows into dst.
@@ -374,7 +372,8 @@ void consider(const ggml_tensor * w) {
     if (w->type != GGML_TYPE_IQ4_XS) return;
     Role role;
     if (!role_of(w->name, role)) return;
-    if (g.by_data.count(w->data)) return;
+    const auto known = g.by_data.find(w->data);
+    if (known != g.by_data.end()) { recheck(known->second); return; }
     if (g.by_name.count(w->name)) reset_all();
     if (w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] % QK || w->ne[0] / QK > NB_MAX) return;
     if (!w->buffer || !ggml_backend_buffer_is_host(w->buffer)) return;
@@ -408,6 +407,7 @@ void consider(const ggml_tensor * w) {
     g.slices.push_back(s);
     g.by_data[w->data] = s;
     g.by_name[s->name] = s;
+    s->seen_graph = g.graphs;  // just uploaded: no recheck in this graph
 }
 
 void summary() {
@@ -433,7 +433,7 @@ void summary() {
     fprintf(stderr, "fwe_hook summary: %zu weights, %.1f MiB of DDR4 used, upload %.1f MiB in %.2f s, "
                     "decode calls per weight (= tokens) %" PRIu64 "\n",
             g.slices.size(), g.ddr_next / 1048576.0, g.upload_bytes / 1048576.0, g.upload_ns / 1e9, tokens);
-    fprintf(stderr, "  graphs %" PRIu64 ", fingerprint checks %" PRIu64 " in %.1f us per graph, in-place reloads %" PRIu64 "\n",
+    fprintf(stderr, "  graphs %" PRIu64 ", fingerprint checks %" PRIu64 ", graph_begin %.1f us per graph, in-place reloads %" PRIu64 "\n",
             g.graphs, g.fp_checks, g.graphs ? g.fp_ns / 1e3 / (double)g.graphs : 0.0, g.fp_reloads);
     fprintf(stderr, "  %-8s %3s %7s %6s %6s | %7s %7s %7s %7s %7s %7s | %7s %7s %6s %7s\n", "role", "n", "calls",
             "share", "acts", "pre", "h2c", "engine", "done", "post", "rows", "cpu", "wait", "polls", "in_loop");
@@ -483,12 +483,13 @@ void fwe_hook_graph_begin(struct ggml_cgraph * graph) {
     g.mu.lock();
     g.mu_held = true;
     ++g.graphs;
+    const uint64_t t0 = now_ns();
     const int n = ggml_graph_n_nodes(graph);
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * t = ggml_graph_node(graph, i);
         if (t->op == GGML_OP_MUL_MAT && t->src[0]) consider(t->src[0]);
     }
-    recheck_all();
+    g.fp_ns += now_ns() - t0;
 }
 
 void fwe_hook_graph_end(struct ggml_cgraph * graph) {
