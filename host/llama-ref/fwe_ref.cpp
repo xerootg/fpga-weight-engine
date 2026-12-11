@@ -114,6 +114,7 @@ int main(int argc, char ** argv) {
         const int n = std::min((int)cp.n_batch, n_prompt - i);
         if (llama_decode(ctx, llama_batch_get_one(toks.data() + i, n)) != 0) die("prompt decode failed");
     }
+    llama_synchronize(ctx);  // llama_decode may return with work pending; the timers must include it
     const double t_pp = now_s() - t_pp0;
 
     FILE * ft = fopen((out + ".tsv").c_str(), "w");
@@ -149,6 +150,7 @@ int main(int argc, char ** argv) {
             llama_token t = best;
             const double t0 = now_s();
             if (llama_decode(ctx, llama_batch_get_one(&t, 1)) != 0) die("decode failed");
+            llama_synchronize(ctx);
             t_tg += now_s() - t0;
         }
     }

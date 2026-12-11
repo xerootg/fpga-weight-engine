@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -156,14 +157,17 @@ struct TraceRow {
 struct fwe_slice {
     std::string name;
     const void * data = nullptr;
+    int64_t ne[4] = {0, 0, 0, 0};  // registered layout: fwe_hook_find matches it exactly
+    size_t nb_[4] = {0, 0, 0, 0};
     Role role = GATE;
     int64_t ne00 = 0, ne01 = 0, cpu_rows = 0, n_fpga = 0;
     uint64_t row_bytes = 0;
     int nb = 0;
     uint64_t w_base = 0, w_len = 0;
     uint64_t expect_ns = 0;  // when to start checking for DONE, after START
+    uint64_t fp = 0;         // fingerprint of the FPGA rows' host bytes at upload
     uint32_t index = 0;
-    uint64_t calls = 0;
+    uint64_t calls = 0, reloads = 0;
 };
 
 namespace {
@@ -189,7 +193,10 @@ struct State {
     size_t stream_bytes = 0;
     RoleStats st[N_ROLES];
     uint64_t upload_ns = 0, upload_bytes = 0, verify_rows = 0, verify_bad = 0;
+    uint64_t fp_checks = 0, fp_ns = 0, fp_reloads = 0, graphs = 0;
     std::vector<TraceRow> trace;
+    std::mutex mu;  // held from fwe_hook_graph_begin to fwe_hook_graph_end: one CPU graph at a time
+    bool mu_held = false;
 
     // the call in flight (thread 0 only)
     fwe_slice * cur = nullptr;
@@ -211,6 +218,71 @@ void cfg(uint32_t r, uint32_t v) {
 }
 
 bool job_done(uint32_t st) { return (st & 2) && !(st & 1) && (st >> 16) == (g.seq & 0xffff); }
+
+// FNV-1a (64-bit) over 8-byte words of [p, p + n), four independent lanes so the multiply chains overlap; n % 8 == 0.
+uint64_t fnv64_words(const uint8_t * p, size_t n) {
+    constexpr uint64_t PRIME = 0x100000001b3ull;
+    uint64_t h[4] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull, 0xcbf29ce484222326ull, 0x84222325cbf29ce5ull};
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32)
+        for (int l = 0; l < 4; ++l) {
+            uint64_t w;
+            memcpy(&w, p + i + 8 * l, 8);
+            h[l] = (h[l] ^ w) * PRIME;
+        }
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h[0] = (h[0] ^ w) * PRIME;
+    }
+    return ((h[0] * PRIME ^ h[1]) * PRIME ^ h[2]) * PRIME ^ h[3];
+}
+
+// Fingerprint of the FPGA rows of a slice: three 4 KiB windows (start, middle, end) of the contiguous row range
+// [cpu_rows, ne01), or the whole range if it is smaller than 12 KiB. Cheap, sampled: it catches a weight rewritten
+// in place, not a change confined to the unsampled bytes.
+uint64_t fingerprint(const fwe_slice * s) {
+    constexpr size_t WIN = 4096;
+    const uint8_t * rows = (const uint8_t *)s->data + (uint64_t)s->cpu_rows * s->row_bytes;
+    const size_t len = (size_t)s->n_fpga * s->row_bytes;
+    if (len <= 3 * WIN) return fnv64_words(rows, len & ~(size_t)7);
+    const size_t mid = (len / 2) & ~(size_t)7;
+    const uint64_t a = fnv64_words(rows, WIN), b = fnv64_words(rows + mid, WIN), c = fnv64_words(rows + len - WIN, WIN);
+    return (a * 0x100000001b3ull ^ b) * 0x100000001b3ull ^ c;
+}
+
+// Repack the FPGA rows of s from the host and write them to the card at s->w_base; records the fingerprint.
+void upload(fwe_slice * s) {
+    if (s->w_len > g.stream_bytes) {
+        free(g.stream);
+        g.stream_bytes = s->w_len;
+        g.stream = (uint8_t *)aligned(g.stream_bytes);
+    }
+    const uint64_t t0 = now_ns();
+    fwe_hook_repack((const uint8_t *)s->data + (uint64_t)s->cpu_rows * s->row_bytes, s->row_bytes, s->nb,
+                    (int)s->n_fpga, g.stream);
+    g.dev.h2c(s->w_base, g.stream, s->w_len);
+    g.upload_ns += now_ns() - t0;
+    g.upload_bytes += s->w_len;
+    s->fp = fingerprint(s);
+}
+
+// graph_begin: every registered slice whose host bytes no longer match its fingerprint is uploaded again.
+void recheck_all() {
+    const uint64_t t0 = now_ns();
+    for (fwe_slice * s : g.slices) {
+        if (s->n_fpga == 0) continue;
+        ++g.fp_checks;
+        if (fingerprint(s) == s->fp) continue;
+        if (g.fp_reloads == 0)
+            fprintf(stderr, "fwe_hook: %s changed in place (fingerprint mismatch): repacking and uploading again "
+                            "(further reloads are counted in the summary)\n", s->name.c_str());
+        ++g.fp_reloads;
+        ++s->reloads;
+        upload(s);
+    }
+    g.fp_ns += now_ns() - t0;
+}
 
 // DONE has been seen with STATUS st: check the job and copy its rows into dst.
 void collect(uint32_t st, bool in_loop) {
@@ -311,6 +383,7 @@ void consider(const ggml_tensor * w) {
     auto * s = new fwe_slice;
     s->name = w->name;
     s->data = w->data;
+    for (int i = 0; i < 4; ++i) { s->ne[i] = w->ne[i]; s->nb_[i] = w->nb[i]; }
     s->role = role;
     s->ne00 = w->ne[0];
     s->ne01 = w->ne[1];
@@ -329,17 +402,7 @@ void consider(const ggml_tensor * w) {
             fail("%s: DDR4 weight region full (%.1f MiB used, %.1f MiB more needed)", w->name, g.ddr_next / 1048576.0,
                  s->w_len / 1048576.0);
         g.ddr_next = (s->w_base + s->w_len + 4095) & ~(uint64_t)4095;
-        if (s->w_len > g.stream_bytes) {
-            free(g.stream);
-            g.stream_bytes = s->w_len;
-            g.stream = (uint8_t *)aligned(g.stream_bytes);
-        }
-        const uint64_t t0 = now_ns();
-        fwe_hook_repack((const uint8_t *)w->data + (uint64_t)s->cpu_rows * s->row_bytes, s->row_bytes, s->nb,
-                        (int)s->n_fpga, g.stream);
-        g.dev.h2c(s->w_base, g.stream, s->w_len);
-        g.upload_ns += now_ns() - t0;
-        g.upload_bytes += s->w_len;
+        upload(s);
     }
     g.st[role].n_tensors++;
     g.slices.push_back(s);
@@ -370,6 +433,8 @@ void summary() {
     fprintf(stderr, "fwe_hook summary: %zu weights, %.1f MiB of DDR4 used, upload %.1f MiB in %.2f s, "
                     "decode calls per weight (= tokens) %" PRIu64 "\n",
             g.slices.size(), g.ddr_next / 1048576.0, g.upload_bytes / 1048576.0, g.upload_ns / 1e9, tokens);
+    fprintf(stderr, "  graphs %" PRIu64 ", fingerprint checks %" PRIu64 " in %.1f us per graph, in-place reloads %" PRIu64 "\n",
+            g.graphs, g.fp_checks, g.graphs ? g.fp_ns / 1e3 / (double)g.graphs : 0.0, g.fp_reloads);
     fprintf(stderr, "  %-8s %3s %7s %6s %6s | %7s %7s %7s %7s %7s %7s | %7s %7s %6s %7s\n", "role", "n", "calls",
             "share", "acts", "pre", "h2c", "engine", "done", "post", "rows", "cpu", "wait", "polls", "in_loop");
     for (int r = 0; r < N_ROLES; ++r) {
@@ -415,17 +480,33 @@ size_t fwe_hook_act_blob(const void * act_q8k, int nb, uint8_t * out) {
 void fwe_hook_graph_begin(struct ggml_cgraph * graph) {
     init_once();
     if (!g.enabled) return;
+    g.mu.lock();
+    g.mu_held = true;
+    ++g.graphs;
     const int n = ggml_graph_n_nodes(graph);
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * t = ggml_graph_node(graph, i);
         if (t->op == GGML_OP_MUL_MAT && t->src[0]) consider(t->src[0]);
     }
+    recheck_all();
+}
+
+void fwe_hook_graph_end(struct ggml_cgraph * graph) {
+    (void)graph;
+    if (!g.enabled || !g.mu_held) return;
+    g.mu_held = false;
+    g.mu.unlock();
 }
 
 const struct fwe_slice * fwe_hook_find(const struct ggml_tensor * src0) {
     if (!g.enabled || src0->type != GGML_TYPE_IQ4_XS) return nullptr;
     const auto it = g.by_data.find(src0->data);
-    return it == g.by_data.end() ? nullptr : it->second;
+    if (it == g.by_data.end()) return nullptr;
+    const fwe_slice * s = it->second;
+    // a view or a differently shaped tensor over the same bytes keeps its registered split: stay on the CPU
+    for (int i = 0; i < 4; ++i)
+        if (src0->ne[i] != s->ne[i] || src0->nb[i] != s->nb_[i]) return nullptr;
+    return s;
 }
 
 int64_t fwe_hook_cpu_rows(const struct fwe_slice * s) { return s->cpu_rows; }

@@ -10,6 +10,15 @@
 // quantized to Q8_K, while the CPU threads compute rows [0, cpu_rows). ggml's thread 0 drives the card: it starts
 // the job, collects the rows between its own chunks once the job is done, or after its chunks if it is not.
 //
+// Concurrency: one CPU graph at a time. fwe_hook_graph_begin takes a mutex that fwe_hook_graph_end releases, so
+// concurrent ggml_graph_compute calls (several contexts on their own threads) serialize on the single device and the
+// single job state; registration, the per-slice checks and the job in flight all happen under that mutex.
+//
+// Weight identity: a slice is matched by data address and full layout (type, ne, nb). Each graph_begin also checks a
+// fingerprint of every registered slice's FPGA rows (FNV-1a over three sampled 4 KiB windows) against the host bytes,
+// so a weight rewritten in place (ggml_backend_tensor_set, a reload into the same allocation) is repacked and
+// uploaded again before it is used. A slice whose name reappears at a new address drops every slice and reloads.
+//
 // Environment:
 //   FWE_ENABLE=1             turn the hook on (otherwise every call below is a no-op / returns NULL)
 //   FWE_SHARE=<f>            FPGA share of rows for every matrix type (default 0.08); FWE_SHARE_GATE, FWE_SHARE_UP,
@@ -34,10 +43,15 @@ struct ggml_tensor;
 struct ggml_cgraph;
 struct fwe_slice;
 
-// Main thread, before the worker threads start: registers (and uploads) eligible weights the first time they appear.
+// Main thread, before the worker threads start: takes the hook mutex, registers (and uploads) eligible weights the
+// first time they appear and re-uploads any registered slice whose host bytes changed.
 void fwe_hook_graph_begin(struct ggml_cgraph * graph);
 
-// The split of src0 for a single-column mul_mat, or NULL if src0 is not split. Any thread; read-only.
+// Main thread, after every thread has finished the graph: releases the hook mutex.
+void fwe_hook_graph_end(struct ggml_cgraph * graph);
+
+// The split of src0 for a single-column mul_mat, or NULL if src0 is not split or its layout (type, ne, nb) differs
+// from the registered weight (a view of a registered weight stays on the CPU). Any thread; read-only.
 const struct fwe_slice * fwe_hook_find(const struct ggml_tensor * src0);
 
 // Rows the CPU computes: [0, cpu_rows).
