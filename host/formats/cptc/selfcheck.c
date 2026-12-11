@@ -115,6 +115,12 @@ int main(int argc, char **argv)
                 T);
         return 2;
     }
+    /* A zero or non-finite scale makes the snapped table NaN; Lloyd would then keep the unsnapped float table while
+     * the report labels it E2M5. */
+    if (!(scale > 0.0f) || !isfinite(scale)) {
+        fprintf(stderr, "need a finite -c scale > 0 (got %g)\n", (double)scale);
+        return 2;
+    }
     cptc_enc *e = cptc_enc_new(L, K, T);
     if (!e) {
         fprintf(stderr, "cptc_enc_new failed\n");
@@ -125,8 +131,8 @@ int main(int argc, char **argv)
     if (fin) {
         FILE *f = fopen(fin, "r");
         for (unsigned j = 0; j < CPTC_HALF; j++)
-            if (!f || fscanf(f, "%f", &p.t[j]) != 1) {
-                fprintf(stderr, "cannot read 64 table entries from %s\n", fin);
+            if (!f || fscanf(f, "%f", &p.t[j]) != 1 || !isfinite(p.t[j])) {
+                fprintf(stderr, "cannot read 64 finite table entries from %s\n", fin);
                 return 1;
             }
         fclose(f);
