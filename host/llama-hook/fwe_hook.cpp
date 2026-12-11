@@ -415,7 +415,8 @@ void consider(const ggml_tensor * w) {
 // Writes the trace rows collected so far (they index g.slices, so this must run before reset_all drops the slices)
 // and clears them. The first call creates the file with its header; later calls append.
 void flush_trace() {
-    if (g.trace_path.empty() || g.trace.empty()) return;
+    if (g.trace_path.empty()) return;
+    if (g.trace.empty() && g.trace_started) return;  // nothing new; the file already holds this run's header
     FILE * f = fopen(g.trace_path.c_str(), g.trace_started ? "a" : "w");
     if (f) {
         if (!g.trace_started)
