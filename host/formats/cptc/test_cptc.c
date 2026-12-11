@@ -378,7 +378,8 @@ static void test_enc_new_limits(void)
 {
     /* T * K must fit the 32-bit block bit count; T must not wrap the backtrace size (T * nu bytes). */
     CHECK(cptc_enc_new(16, 6, 0xFFFFFFFFu) == NULL, "T * K beyond 32 bits accepted\n");
-    CHECK(cptc_enc_new(16, 1, 0xFFFFFFFFu) == NULL || sizeof(size_t) > 4, "T * nu wrap accepted on a 32-bit host\n");
+    if (sizeof(size_t) <= 4) /* only there can T * nu wrap; on 64-bit hosts the call would ask for ~128 TiB */
+        CHECK(cptc_enc_new(16, 1, 0xFFFFFFFFu) == NULL, "T * nu wrap accepted on a 32-bit host\n");
     cptc_enc *e = cptc_enc_new(16, 4, 256);
     CHECK(e != NULL, "the paper's L = 16, K = 4, T = 256 rejected\n");
     cptc_enc_free(e);
