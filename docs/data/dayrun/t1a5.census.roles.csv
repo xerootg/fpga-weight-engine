@@ -1,0 +1,4 @@
+role,tensors,registered,calls,cpu_us_median,cpu_us_p90,cpu_us_mean
+ffn_gate,24,24,24,683.97,688.13,683.21
+ffn_up,29,29,29,683.38,689.54,682.71
+ffn_down,32,32,32,675.77,682.12,674.94
