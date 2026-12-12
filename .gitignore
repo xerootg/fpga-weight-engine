@@ -2,3 +2,4 @@ hw/sim/work/
 hw/sim/vectors/
 host/refgen/build/
 host/fwe-test/build/
+__pycache__/
