@@ -382,8 +382,9 @@ lands, lost 7 %: spinning GPU blocks cost more than the host wait they hid [S26]
   reference rounds, K-quant min terms. They cost LUTs and latency, not bandwidth.
 - SwiGLU with clamp is a short unary pipeline (two table lookups, a multiply, a clamp) and can sit between a gate/up
   job and a down job without a host round trip. MUFU-exact results for a GPU reference are a separate problem: the
-  verified CPU tables total 2,080 MiB (lesson 7), far beyond on-chip memory, so a fabric version needs a compact,
-  verified exact implementation with its own resource and throughput budget, or a CPU reference instead.
+  verified CPU tables for `rcp` and `ex2` alone total 2,080 MiB (lesson 7), far beyond on-chip memory, so a fabric
+  version needs a compact, verified exact implementation with its own resource and throughput budget, or a CPU
+  reference instead.
 - Zero rows and absent experts should never be streamed: a job descriptor that names the records to read makes the
   skip free, which the GPU could only approximate with a sentinel check.
 - A fabric can do what the ready-flag kernel could not: start each expert's stream as its record arrives in DDR and
@@ -491,9 +492,9 @@ The exact CPU servers are short lists of rounding steps wrapped around integer d
   and the row values once; if any flush could have mattered the task is redone with every flush in place [S21].
 - **MUFU** `rcp`, `ex2` (and `tanh`) are emulated by tables indexed by mantissa and exponent, plus closed-form
   rules outside the tabulated exponent ranges: `rcp` 2^23 entries (32 MiB), `ex2` 31 x 2^23 entries for positive
-  and 33 x 2^23 for negative inputs (992 and 1,056 MiB), `tanh` 15 x 2^23 (480 MiB); 2,080 MiB for the three
-  [S28]. Verification is separate from size: the emulation was checked against the GB10 over all 2^32 input
-  patterns. On the NUCs the tables live in locked, huge-page memory: as page-cache mappings they were evicted when
+  and 33 x 2^23 for negative inputs (992 and 1,056 MiB), `tanh` 15 x 2^23 (480 MiB): 2,080 MiB for `rcp` and `ex2`
+  (what Flash's SwiGLU needs), 2,560 MiB with `tanh` (K3's SiTU) [S28]. Verification is separate from size: the
+  emulation was checked against the GB10 over all 2^32 input patterns. On the NUCs the tables live in locked, huge-page memory: as page-cache mappings they were evicted when
   30 GB of records loaded, and the first requests took 10,173 major faults [S10].
 - **Lanes as tokens**: in the MMQ order each lane is one token's chain for one row, so the weight's eight 4-byte
   groups are broadcast and one `vpdpbusd` per group gives 8 tokens' exact dots at once [S21].
@@ -517,8 +518,9 @@ What fabric gets for free:
   and the int-to-float conversion is then exact.
 - Free reassociation of the integer part: any adder tree gives the same bits.
 - Tables: codebooks (the IQ4_XS table is 16 bytes, the IQ grids a few KiB) are ROM or LUT reads, one per cycle.
-  MUFU functions are not in this class: the CPU emulation's tables are 2,080 MiB, so an exact fabric version needs
-  a compact implementation verified over all 2^32 inputs, sized and timed before it is planned on.
+  MUFU functions are not in this class: the CPU emulation's `rcp` and `ex2` tables are 2,080 MiB (2,560 MiB with
+  `tanh`), so an exact fabric version needs a compact implementation verified over all 2^32 inputs, sized and timed
+  before it is planned on.
 
 What it must replicate to match a GPU reference:
 
