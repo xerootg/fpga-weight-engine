@@ -18,7 +18,16 @@ Usage:
       --results t1a.results.csv --csv t1a.census.csv [--expect-layers N] [--expect-tensors N]
 
 Writes a text table to stdout, the per-prompt table (plus an ALL row) to --csv and the per-role
-CPU time table to <csv stem>.roles.csv. Exit status 1 if an --expect-* check fails.
+CPU time table to <csv stem>.roles.csv. Exit status 1 if an --expect-* check fails, or if the run is
+not a single-slot run (below) and --allow-multi-slot is not given.
+
+Single slot only. The per-pass DEBUG lines describe one slot's work, not the shared matmul batch the
+server builds from all slots: with several slots generating at once, two K = 1 slot passes can share
+one K = 2 batch where the M1 hook cannot fire. So the K histogram is a batch census only for a
+single-slot server (production runs `-np 1`). The tool reads the slot count from the INFO line
+"... n_slots = N ..." and also flags overlapping tasks (a task launched before the previous one's
+"eval time" or "stop processing" line). Either one prints a NOTE and exits 1 unless
+--allow-multi-slot is given; a log without the n_slots line gets a NOTE only.
 
 How passes are counted (tools/server/server-context.cpp, all at LOG_DBG = verbosity 5):
   "slot handle_last_: id  0 | task T | slot decode token, id=..."  -> one decode pass, K = 1
@@ -67,6 +76,8 @@ RE_DRAFT_ACC = re.compile(r"\| task (\d+) \| draft acceptance = [\d.]+ \( *(\d+)
 RE_HOOK_SUMMARY = re.compile(r"fwe_hook summary: (\d+) weights")
 RE_HOOK_ROLE = re.compile(r"(?:^|\s)(ffn_gate|ffn_up|ffn_down)\s+(\d+)\s+(\d+)\s+[\d.]+\s+\d+\s+\|")
 RE_LAYER = re.compile(r"blk\.(\d+)\.")
+RE_NSLOTS = re.compile(r"\bn_slots = (\d+)")
+RE_RELEASE = re.compile(r"\| task (\d+) \| stop processing:")
 
 
 def bucket(k):
@@ -89,6 +100,10 @@ class Task:
 def parse_log(path):
     tasks, order = {}, []
     hook = {"weights": None, "roles": {}}
+    # n_slots: first "n_slots = N" in the log (None if absent). overlaps: (open task, launched task)
+    # pairs where a task was launched while another had not yet printed its eval time / release line.
+    slots = {"n_slots": None, "overlaps": []}
+    open_tasks = set()
     dbg_lines = 0
     with open(path, errors="replace") as f:
         for line in f:
@@ -96,9 +111,16 @@ def parse_log(path):
             if m:
                 if m.group(3) == "0":
                     tid = int(m.group(2))
+                    slots["overlaps"] += [(o, tid) for o in sorted(open_tasks)]
+                    open_tasks.add(tid)
                     tasks[tid] = Task(tid)
                     order.append(tid)
                 continue
+            if slots["n_slots"] is None:
+                m = RE_NSLOTS.search(line)
+                if m:
+                    slots["n_slots"] = int(m.group(1))
+                    continue
             m = RE_PASS1.search(line) or RE_PASSD.search(line)
             if m:
                 dbg_lines += 1
@@ -128,6 +150,12 @@ def parse_log(path):
                 m = rx.search(line)
                 if m and int(m.group(1)) in tasks:
                     setattr(tasks[int(m.group(1))], attr, int(m.group(2)))
+                    if rx is RE_EVAL:
+                        open_tasks.discard(int(m.group(1)))
+            m = RE_RELEASE.search(line)
+            if m:
+                open_tasks.discard(int(m.group(1)))
+                continue
             m = RE_DRAFT_ACC.search(line)
             if m and int(m.group(1)) in tasks:
                 tasks[int(m.group(1))].draft_acc = (int(m.group(2)), int(m.group(3)))
@@ -139,7 +167,7 @@ def parse_log(path):
             m = RE_HOOK_ROLE.search(line)
             if m and hook["weights"] is not None:
                 hook["roles"][m.group(1)] = (int(m.group(2)), int(m.group(3)))
-    return [tasks[t] for t in order], hook, dbg_lines
+    return [tasks[t] for t in order], hook, dbg_lines, slots
 
 
 def parse_results(path):
@@ -249,9 +277,12 @@ def main(argv=None):
     ap.add_argument("--csv", help="per-prompt CSV output (roles go to <stem>.roles.csv)")
     ap.add_argument("--expect-layers", type=int, help="CPU FFN layers with all three roles IQ4_XS")
     ap.add_argument("--expect-tensors", type=int, help="IQ4_XS CPU FFN tensors the hook should register")
+    ap.add_argument("--allow-multi-slot", action="store_true",
+                    help="report a multi-slot or overlapping-task run (K is then per slot, not per batch) "
+                         "without failing")
     a = ap.parse_args(argv)
 
-    tasks, hook, dbg_lines = parse_log(a.log)
+    tasks, hook, dbg_lines, slots = parse_log(a.log)
     results = parse_results(a.results) if a.results else []
     trace, trace_status = parse_trace(a.trace)
     have_passes = dbg_lines > 0
@@ -359,6 +390,23 @@ def main(argv=None):
                      "in IQ4_XS, use --expect-tensors" % n_reg)
     failed = any(not ok for _m, ok in checks)
 
+    # --- single-slot requirement --------------------------------------------------------------------
+    why = []
+    if slots["n_slots"] is not None and slots["n_slots"] != 1:
+        why.append("the server ran with n_slots = %d" % slots["n_slots"])
+    if slots["overlaps"]:
+        why.append("tasks overlap (%s)" % ", ".join("task %d launched before task %d finished" % (b, o)
+                                                   for o, b in slots["overlaps"][:4]))
+    multi_slot = bool(why)
+    if multi_slot:
+        notes.insert(0, "%s: the K histogram counts per-slot passes, not shared matmul batches, so it is NOT "
+                        "a batch census (two K=1 slot passes can share one K=2 batch where M1 cannot fire); "
+                        "rerun with -np 1 and one request at a time%s" % (
+                            "; ".join(why), "" if a.allow_multi_slot else " (or pass --allow-multi-slot)"))
+    elif slots["n_slots"] is None:
+        notes.append("no 'n_slots = N' line in the log: assumed a single-slot server (-np 1); the K histogram "
+                     "is a batch census only if that is true")
+
     # --- text output --------------------------------------------------------------------------------
     print("census: log %s (%d tasks, %s), trace %s" % (a.log, len(tasks),
           "per-pass DEBUG lines found" if have_passes else "NO per-pass lines", trace_status))
@@ -421,7 +469,7 @@ def main(argv=None):
             for rr in role_rows:
                 wr.writerow({k: (round(v, 2) if isinstance(v, float) else ("" if v is None else v))
                              for k, v in rr.items()})
-    return 1 if failed else 0
+    return 1 if failed or (multi_slot and not a.allow_multi_slot) else 0
 
 
 if __name__ == "__main__":

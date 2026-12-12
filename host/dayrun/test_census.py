@@ -28,6 +28,7 @@ def dbg(i, task, msg):
 def build_log():
     L = [
         "0.00.071.040 I srv  llama_server: initializing ...",
+        "0.03.081.895 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 32768, kv_unified = 'false'",
         "fwe_hook: enabled, share gate 0.0000 up 0.0000 down 0.0000, engine 7.60 GB/s for polling, verify 0",
         "0.04.036.515 I slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1",
         "0.04.036.545 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0",
@@ -204,6 +205,41 @@ def main():
         open(lv3, "w").write("\n".join(l for l in build_log().splitlines() if " D slot " not in l) + "\n")
         rc, text = run(["--log", lv3, "--results", res])
         check(rc == 0 and "-lv 5" in text, "-lv 3 log: tells the user to rerun with -lv 5")
+
+        # single-slot requirement
+        rc, text = run(["--log", log, "--trace", trace, "--results", res])
+        check(rc == 0 and "NOT a batch census" not in text and "n_slots" not in text,
+              "single-slot log (n_slots = 1, no overlap): passes, no note")
+        two = os.path.join(d, "two.log")
+        open(two, "w").write(build_log().replace("n_slots = 1,", "n_slots = 2,"))
+        rc, text = run(["--log", two, "--trace", trace, "--results", res])
+        check(rc == 1 and "n_slots = 2" in text and "NOT a batch census" in text and "--allow-multi-slot" in text,
+              "n_slots = 2 log is refused with a note")
+        rc, text = run(["--log", two, "--trace", trace, "--results", res, "--allow-multi-slot"])
+        check(rc == 0 and "NOT a batch census" in text, "n_slots = 2 with --allow-multi-slot: note, exit 0")
+        old = os.path.join(d, "srv_init.log")  # the other INFO form of the slot count
+        open(old, "w").write(build_log().replace(
+            "load_model: initializing, n_slots = 1, n_ctx_slot = 32768, kv_unified = 'false'",
+            "init: initializing slots, n_slots = 3"))
+        rc, text = run(["--log", old, "--trace", trace, "--results", res])
+        check(rc == 1 and "n_slots = 3" in text, "'init: initializing slots, n_slots = N' form parsed")
+        noslot = os.path.join(d, "noslot.log")
+        open(noslot, "w").write("\n".join(l for l in build_log().splitlines() if "n_slots" not in l) + "\n")
+        rc, text = run(["--log", noslot, "--trace", trace, "--results", res])
+        check(rc == 0 and "no 'n_slots = N' line" in text, "log without n_slots: note only, exit 0")
+        # overlap: task 194 launched before task 0 printed eval time / release
+        lines = build_log().splitlines()
+        launch = [l for l in lines if "task 194 | processing task" in l][0]
+        lines.remove(launch)
+        lines.insert(next(i for i, l in enumerate(lines) if "task 0 | processing task" in l) + 1, launch)
+        ov = os.path.join(d, "overlap.log")
+        open(ov, "w").write("\n".join(lines) + "\n")
+        rc, text = run(["--log", ov, "--trace", trace, "--results", res])
+        check(rc == 1 and "task 194 launched before task 0 finished" in text and "NOT a batch census" in text,
+              "overlapping tasks are flagged and refused")
+        rc, text = run(["--log", ov, "--trace", trace, "--results", res, "--allow-multi-slot"])
+        check(rc == 0 and "task 194 launched before task 0 finished" in text,
+              "overlapping tasks with --allow-multi-slot: note, exit 0")
 
     print("\n%s" % ("ALL PASSED" if not fails else "%d FAILED" % fails))
     return 1 if fails else 0
