@@ -77,8 +77,8 @@ twice cost only 0.9-1.05 us per extra launch, far less than nsys shows per kerne
 
 node-B runs the 4-bit-class Flash at 61.7-62.6 tok/s through the service after its HBM tier grew from 40,960 to
 48,000 MiB (+4.1 % for the tier alone) [S12]. Its spine Q6_K GEMV ran at 2.2 TB/s, about 60 % of HBM bandwidth, and
-registered host memory read over the C2C link at 345 GB/s [S5]. The same model family, about 3.5 times the
-speed, from a wider bus.
+registered host memory read over the C2C link at 345 GB/s [S5]. The same model, on its larger 4-bit-class
+weights, at about 3.5 times the Spark's 2-bit-class speed: the difference is the bus.
 
 At 4-bit-class weights the Spark's records no longer fit its bank: decode fell to 6.98-7.16 tok/s with 80.1 % of
 expert lookups served from the bank, and the drive became the wall [S16]. With the split-GEMV late budget tuned
@@ -257,8 +257,10 @@ record with one `vpdpbusd` per 4-byte weight group and no cross-lane reduction [
 ### For the fabric
 
 - The milestone 1 result (7.66 GB/s of a 10.7 GB/s peak, 0.72 beats per cycle, 28 % of cycles waiting on DDR4) is
-  in the same band as the GPU and CPU kernels. The next gains are in the memory controller's access pattern
-  (bursts, read IDs, bank order), not in the dot pipeline.
+  in the same band as the GPU and CPU kernels. Where the remaining loss sits is not yet localized:
+  `docs/hw-library/mig-ddr4.md` leaves open whether the engine's credit return and FIFO drain or the memory
+  controller is the limit, and longer bursts gave nothing. Settle that first (an average-occupancy counter or an
+  `RDEPTH` sweep) before changing the controller's access pattern; the dot pipeline itself is not the limit.
 - Trellis and codebook decoding should be priced by LUTs per weight per cycle, not by the operation count a CPU
   needs. This is the strongest argument for the planned trellis stage: the format that is compute-bound on the
   NUCs and on the Arc is a passive table stage in fabric.
@@ -291,9 +293,12 @@ the token's rank; with 17 or more channels every launch is tiled and K is never 
 The arithmetic specification also covers what happens around the dot [S22]:
 
 - GB10 code is built with fast math: fp32 flushes subnormals to zero (FTZ) on inputs and results.
-- Activations are quantized per 32 values on the GPU with a reciprocal from the special-function unit (MUFU):
-  `d = amax * RN(1/127)`, `r = MUFU_RCP(d)`, `q = trunc(r*x + copysign(0.5))` with a round-toward-zero add, and the
-  scale and sum are stored as half and read back.
+- Activations are quantized per 32 values on the GPU with a reciprocal from the special-function unit (MUFU), and
+  the quantizer differs by mode. For the decode GEMVs [S22]: `d = amax * RN(1/127)`, `r = MUFU_RCP(d)`,
+  `q = trunc(r*x + copysign(0.5))` with a round-toward-zero add, and the scale and sum are stored as half and read
+  back. For the prompt (MMQ) path [S21]: `d_inv = 127 * rcp(amax)`, `q = roundf(x * d_inv)`, `d = rcp(d_inv)`; the
+  Q4_K/Q5_K layout stores `half(d)` and a half sum built in a fixed butterfly, while the Q6_K layout keeps `d` in
+  fp32. Each mode's quantizer is part of that mode's spec; one does not reproduce another's bits.
 - IQ2_XS sub-block scales use two truncating integer divisions, `I = (A*l0 + B*l1 + (A+B)/2) / 4`; the float
   formula `0.25*((l0+0.5)*A + (l1+0.5)*B)` is not equivalent.
 - MUFU `ex2` and `rcp` (and `tanh` for K3's SiTU activation) are deterministic single-float functions; they were
@@ -376,7 +381,9 @@ lands, lost 7 %: spinning GPU blocks cost more than the host wait they hid [S26]
 - Put every per-block transform in the pipeline as a stage: table lookup, sub-block scale, half rounding where the
   reference rounds, K-quant min terms. They cost LUTs and latency, not bandwidth.
 - SwiGLU with clamp is a short unary pipeline (two table lookups, a multiply, a clamp) and can sit between a gate/up
-  job and a down job without a host round trip. Table ROMs give MUFU-exact results if the reference is the GPU.
+  job and a down job without a host round trip. MUFU-exact results for a GPU reference are a separate problem: the
+  verified CPU tables total 2,080 MiB (lesson 7), far beyond on-chip memory, so a fabric version needs a compact,
+  verified exact implementation with its own resource and throughput budget, or a CPU reference instead.
 - Zero rows and absent experts should never be streamed: a job descriptor that names the records to read makes the
   skip free, which the GPU could only approximate with a sentinel check.
 - A fabric can do what the ready-flag kernel could not: start each expert's stream as its record arrives in DDR and
@@ -420,7 +427,9 @@ Sources: [S14], [S10], [S19].
 In the 4-bit-class run the real lookup waited 0.026 ms per layer for the NUCs' rows: the network was not on the
 critical path, so kernel bypass or a user-space NIC driver could not gain anything there [S19]. For exact tensor
 parallelism across boxes (about 140 waits per token, three per layer), the tuned 82 us link costs about 11.5 ms
-per token, which caps the NUCs at a few percent; the arithmetic only pays with a link under 40 us [S20].
+per token. Those are projections, not end-to-end measurements: with the tuned 82 us link and the measured
+74 GB/s exact kernels, two NUCs project to 20-21 tok/s (+10-17 %), a sub-40 us link to +20-30 % at most, and the
+untuned 120 us link to a slower token than today [S20].
 
 **Power states between requests.** In the K3 era the missing ~0.8 ms of every remote round trip was the NUC's
 iGPU dropping into a sleep state (RC6) between requests 3-8 ms apart, then running 25-35 % slower after waking;
@@ -480,8 +489,12 @@ The exact CPU servers are short lists of rounding steps wrapped around integer d
   bit for bit [S21].
 - **FTZ without a branch per operation**: the fast rows skip the per-op flush-to-zero, then check the MXCSR flags
   and the row values once; if any flush could have mattered the task is redone with every flush in place [S21].
-- **MUFU** `ex2` and `rcp` come from verified 2^32-entry tables, kept in locked, huge-page memory: as page-cache
-  mappings they were evicted when 30 GB of records loaded, and the first requests took 10,173 major faults [S10].
+- **MUFU** `rcp`, `ex2` (and `tanh`) are emulated by tables indexed by mantissa and exponent, plus closed-form
+  rules outside the tabulated exponent ranges: `rcp` 2^23 entries (32 MiB), `ex2` 31 x 2^23 entries for positive
+  and 33 x 2^23 for negative inputs (992 and 1,056 MiB), `tanh` 15 x 2^23 (480 MiB); 2,080 MiB for the three
+  [S28]. Verification is separate from size: the emulation was checked against the GB10 over all 2^32 input
+  patterns. On the NUCs the tables live in locked, huge-page memory: as page-cache mappings they were evicted when
+  30 GB of records loaded, and the first requests took 10,173 major faults [S10].
 - **Lanes as tokens**: in the MMQ order each lane is one token's chain for one row, so the weight's eight 4-byte
   groups are broadcast and one `vpdpbusd` per group gives 8 tokens' exact dots at once [S21].
 
@@ -503,7 +516,9 @@ What fabric gets for free:
 - Custom widths: integer sums can be exactly as wide as the bound requires (milestone 1 proves `|L| < 2^24`, int25),
   and the int-to-float conversion is then exact.
 - Free reassociation of the integer part: any adder tree gives the same bits.
-- Tables: codebooks and MUFU functions are ROM or LUT reads, one per cycle.
+- Tables: codebooks (the IQ4_XS table is 16 bytes, the IQ grids a few KiB) are ROM or LUT reads, one per cycle.
+  MUFU functions are not in this class: the CPU emulation's tables are 2,080 MiB, so an exact fabric version needs
+  a compact implementation verified over all 2^32 inputs, sized and timed before it is planned on.
 
 What it must replicate to match a GPU reference:
 
@@ -511,8 +526,9 @@ What it must replicate to match a GPU reference:
 - Half rounding exactly where the GPU rounds (`half(d * sc)`, `half(-dmin * m)`, the activation scale and sum).
 - The fma-per-sub-block chains in the exact order, and the lane partition of the order chosen (128 virtual threads
   and the butterfly for four-warp; per-token chains for MMQ, plus the stream-k pieces when K is split).
-- MUFU `rcp` and `ex2` bit for bit (tables or the exact algorithm), including in the activation quantizer if the
-  fabric quantizes activations itself.
+- MUFU `rcp` and `ex2` bit for bit (the existing tables are too large for on-chip memory, see above), including in
+  the activation quantizer if the fabric quantizes activations itself, and that quantizer in the variant of the
+  chosen mode (decode and prompt paths differ).
 - Truncating integer divisions where the source has them (IQ2_XS, IQ3_XXS scales).
 
 Matching the CPU reference (milestone 1's choice) instead needs subnormals kept and the AVX2 lane split, both
@@ -571,3 +587,4 @@ All in the public repo xerootg/kimi-k3-spark. "Ledger" is `docs/experiments.md`;
 | S25 | ledger, "where the remote round trip went, and four fixes" (2026-10-29) |
 | S26 | ledger, "GLM-5.3: the per-token budget at 4.90 tok/s" (2026-10-30); `docs/roadmap.md` log, 2026-10-31 entries (host-bank levers, ready flags, miss-only staging) |
 | S27 | ledger, "Spark: split expert GEMV" (2026-10-22); `docs/roadmap.md` 2d item 1 (zero-record skip, patch 0009) |
+| S28 | `tools/bitexact/mufu/mufu_emu.h` (MUFU table organization and the exhaustive verification) |
