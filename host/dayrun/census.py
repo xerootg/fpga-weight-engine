@@ -45,6 +45,7 @@ right check for mixed-quant (UD) models where not every role of a layer is IQ4_X
 
 import argparse
 import csv
+import math
 import os
 import re
 import statistics
@@ -200,7 +201,8 @@ def pct(vals, p):
     s = sorted(vals)
     if not s:
         return None
-    idx = min(len(s) - 1, max(0, int(round(p / 100.0 * len(s) + 0.5)) - 1))
+    # nearest-rank: the ceil(p/100 * n)-th smallest sample (1-based)
+    idx = min(len(s) - 1, max(0, math.ceil(p / 100.0 * len(s)) - 1))
     return s[idx]
 
 
@@ -236,6 +238,8 @@ COLS = ["tag", "name", "gen_tokens", "results_predicted_n", "prompt_n", "decode_
         "k4-7_passes", "k4-7_tokens", "k8+_passes", "k8+_tokens", "restored_passes", "prefill_tokens_out",
         "sc_calls", "sc_calls_per_gen_token", "sc_pass_frac", "sc_token_frac", "draft_n", "draft_n_accepted"]
 
+ROLE_COLS = ["role", "tensors", "registered", "calls", "cpu_us_median", "cpu_us_p90", "cpu_us_mean"]
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -258,7 +262,14 @@ def main(argv=None):
     # --- trace sweeps -------------------------------------------------------------------------------
     sw = sweeps(trace) if trace else []
     names = sorted({r[0] for r in trace}) if trace else []
-    reg_hook = sum(n for n, _c in hook["roles"].values()) if hook["roles"] else None
+    # The summary line's weight count is g.slices.size(), every registered tensor. The role rows skip
+    # roles with zero calls, so their sum undercounts (or is absent) when some or all roles never fired.
+    if hook["weights"] is not None:
+        reg_hook = hook["weights"]
+    elif hook["roles"]:
+        reg_hook = sum(n for n, _c in hook["roles"].values())
+    else:
+        reg_hook = None
     n_reg = reg_hook if reg_hook is not None else (len(names) or None)
     full = [s for s in sw if n_reg and len(s) == n_reg]
     partial = [s for s in sw if not (n_reg and len(s) == n_reg)]
@@ -402,14 +413,14 @@ def main(argv=None):
             for x in rows:
                 wr.writerow({k: ("" if x.get(k) is None else (round(x[k], 4) if isinstance(x[k], float) else x[k]))
                              for k in COLS})
-        if role_rows:
-            rp = os.path.splitext(a.csv)[0] + ".roles.csv"
-            with open(rp, "w", newline="") as f:
-                wr = csv.DictWriter(f, fieldnames=list(role_rows[0].keys()))
-                wr.writeheader()
-                for rr in role_rows:
-                    wr.writerow({k: (round(v, 2) if isinstance(v, float) else ("" if v is None else v))
-                                 for k, v in rr.items()})
+        # Always rewrite, header only when there are no rows, so no stale file from an earlier run survives.
+        rp = os.path.splitext(a.csv)[0] + ".roles.csv"
+        with open(rp, "w", newline="") as f:
+            wr = csv.DictWriter(f, fieldnames=ROLE_COLS)
+            wr.writeheader()
+            for rr in role_rows:
+                wr.writerow({k: (round(v, 2) if isinstance(v, float) else ("" if v is None else v))
+                             for k, v in rr.items()})
     return 1 if failed else 0
 
 

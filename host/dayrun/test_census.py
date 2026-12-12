@@ -169,6 +169,37 @@ def main():
         rc, text = run(["--log", log, "--trace", trace, "--results", res])
         check(rc == 0 and "header only" in text, "header-only trace handled")
 
+        # stale roles CSV: a run with no trace rows must not leave the previous run's roles file behind
+        rp = os.path.splitext(out)[0] + ".roles.csv"
+        open(trace, "w").write(build_trace(4))
+        run(["--log", log, "--trace", trace, "--results", res, "--csv", out])
+        had_rows = len(list(csv.DictReader(open(rp)))) == 3
+        open(trace, "w").write(build_trace(0))
+        rc, text = run(["--log", log, "--trace", trace, "--results", res, "--csv", out])
+        lines = open(rp).read().splitlines()
+        check(had_rows and rc == 0 and lines == [",".join(census.ROLE_COLS)],
+              "header-only trace rewrites roles CSV to header only (no stale rows)")
+        os.remove(rp)
+        run(["--log", log, "--trace", os.path.join(d, "absent.csv"), "--results", res, "--csv", out])
+        check(os.path.exists(rp) and open(rp).read().splitlines() == [",".join(census.ROLE_COLS)],
+              "missing trace writes a header-only roles CSV")
+
+        # summary line with no role rows (registered weights, zero single-column calls)
+        norole = os.path.join(d, "norole.log")
+        open(norole, "w").write("\n".join(l for l in build_log().splitlines()
+                                          if not l.startswith("  ffn_")) + "\n")
+        rc, text = run(["--log", norole, "--trace", trace, "--results", res, "--expect-tensors", "6"])
+        check(rc == 0 and "nothing to compare" not in text
+              and "CHECK ok  : --expect-tensors 6 = 6 vs registered tensors (hook summary) = 6" in text,
+              "hook summary without role rows: weight count used as registered count")
+        rc, text = run(["--log", norole, "--trace", trace, "--results", res, "--expect-tensors", "7"])
+        check(rc == 1 and "CHECK FAIL" in text, "hook summary without role rows: wrong --expect-tensors fails")
+
+        # nearest-rank percentile
+        check(census.pct(range(1, 11), 90) == 9, "p90 of 1..10 is 9")
+        check(census.pct(range(1, 31), 90) == 27, "p90 of 1..30 is 27")
+        check(census.pct([5], 90) == 5 and census.pct([], 90) is None, "p90 of one sample / no samples")
+
         lv3 = os.path.join(d, "lv3.log")
         open(lv3, "w").write("\n".join(l for l in build_log().splitlines() if " D slot " not in l) + "\n")
         rc, text = run(["--log", lv3, "--results", res])
