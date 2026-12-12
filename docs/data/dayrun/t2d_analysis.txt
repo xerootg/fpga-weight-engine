@@ -1,0 +1,17 @@
+
+depth 0
+  B: 5.488 +- 0.033 t/s (n=12)   per invocation: 5.493, 5.491, 5.481
+  F: 5.663 +- 0.030 t/s (n=12)   per invocation: 5.658, 5.657, 5.676
+  H: 5.484 +- 0.024 t/s (n=12)   per invocation: 5.471, 5.475, 5.506
+  F vs B: +3.19 %  Welch t = 13.5, per-round F-B: +0.165, +0.166, +0.195
+  F vs H: +3.27 %  Welch t = 16.1, per-round F-H: +0.187, +0.181, +0.170
+
+depth 8192
+  B: 5.359 +- 0.028 t/s (n=12)   per invocation: 5.364, 5.334, 5.380
+  F: 5.521 +- 0.044 t/s (n=12)   per invocation: 5.498, 5.533, 5.531
+  H: 5.349 +- 0.020 t/s (n=12)   per invocation: 5.355, 5.348, 5.343
+  F vs B: +3.01 %  Welch t = 10.7, per-round F-B: +0.134, +0.199, +0.151
+  F vs H: +3.21 %  Welch t = 12.3, per-round F-H: +0.143, +0.185, +0.188
+fwe_hook summary: 176 weights, 700.3 MiB of DDR4 used, upload 699.7 MiB in 0.28 s, decode calls per weight (= tokens) 642
+fwe_hook summary: 176 weights, 700.3 MiB of DDR4 used, upload 699.7 MiB in 0.28 s, decode calls per weight (= tokens) 642
+
