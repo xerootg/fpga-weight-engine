@@ -220,14 +220,18 @@ module tb_fwe_dot #(
   int trace_n = 0, trace_cnt = 0;
   initial void'($value$plusargs("TRACE=%d", trace_n));
   always @(posedge clk) if (trace_cnt < trace_n) begin
-    if (dut.blk_valid) begin
-      $display("[%0t] blk slot=%0d first=%0d last=%0d D=%08x(dv=%0d) L=%h", $time, dut.blk_tag[3:2],
-               dut.blk_tag[1], dut.blk_tag[0], dut.d_val, dut.d_valid, dut.blk_Lf);
+    if (dut.g_col[0].col_blk_valid) begin
+      $display("[%0t] blk slot=%0d first=%0d last=%0d D=%08x(dv=%0d) L=%h", $time,
+               dut.g_col[0].col_blk_tag[3:2], dut.g_col[0].col_blk_tag[1], dut.g_col[0].col_blk_tag[0],
+               dut.d_val[0], dut.d_valid_c[0], dut.g_col[0].col_blk_Lf);
       trace_cnt++;
     end
-    if (dut.pair_valid) $display("[%0t] pair idx=%0d lo=%08x hi=%08x", $time, dut.pair_idx, dut.pair_lo, dut.pair_hi);
+    if (dut.g_col[0].pair_valid) begin
+      $display("[%0t] pair idx=%0d lo=%08x hi=%08x", $time, dut.g_col[0].pair_idx, dut.g_col[0].pair_lo,
+               dut.g_col[0].pair_hi);
+    end
     if (dut.res_valid) begin
-      $display("[%0t] res %08x", $time, dut.res);
+      $display("[%0t] res %08x", $time, dut.res_c[0]);
       trace_cnt++;
     end
   end
