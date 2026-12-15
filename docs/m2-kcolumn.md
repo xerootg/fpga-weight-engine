@@ -50,8 +50,8 @@ per-column result.
 
 | Offset | Name | Change |
 |---|---|---|
-| 0x001 | `PARAMS` | [15:8] now K_MAX (was 0) |
-| 0x00E | `K` | new RW, columns per job, 1..K_MAX |
+| 0x00E | `K` | new RW, columns per job, 1..K_MAX (out of range reads back 0 and fails the check) |
+| 0x00F | `PARAMS2` | new RO, [7:0] K_MAX (PARAMS keeps its M1 layout) |
 | 0x024 | `ACT_BASE` | column c blob at `ACT_BASE + c * act_beats * 32` |
 | 0x02C | `RES_BASE` | result region is `groups * 4 * K * 4` bytes (rows * K floats) |
 

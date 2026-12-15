@@ -11,10 +11,11 @@
 //
 // Output files (all hex, one value per line, most significant digit first), per job <name>:
 //   <name>.w.hex     256-bit weight beats, R = 4 rows interleaved per super-block (byte 0 = bits 7:0)
-//   <name>.aq.hex    512-bit activation chunks, chunk 4*j + c = activations 256*j + 64*c .. +63
-//   <name>.ad.hex    32-bit activation scales (fp32 bits), one per super-block
-//   <name>.exp.hex   per padded row: <dispatched fp32 bits> <generic fp32 bits>
-// and jobs.txt: one line per job: <name> <nb> <groups> <rows> <beats>
+//   <name>.aq.hex    512-bit activation chunks, chunk 4*j + c = activations 256*j + 64*c .. +63; for a
+//                    K-column job the columns' blobs follow one another (docs/m2-kcolumn.md)
+//   <name>.ad.hex    32-bit activation scales (fp32 bits), one per super-block, per column in order
+//   <name>.exp.hex   per padded row and column: <dispatched fp32 bits> <generic fp32 bits>
+// and jobs.txt: one line per job: <name> <nb> <groups> <rows> <beats> <cols>
 //
 // Usage: refgen <outdir> [seed]
 
@@ -108,26 +109,32 @@ int main(int argc, char ** argv) {
         const int nb = jb.K / QK;
         const int groups = (jb.rows + R - 1) / R;
         const int rp = groups * R;
+        const int cols = jb.cols;
 
-        // Expected results.
+        // Expected results: one line per (padded row, column) in row-major order.
         FILE * fe = fopen((out + "/" + jb.name + ".exp.hex").c_str(), "w");
         for (int r = 0; r < rp; ++r) {
             const uint8_t * row = &jb.w[(size_t)r * nb * IQ4XS_BYTES];
-            float s_cpu = 0, s_gen = 0;
-            ggml_vec_dot_iq4_xs_q8_K(jb.K, &s_cpu, 0, row, 0, jb.act.data(), 0, 1);
-            ggml_vec_dot_iq4_xs_q8_K_generic(jb.K, &s_gen, 0, row, 0, jb.act.data(), 0, 1);
-            const float s_mod = model_dot(jb.K, row, jb.act.data());
-            if (f2u(s_mod) != f2u(s_cpu)) {
-                ++model_mismatch;
-                fprintf(stderr, "MODEL MISMATCH %s row %d: cpu %08x model %08x\n", jb.name.c_str(), r, f2u(s_cpu),
-                        f2u(s_mod));
+            for (int c = 0; c < cols; ++c) {
+                const uint8_t * act_c = jb.act.data() + (size_t)c * nb * Q8K_BYTES;
+                float s_cpu = 0, s_gen = 0;
+                ggml_vec_dot_iq4_xs_q8_K(jb.K, &s_cpu, 0, row, 0, act_c, 0, 1);
+                ggml_vec_dot_iq4_xs_q8_K_generic(jb.K, &s_gen, 0, row, 0, act_c, 0, 1);
+                const float s_mod = model_dot(jb.K, row, act_c);
+                if (f2u(s_mod) != f2u(s_cpu)) {
+                    ++model_mismatch;
+                    fprintf(stderr, "MODEL MISMATCH %s row %d col %d: cpu %08x model %08x\n", jb.name.c_str(), r,
+                            c, f2u(s_cpu), f2u(s_mod));
+                }
+                if (f2u(s_gen) != f2u(s_cpu)) {
+                    ++generic_diff;
+                    if (s_cpu != 0.0f) {
+                        max_rel_generic = std::fmax(max_rel_generic, std::fabs((s_gen - s_cpu) / s_cpu));
+                    }
+                }
+                ++total_rows;
+                fprintf(fe, "%08x %08x\n", f2u(s_cpu), f2u(s_gen));
             }
-            if (f2u(s_gen) != f2u(s_cpu)) {
-                ++generic_diff;
-                if (s_cpu != 0.0f) max_rel_generic = std::fmax(max_rel_generic, std::fabs((s_gen - s_cpu) / s_cpu));
-            }
-            ++total_rows;
-            fprintf(fe, "%08x %08x\n", f2u(s_cpu), f2u(s_gen));
         }
         fclose(fe);
 
@@ -138,19 +145,22 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i < stream.size(); i += 32) write_hex_bytes(fw, &stream[i], 32);
         fclose(fw);
 
-        // Activations: qs as 512-bit chunks, scales as fp32 bits. bsums are dropped.
+        // Activations: qs as 512-bit chunks, scales as fp32 bits, one blob per column. bsums are dropped.
         FILE * fq = fopen((out + "/" + jb.name + ".aq.hex").c_str(), "w");
         FILE * fd = fopen((out + "/" + jb.name + ".ad.hex").c_str(), "w");
-        for (int j = 0; j < nb; ++j) {
-            const uint8_t * by = &jb.act[(size_t)j * Q8K_BYTES];
-            for (int c = 0; c < 4; ++c) write_hex_bytes(fq, by + 4 + 64 * c, 64);
-            uint32_t d; memcpy(&d, by, 4);
-            fprintf(fd, "%08x\n", d);
+        for (int c = 0; c < cols; ++c) {
+            const uint8_t * act_c = jb.act.data() + (size_t)c * nb * Q8K_BYTES;
+            for (int j = 0; j < nb; ++j) {
+                const uint8_t * by = act_c + (size_t)j * Q8K_BYTES;
+                for (int q = 0; q < 4; ++q) write_hex_bytes(fq, by + 4 + 64 * q, 64);
+                uint32_t d; memcpy(&d, by, 4);
+                fprintf(fd, "%08x\n", d);
+            }
         }
         fclose(fq); fclose(fd);
 
-        fprintf(fj, "%s %d %d %d %zu\n", jb.name.c_str(), nb, groups, jb.rows, stream.size() / 32);
-        printf("job %-6s K=%5d rows=%3d padded=%3d beats=%zu\n", jb.name.c_str(), jb.K, jb.rows, rp,
+        fprintf(fj, "%s %d %d %d %zu %d\n", jb.name.c_str(), nb, groups, jb.rows, stream.size() / 32, cols);
+        printf("job %-7s K=%5d cols=%d rows=%3d padded=%3d beats=%zu\n", jb.name.c_str(), jb.K, cols, jb.rows, rp,
                stream.size() / 32);
     }
     fclose(fj);

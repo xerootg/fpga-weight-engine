@@ -354,7 +354,7 @@ module fwe_axi_top #(
             w_more <= 1'b1;                      // w_total >= 17 for any accepted job
             w_last <= (w_total == 32'd1);
             a_more <= 1'b1;
-            a_last_blob <= (j_k == KW'd1);
+            a_last_blob <= (j_k == KW'(1));
             a_in_qs <= 1'b1;
             sc_busy <= 1'b0;
             st <= j_load ? S_ACT : S_DSTART;
@@ -508,7 +508,7 @@ module fwe_axi_top #(
       ctrl_load <= 1'b0;
       ctrl_clear <= 1'b0;
       r_w_base <= '0; r_w_len <= '0; r_nb <= '0; r_groups <= '0; r_act_sel <= 1'b0; r_act_base <= '0;
-      r_act_nb <= '0; r_res_base <= '0; r_job_seq <= '0; r_scratch <= '0; r_k <= KW'd1;
+      r_act_nb <= '0; r_res_base <= '0; r_job_seq <= '0; r_scratch <= '0; r_k <= KW'(1);
       free_hi_latch <= '0;
     end else begin
       ctrl_start <= 1'b0;

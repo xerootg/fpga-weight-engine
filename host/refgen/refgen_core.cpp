@@ -47,6 +47,17 @@ void quant_acts(Job & jb, const std::vector<float> & x) {
     quantize_row_q8_K(x.data(), jb.act.data(), jb.K);
 }
 
+void quant_acts_multi(Job & jb, int cols) {
+    jb.cols = cols;
+    const int nb = jb.K / QK;
+    jb.act.assign((size_t)cols * nb * Q8K_BYTES, 0);
+    for (int c = 0; c < cols; ++c) {
+        std::vector<float> x(jb.K);
+        for (auto & v : x) v = gauss();
+        quantize_row_q8_K(x.data(), jb.act.data() + (size_t)c * nb * Q8K_BYTES, jb.K);
+    }
+}
+
 void quant_weights(Job & jb) {
     const int nb = jb.K / QK;
     std::vector<float> src((size_t)jb.rows * jb.K);
@@ -129,13 +140,30 @@ std::vector<Job> standard_jobs() {
         jobs.push_back(jb);
     }
 
+    // K-column jobs (milestone 2, docs/m2-kcolumn.md): the same weight stream dotted into cols activation
+    // columns. Appended after the single-column jobs so the generator sequence of the existing vectors does
+    // not change (a seed keeps producing identical files for them).
+    const struct { const char * name; int K, rows, cols; } kshapes[] = {
+        {"k256x4", 256, 10, 4},    // small, exercises the row packer at the group boundary
+        {"k4096x2", 4096, 12, 2},
+        {"k5120x4", 5120, 9, 4},   // the 27B ffn_up shape with the maximum column count
+    };
+    for (auto & s : kshapes) {
+        Job jb; jb.name = s.name; jb.K = s.K; jb.rows = s.rows;
+        quant_weights(jb);
+        quant_acts_multi(jb, s.cols);
+        jobs.push_back(jb);
+    }
+
     for (auto & jb : jobs) pad_rows(jb);  // padding rows: all-zero blocks (d = 0)
     return jobs;
 }
 
-uint32_t dot_cpu(const Job & jb, int row) {
+uint32_t dot_cpu(const Job & jb, int row, int col) {
     float s = 0;
-    ggml_vec_dot_iq4_xs_q8_K(jb.K, &s, 0, &jb.w[(size_t)row * jb.nb() * IQ4XS_BYTES], 0, jb.act.data(), 0, 1);
+    const int nb = jb.nb();
+    const uint8_t * act_c = jb.act.data() + (size_t)col * nb * Q8K_BYTES;
+    ggml_vec_dot_iq4_xs_q8_K(jb.K, &s, 0, &jb.w[(size_t)row * nb * IQ4XS_BYTES], 0, act_c, 0, 1);
     uint32_t u;
     memcpy(&u, &s, 4);
     return u;
@@ -154,15 +182,27 @@ std::vector<uint8_t> weight_stream(const Job & jb) {
     return stream;
 }
 
-std::vector<uint8_t> act_blob(const Job & jb) {
+std::vector<uint8_t> act_blob(const Job & jb, int col) {
     const int nb = jb.nb();
     std::vector<uint8_t> blob((size_t)act_beats(nb) * 32, 0);
+    const uint8_t * act_c = jb.act.data() + (size_t)col * nb * Q8K_BYTES;
     for (int j = 0; j < nb; ++j) {
-        const uint8_t * by = &jb.act[(size_t)j * Q8K_BYTES];
+        const uint8_t * by = act_c + (size_t)j * Q8K_BYTES;
         memcpy(&blob[(size_t)256 * j], by + 4, 256);
         memcpy(&blob[(size_t)256 * nb + 4 * j], by, 4);
     }
     return blob;
+}
+
+std::vector<uint8_t> act_region(const Job & jb) {
+    std::vector<uint8_t> region;
+    const std::vector<uint8_t> one = act_blob(jb, 0);
+    region.reserve(one.size() * (size_t)jb.cols);
+    for (int c = 0; c < jb.cols; ++c) {
+        std::vector<uint8_t> b = act_blob(jb, c);
+        region.insert(region.end(), b.begin(), b.end());
+    }
+    return region;
 }
 
 }  // namespace refgen

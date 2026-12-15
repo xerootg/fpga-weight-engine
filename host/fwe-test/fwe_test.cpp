@@ -45,7 +45,8 @@ constexpr uint32_t GPIO0 = 0x2000;
 enum Reg : uint32_t {
     ID = 0x000, PARAMS = 0x004, CTRL = 0x008, STATUS = 0x00C, W_BASE = 0x010, W_LEN = 0x014, NB = 0x018,
     GROUPS = 0x01C, ACT_SEL = 0x020, ACT_BASE = 0x024, ACT_NB = 0x028, RES_BASE = 0x02C, JOB_SEQ = 0x030,
-    SCRATCH = 0x034, CYC_TOTAL = 0x040, CYC_ACT = 0x044, CYC_W = 0x048, BEATS_W = 0x04C, STALL_DDR = 0x050,
+    SCRATCH = 0x034, K_REG = 0x038, PARAMS2 = 0x03C,
+    CYC_TOTAL = 0x040, CYC_ACT = 0x044, CYC_W = 0x048, BEATS_W = 0x04C, STALL_DDR = 0x050,
     STALL_OUT = 0x054, RD_LAT_FIRST = 0x058, OUTST_MAX = 0x05C, ROWS_WR = 0x060, CYC_DRAIN = 0x064,
     FREE_LO = 0x070, FREE_HI = 0x074,
 };
@@ -133,6 +134,7 @@ struct Dev {
 struct HwJob {
     uint64_t w_base = 0, act_base = 0, res_base = 0;
     uint32_t w_len = 0, nb = 0, groups = 0, act_nb = 0;
+    int cols = 1;  // activation columns (docs/m2-kcolumn.md)
     int sel = 0;
     bool load = true;
 };
@@ -149,6 +151,7 @@ Counters run_job(const Dev & d, const HwJob & j) {
     d.ew(W_LEN, j.w_len);
     d.ew(NB, j.nb);
     d.ew(GROUPS, j.groups);
+    d.ew(K_REG, (uint32_t)j.cols);
     d.ew(ACT_SEL, (uint32_t)j.sel);
     d.ew(ACT_BASE, (uint32_t)j.act_base);
     d.ew(ACT_NB, j.act_nb);
@@ -202,42 +205,48 @@ HwJob stage(const Dev & d, const Job & jb, uint64_t w_base, int sel, bool load, 
     h.nb = (uint32_t)jb.nb();
     h.groups = (uint32_t)jb.groups();
     h.act_nb = h.nb;
+    h.cols = jb.cols;
     h.sel = sel;
     h.load = load;
     h.act_base = ACT_SLOT[sel];
     h.res_base = RES_SLOT[res_slot];
     if (load) {
-        const std::vector<uint8_t> blob = refgen::act_blob(jb);
-        if (blob.size() > ACT_SLOT_BYTES) {
-            fprintf(stderr, "activation of %zu bytes does not fit a %" PRIu64 "-byte slot\n", blob.size(),
+        const std::vector<uint8_t> region = refgen::act_region(jb);
+        if (region.size() > ACT_SLOT_BYTES) {
+            fprintf(stderr, "activation region of %zu bytes does not fit a %" PRIu64 "-byte slot\n", region.size(),
                     ACT_SLOT_BYTES);
             exit(1);
         }
-        d.h2c(h.act_base, blob.data(), blob.size());
+        d.h2c(h.act_base, region.data(), region.size());
     }
     return h;
 }
 
-// Read the result rows back and compare every padded row. Returns the number of mismatches.
+// Read the result floats back and compare every (padded row, column) in row-major order. Returns mismatches.
 long check(const Dev & d, const Job & jb, const HwJob & h, const Counters & c, const char * tag,
            const std::vector<uint32_t> * exp_in = nullptr) {
     const int rows = jb.rows_padded();
-    AlignedBuf buf(((size_t)rows * 4 + 31) & ~(size_t)31);
+    const int floats = rows * jb.cols;
+    AlignedBuf buf(((size_t)floats * 4 + 31) & ~(size_t)31);
     d.c2h(h.res_base, buf.p, buf.n);
     long bad = 0;
-    for (int r = 0; r < rows; ++r) {
+    for (int i = 0; i < floats; ++i) {
         uint32_t got;
-        memcpy(&got, buf.p + 4 * r, 4);
-        const uint32_t exp = exp_in ? (*exp_in)[r] : refgen::dot_cpu(jb, r);
+        memcpy(&got, buf.p + 4 * i, 4);
+        const int r = i / jb.cols, col = i % jb.cols;
+        const uint32_t exp = exp_in ? (*exp_in)[i] : refgen::dot_cpu(jb, r, col);
         if (got != exp) {
-            if (bad < 5) fprintf(stderr, "  %s %s row %d: got %08x expected %08x\n", jb.name.c_str(), tag, r, got, exp);
+            if (bad < 5) {
+                fprintf(stderr, "  %s %s row %d col %d: got %08x expected %08x\n", jb.name.c_str(), tag, r, col, got,
+                        exp);
+            }
             ++bad;
         }
     }
     const uint32_t errs = (c.status >> 2) & 0x3f;  // ERR_SPECIAL .. ERR_STRAY
     if (errs) { fprintf(stderr, "  %s %s: STATUS error bits %02x\n", jb.name.c_str(), tag, errs); ++bad; }
     if (c.beats != h.w_len / 32) { fprintf(stderr, "  %s %s: BEATS_W %u\n", jb.name.c_str(), tag, c.beats); ++bad; }
-    if (c.rows != (uint32_t)rows) { fprintf(stderr, "  %s %s: ROWS_WR %u\n", jb.name.c_str(), tag, c.rows); ++bad; }
+    if (c.rows != (uint32_t)floats) { fprintf(stderr, "  %s %s: ROWS_WR %u\n", jb.name.c_str(), tag, c.rows); ++bad; }
     return bad;
 }
 
@@ -303,9 +312,10 @@ int mode_probe(const Dev & d, int iters) {
 
 // ---------------------------------------------------------------- H0
 int mode_id(const Dev & d) {
-    const uint32_t id = d.er(ID), params = d.er(PARAMS);
-    printf("ID %08x PARAMS %08x (R=%u LAT=%u log2 FDEPTH=%u NB_MAX=%u) STATUS %08x\n", id, params, params & 0xff,
-           (params >> 8) & 0xff, (params >> 16) & 0xff, params >> 24, d.er(STATUS));
+    const uint32_t id = d.er(ID), params = d.er(PARAMS), params2 = d.er(PARAMS2);
+    printf("ID %08x PARAMS %08x (R=%u LAT=%u log2 FDEPTH=%u NB_MAX=%u) PARAMS2 %08x (K_MAX=%u) STATUS %08x\n", id,
+           params, params & 0xff, (params >> 8) & 0xff, (params >> 16) & 0xff, params >> 24, params2,
+           params2 & 0xff, d.er(STATUS));
     if (id != ID_VALUE) {
         // On a shell without the engine this range belongs to another peripheral (the DDR4 reset GPIO aliases
         // over 0x4000..0x7FFF in the base design): never write it.
@@ -343,7 +353,7 @@ int mode_refgen(const Dev & d, uint64_t seed) {
         c = run_job(d, h2);
         bad += check(d, jb, h2, c, "resident");
         print_counters((jb.name + " resident").c_str(), h2, c);
-        rows += 2 * jb.rows_padded();
+        rows += 2 * jb.rows_padded() * jb.cols;
         w_base += ((uint64_t)h.w_len + 4095) & ~(uint64_t)4095;
         ++i;
     }
@@ -355,7 +365,7 @@ int mode_refgen(const Dev & d, uint64_t seed) {
 int mode_stress(const Dev & d, int njobs, uint64_t seed) {
     refgen::init(seed);
     auto & rng = refgen::rng();
-    struct Resident { bool valid = false; int K = 0; std::vector<uint8_t> act; } res[2];
+    struct Resident { bool valid = false; int K = 0; int cols = 0; std::vector<uint8_t> act; } res[2];
     long bad = 0, rows = 0;
     uint64_t bytes = 0;
     for (int n = 0; n < njobs; ++n) {
@@ -365,13 +375,13 @@ int mode_stress(const Dev & d, int njobs, uint64_t seed) {
         const bool reuse = res[sel].valid && (rng() % 10) < 3;
         if (reuse) {
             jb.K = res[sel].K;
-            jb.act = res[sel].act;
+            jb.cols = 1 + (int)(rng() % (uint64_t)res[sel].cols);  // resident columns cover up to the load
+            const int nb = jb.K / refgen::QK;
+            jb.act.assign((size_t)jb.cols * nb * refgen::Q8K_BYTES, 0);
+            std::memcpy(jb.act.data(), res[sel].act.data(), jb.act.size());
         } else {
             jb.K = refgen::QK * (int)(1 + rng() % 128);
-            std::vector<float> x(jb.K);
-            const float scale = (rng() % 4 == 0) ? 1e-3f : 1.0f;
-            for (auto & v : x) v = refgen::gauss() * scale;
-            refgen::quant_acts(jb, x);
+            refgen::quant_acts_multi(jb, 1 + (int)(rng() % 4));
         }
         jb.rows = 1 + (int)(rng() % 64);
         if (rng() % 2) refgen::quant_weights(jb);
@@ -385,9 +395,14 @@ int mode_stress(const Dev & d, int njobs, uint64_t seed) {
         const long b = check(d, jb, h, c, reuse ? "resident" : "load");
         if (b) print_counters(jb.name.c_str(), h, c);
         bad += b;
-        rows += jb.rows_padded();
+        rows += (long)jb.rows_padded() * jb.cols;
         bytes += w_len;
-        if (!reuse) { res[sel].valid = true; res[sel].K = jb.K; res[sel].act = jb.act; }
+        if (!reuse) {
+            res[sel].valid = true;
+            res[sel].K = jb.K;
+            res[sel].cols = jb.cols;
+            res[sel].act = jb.act;
+        }
         if ((n + 1) % 100 == 0) printf("  %d jobs, %ld rows, %ld mismatches\n", n + 1, rows, bad);
     }
     printf("H2 jobs=%d rows=%ld weight_bytes=%" PRIu64 " mismatches=%ld %s\n", njobs, rows, bytes, bad,
@@ -427,8 +442,11 @@ int mode_bw(const Dev & d, int mib, int calls) {
             print_counters("large", h, c);
         }
     }
-    // FFN slice shapes (13% of the 27B's ffn_up and ffn_down): per-call wall time with resident activations.
-    const struct { const char * name; int K, rows; } shapes[] = {{"ffn_up", 5120, 2264}, {"ffn_down", 17408, 668}};
+    // FFN slice shapes (13% of the 27B's ffn_up and ffn_down): per-call wall time with resident activations,
+    // single-column and K-column (one weight stream serves cols activation columns).
+    const struct { const char * name; int K, rows, cols; } shapes[] = {
+        {"ffn_up", 5120, 2264, 1}, {"ffn_up-k2", 5120, 2264, 2}, {"ffn_up-k4", 5120, 2264, 4},
+        {"ffn_down", 17408, 668, 1}};
     uint64_t w_base = 0x40000000;
     int sel = 0;
     for (auto & s : shapes) {
@@ -436,21 +454,20 @@ int mode_bw(const Dev & d, int mib, int calls) {
         jb.name = s.name;
         jb.K = s.K;
         jb.rows = s.rows;
-        std::vector<float> x(jb.K);
-        for (auto & v : x) v = refgen::gauss();
-        refgen::quant_acts(jb, x);
+        refgen::quant_acts_multi(jb, s.cols);
         refgen::raw_weights(jb, 1, 18);
         refgen::pad_rows(jb);
-        std::vector<uint32_t> exp(jb.rows_padded());
-        for (int r = 0; r < jb.rows_padded(); ++r) exp[r] = refgen::dot_cpu(jb, r);
+        std::vector<uint32_t> exp((size_t)jb.rows_padded() * jb.cols);
+        for (int r = 0; r < jb.rows_padded(); ++r)
+            for (int c = 0; c < jb.cols; ++c) exp[(size_t)r * jb.cols + c] = refgen::dot_cpu(jb, r, c);
         HwJob h = stage(d, jb, w_base, sel, true, 1);
-        const std::vector<uint8_t> blob = refgen::act_blob(jb);
+        const std::vector<uint8_t> region = refgen::act_region(jb);
         Stats wall, eng, call;
-        AlignedBuf out(((size_t)jb.rows_padded() * 4 + 31) & ~(size_t)31);
+        AlignedBuf out(((size_t)jb.rows_padded() * jb.cols * 4 + 31) & ~(size_t)31);
         for (int i = 0; i < calls; ++i) {
-            // one call as the llama.cpp hook would make it: activation H2C, job with LOAD_ACT, results C2H
+            // one call as the engine hook would make it: activation H2C, job with LOAD_ACT, results C2H
             const double t0 = now_us();
-            d.h2c(h.act_base, blob.data(), blob.size());
+            d.h2c(h.act_base, region.data(), region.size());
             h.load = true;
             const Counters c = run_job(d, h);
             d.c2h(h.res_base, out.p, out.n);
@@ -460,7 +477,7 @@ int mode_bw(const Dev & d, int mib, int calls) {
             bad += check(d, jb, h, c, "slice", &exp);
             if (i == 0) print_counters(s.name, h, c);
         }
-        printf("  %-8s %d calls: call median %.1f us p99 %.1f us | START..DONE median %.1f us | engine median %.1f us"
+        printf("  %-9s %d calls: call median %.1f us p99 %.1f us | START..DONE median %.1f us | engine median %.1f us"
                " | host overhead median %.1f us\n",
                s.name, calls, call.pct(0.5), call.pct(0.99), wall.pct(0.5), eng.pct(0.5),
                call.pct(0.5) - eng.pct(0.5));
