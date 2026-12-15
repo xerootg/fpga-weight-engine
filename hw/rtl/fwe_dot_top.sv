@@ -143,6 +143,7 @@ module fwe_dot_top #(
       beats_nz <= 1'b0;
       reserved <= '0;
       credit_ok <= 1'b1;
+      k_q <= KW'(1);  // defined reset value: the credit math reads k_q every cycle, also before any job
     end else begin
       done <= 1'b0;
       setup <= {setup[1:0], job_start};
@@ -161,11 +162,11 @@ module fwe_dot_top #(
         gn_q <= 24'(groups_q) * 24'(nb_q);
       end
       if (setup[1]) begin
+        blocks_q    <= 32'(gn_q) * R;
         rows_total  <= 32'(groups_q) * R;
         floats_last <= 32'(groups_q) * R * 32'(k_q) - 1;
       end
       if (setup[2]) begin
-        blocks_q   <= 32'(gn_q) * R;
         words_left <= blocks_q * 4;
         beats_left <= (blocks_q << 2) + (blocks_q >> 2);  // blocks * 17 / 4, exact for a multiple of 4
         words_nz   <= (blocks_q != 0);

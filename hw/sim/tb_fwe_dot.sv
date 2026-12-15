@@ -216,23 +216,45 @@ module tb_fwe_dot #(
     $finish;
   end
 
-  // Optional trace of internal events: +TRACE=<n> prints the first n block / row events.
+  // Optional trace of internal events: +TRACE=<n> prints the first n block / row events plus job milestones.
   int trace_n = 0, trace_cnt = 0;
+  bit seen_run = 0, seen_ra = 0, seen_push = 0, seen_done = 0;
   initial void'($value$plusargs("TRACE=%d", trace_n));
-  always @(posedge clk) if (trace_cnt < trace_n) begin
-    if (dut.g_col[0].col_blk_valid) begin
-      $display("[%0t] blk slot=%0d first=%0d last=%0d D=%08x(dv=%0d) L=%h", $time,
-               dut.g_col[0].col_blk_tag[3:2], dut.g_col[0].col_blk_tag[1], dut.g_col[0].col_blk_tag[0],
-               dut.d_val[0], dut.d_valid_c[0], dut.g_col[0].col_blk_Lf);
-      trace_cnt++;
+  always @(posedge clk) begin
+    if (trace_n > 0) begin
+      if (!seen_run && dut.run) begin
+        $display("[%0t] run risen", $time);
+        seen_run = 1;
+      end
+      if (!seen_ra && dut.ra_fire) begin
+        $display("[%0t] first ra_fire (words_left=%0d)", $time, dut.words_left);
+        seen_ra = 1;
+      end
+      if (!seen_push && dut.fifo_push) begin
+        $display("[%0t] first fifo_push (rows_pushed=%0d floats_last=%0d)", $time, dut.rows_pushed,
+                 dut.floats_last);
+        seen_push = 1;
+      end
+      if (!seen_done && dut.done) begin
+        $display("[%0t] done (rows_pushed=%0d)", $time, dut.rows_pushed);
+        seen_done = 1;
+      end
     end
-    if (dut.g_col[0].pair_valid) begin
-      $display("[%0t] pair idx=%0d lo=%08x hi=%08x", $time, dut.g_col[0].pair_idx, dut.g_col[0].pair_lo,
-               dut.g_col[0].pair_hi);
-    end
-    if (dut.res_valid) begin
-      $display("[%0t] res %08x", $time, dut.res_c[0]);
-      trace_cnt++;
+    if (trace_cnt < trace_n) begin
+      if (dut.g_col[0].col_blk_valid) begin
+        $display("[%0t] blk slot=%0d first=%0d last=%0d D=%08x(dv=%0d) L=%h", $time,
+                 dut.g_col[0].col_blk_tag[3:2], dut.g_col[0].col_blk_tag[1], dut.g_col[0].col_blk_tag[0],
+                 dut.d_val[0], dut.d_valid_c[0], dut.g_col[0].col_blk_Lf);
+        trace_cnt++;
+      end
+      if (dut.g_col[0].pair_valid) begin
+        $display("[%0t] pair idx=%0d lo=%08x hi=%08x", $time, dut.g_col[0].pair_idx, dut.g_col[0].pair_lo,
+                 dut.g_col[0].pair_hi);
+      end
+      if (dut.res_valid) begin
+        $display("[%0t] res %08x", $time, dut.res_c[0]);
+        trace_cnt++;
+      end
     end
   end
 
