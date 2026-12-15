@@ -121,10 +121,15 @@ module fwe_dot_top #(
   wire beat_fire = s_axis_w_tvalid && s_axis_w_tready;
   wire pop = m_axis_res_tvalid && m_axis_res_tready;
 
-  // result FIFO push (driven by the row packer below)
-  logic        fifo_push;
-  logic [31:0] fifo_data;
-  logic        fifo_last;
+  // result FIFO push (driven by the row packer below); the per-column valids and the row-packer push event
+  // are declared early because the job control counts rows pushed
+  logic [K_MAX-1:0] res_valid_c;
+  logic             res_valid;
+  wire              skb_push = res_valid;
+  logic             fifo_push;
+  logic [31:0]      fifo_data;
+  logic             fifo_last;
+  assign res_valid = res_valid_c[0];
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -188,6 +193,7 @@ module fwe_dot_top #(
           end
         end
         if (fifo_push) rows_pushed <= rows_pushed + 1;
+        if (skb_push) rows_skid <= rows_skid + 1;
         if (run && fifo_push && rows_pushed == floats_last) begin
           run  <= 1'b0;
           done <= 1'b1;
@@ -239,7 +245,6 @@ module fwe_dot_top #(
   logic [K_MAX-1:0][31:0]       d_val;
   logic [K_MAX-1:0]             blk_valid_c;
   logic [K_MAX-1:0]             lf_special_c, lf_overlap_c, rr_special_c;
-  logic [K_MAX-1:0]             res_valid_c;
   logic [K_MAX-1:0][31:0]       res_c;
 
   for (genvar c = 0; c < K_MAX; c++) begin : g_col
@@ -344,8 +349,6 @@ module fwe_dot_top #(
     assign res_c[c]        = col_res;
   end
 
-  wire res_valid = res_valid_c[0];
-
   // ---------------- row packer: k floats per row, one fp32 per cycle into the result FIFO ----------------
   logic [K_MAX-1:0][31:0] skb [SKB];
   logic         skb_last [SKB];
@@ -355,7 +358,6 @@ module fwe_dot_top #(
 
   localparam logic [SKAW:0] SKB_E = SKB'(SKB);
 
-  wire skb_push = res_valid;
   wire skb_full = (skb_wp != skb_rp) && ((skb_wp - skb_rp) == SKB_E);
 
   wire dr_en  = (skb_wp != skb_rp);
@@ -376,7 +378,6 @@ module fwe_dot_top #(
         skb[skb_wp[SKAW-1:0]]       <= res_c;
         skb_last[skb_wp[SKAW-1:0]]  <= (rows_skid == rows_total - 1);
         skb_wp <= skb_wp + 1'b1;
-        rows_skid <= rows_skid + 1;
       end
       if (fifo_push) begin
         dr_idx <= fifo_last ? 2'd0 : dr_idx + 2'd1;
