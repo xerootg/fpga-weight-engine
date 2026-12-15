@@ -27,6 +27,8 @@ module tb_fwe_dot #(
   logic [7:0]   cfg_nb;
   logic [15:0]  cfg_groups;
   logic         cfg_act_sel = 0, start = 0;
+  logic [2:0]   cfg_k = 1;         // single-column: the dot bench pins the M1 shape (docs/m2-kcolumn.md)
+  logic         act_wr_col, act_wd_col;
   logic         busy, done, err_special, err_align, err_internal;
 
   fwe_dot_top #(.R(R), .LAT(LAT), .FDEPTH(FDEPTH)) dut (.*);
