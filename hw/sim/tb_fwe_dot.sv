@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Full bench for fwe_dot_top against ggml reference vectors (host/refgen).
-// For each job in <VEC>/jobs.txt: load activations into one act_buf half (alternating), start, stream weight
-// beats with random valid gaps, drain results with random tready, compare every row bit for bit against ggml's
-// dispatched (x86 AVX2) kernel; also report the difference to the generic C kernel.
+// For each job in <VEC>/jobs.txt: load the activation columns into one act_buf half (alternating), start,
+// stream weight beats with random valid gaps, drain results with random tready, compare every (row, column)
+// result bit for bit against ggml's dispatched (x86 AVX2) kernel; also report the difference to the generic C
+// kernel. The 'ovf*' jobs are skipped here: they are ERR_SPECIAL flag tests run by tb_fwe_axi.
 // Plusargs: +VEC=<dir>  +SEED=<n>  +GAP=<percent idle input cycles>  +STALL=<percent tready low>
 `timescale 1ns / 1ps
 module tb_fwe_dot #(
@@ -37,7 +38,8 @@ module tb_fwe_dot #(
   int    gap_pct = 30, stall_pct = 30;
   int    seed = 1;
   int    max_jobs = 1000;
-  int    total_rows = 0, total_real_rows = 0, total_bad = 0, total_jobs = 0, flag_errors = 0, extra_rows = 0;
+  int    total_rows = 0, total_real_rows = 0, total_floats = 0, total_bad = 0, total_jobs = 0,
+         flag_errors = 0, extra_rows = 0;
   real   max_abs_err_cpu = 0.0, max_abs_err_gen = 0.0, max_rel_err_gen = 0.0;
   longint cycles_total = 0, beats_total = 0;
 
@@ -49,25 +51,29 @@ module tb_fwe_dot #(
     return x < 0 ? -x : x;
   endfunction
 
-  task automatic load_acts(input string name, input int nb, input bit sel);
+  task automatic load_acts(input string name, input int nb, input int cols, input bit sel);
     int fd, r;
     logic [511:0] q;
     logic [31:0] d;
     fd = $fopen({vec, "/", name, ".aq.hex"}, "r");
     if (fd == 0) $fatal(1, "missing %s.aq.hex", name);
-    for (int i = 0; i < 4 * nb; i++) begin
-      r = $fscanf(fd, "%h\n", q);
-      @(negedge clk);
-      act_wr_en = 1; act_wr_buf = sel; act_wr_addr = i[8:0]; act_wr_data = q;
+    for (int c = 0; c < cols; c++) begin
+      for (int i = 0; i < 4 * nb; i++) begin
+        r = $fscanf(fd, "%h\n", q);
+        @(negedge clk);
+        act_wr_en = 1; act_wr_buf = sel; act_wr_col = c[2:0]; act_wr_addr = i[8:0]; act_wr_data = q;
+      end
     end
     $fclose(fd);
     @(negedge clk);
     act_wr_en = 0;
     fd = $fopen({vec, "/", name, ".ad.hex"}, "r");
-    for (int j = 0; j < nb; j++) begin
-      r = $fscanf(fd, "%h\n", d);
-      @(negedge clk);
-      act_wd_en = 1; act_wd_buf = sel; act_wd_addr = j[6:0]; act_wd_data = d;
+    for (int c = 0; c < cols; c++) begin
+      for (int j = 0; j < nb; j++) begin
+        r = $fscanf(fd, "%h\n", d);
+        @(negedge clk);
+        act_wd_en = 1; act_wd_buf = sel; act_wd_col = c[2:0]; act_wd_addr = j[6:0]; act_wd_data = d;
+      end
     end
     $fclose(fd);
     @(negedge clk);
@@ -99,13 +105,14 @@ module tb_fwe_dot #(
     $fclose(fd);
   endtask
 
-  task automatic check_results(input string name, input int rows_padded, input int rows_real);
+  task automatic check_results(input string name, input int rows_padded, input int rows_real,
+                               input int cols);
     int fd, r, bad;
     logic [31:0] e_cpu, e_gen;
     bad = 0;
     fd = $fopen({vec, "/", name, ".exp.hex"}, "r");
     if (fd == 0) $fatal(1, "missing %s.exp.hex", name);
-    for (int i = 0; i < rows_padded; i++) begin
+    for (int i = 0; i < rows_padded * cols; i++) begin
       r = $fscanf(fd, "%h %h\n", e_cpu, e_gen);
       // random backpressure; outputs are sampled between negedge and posedge, where they are stable
       forever begin
@@ -114,15 +121,16 @@ module tb_fwe_dot #(
         #0.1;
         if (m_axis_res_tvalid && m_axis_res_tready) break;
       end
-      if (m_axis_res_tlast !== (i == rows_padded - 1)) begin
-        $display("  %s row %0d: tlast=%0d wrong", name, i, m_axis_res_tlast);
+      if (m_axis_res_tlast !== (i == rows_padded * cols - 1)) begin
+        $display("  %s row %0d col %0d: tlast=%0d wrong", name, i / cols, i % cols, m_axis_res_tlast);
         bad++;
       end
       if (m_axis_res_tdata !== e_cpu) begin
         bad++;
         if (bad <= 10)
-          $display("  %s row %0d: got %08x (%g) expected %08x (%g)%s", name, i, m_axis_res_tdata,
-                   f32(m_axis_res_tdata), e_cpu, f32(e_cpu), i >= rows_real ? " [padding row]" : "");
+          $display("  %s row %0d col %0d: got %08x (%g) expected %08x (%g)%s", name, i / cols, i % cols,
+                   m_axis_res_tdata, f32(m_axis_res_tdata), e_cpu, f32(e_cpu),
+                   i / cols >= rows_real ? " [padding row]" : "");
         if (fabs(f32(m_axis_res_tdata) - f32(e_cpu)) > max_abs_err_cpu)
           max_abs_err_cpu = fabs(f32(m_axis_res_tdata) - f32(e_cpu));
       end
@@ -137,7 +145,9 @@ module tb_fwe_dot #(
     total_bad += bad;
     total_rows += rows_padded;
     total_real_rows += rows_real;
-    $display("  %s: rows=%0d mismatches=%0d", name, rows_padded, bad);
+    total_floats += rows_padded * cols;
+    $display("  %s: rows=%0d cols=%0d results=%0d mismatches=%0d", name, rows_padded, cols,
+             rows_padded * cols, bad);
   endtask
 
   initial begin
@@ -162,17 +172,18 @@ module tb_fwe_dot #(
       int cols;
       r = $fscanf(fj, "%s %d %d %d %d %d\n", name, nb, groups, rows, beats, cols);
       if (r != 6) break;
-      if (cols != 1) continue;  // the dot bench pins the single-column shape (docs/m2-kcolumn.md)
-      load_acts(name, nb, total_jobs[0]);
+      if (name.substr(0, 2) == "ovf") continue;  // ERR_SPECIAL flag tests (tb_fwe_axi), not data tests
+      load_acts(name, nb, cols, total_jobs[0]);
       @(negedge clk);
-      cfg_nb = nb[7:0]; cfg_groups = groups[15:0]; cfg_act_sel = total_jobs[0]; start = 1;
+      cfg_nb = nb[7:0]; cfg_groups = groups[15:0]; cfg_k = 3'(cols); cfg_act_sel = total_jobs[0]; start = 1;
       @(negedge clk);
       start = 0;
       t0 = $time;
-      $display("[%0t] tb: job %s started (nb=%0d groups=%0d beats=%0d)", $time, name, nb, groups, beats);
+      $display("[%0t] tb: job %s started (nb=%0d groups=%0d beats=%0d cols=%0d)", $time, name, nb, groups,
+               beats, cols);
       fork
         drive_weights(name, beats);
-        check_results(name, groups * R, rows);
+        check_results(name, groups * R, rows, cols);
       join
       $display("[%0t] tb: job %s fork done", $time, name);
       cycles_total += ($time - t0) / 2;
@@ -208,9 +219,9 @@ module tb_fwe_dot #(
     end
     $fclose(fj);
 
-    $display("SUMMARY jobs=%0d rows=%0d (real %0d, padding %0d) mismatches=%0d extra_rows=%0d flag_errors=%0d",
-             total_jobs, total_rows, total_real_rows, total_rows - total_real_rows, total_bad, extra_rows,
-             flag_errors);
+    $display("SUMMARY jobs=%0d rows=%0d (real %0d, padding %0d) results=%0d mismatches=%0d extra_rows=%0d flag_errors=%0d",
+             total_jobs, total_rows, total_real_rows, total_rows - total_real_rows, total_floats, total_bad,
+             extra_rows, flag_errors);
     $display("SUMMARY max_abs_err_vs_cpu=%g max_abs_diff_vs_generic=%g max_rel_diff_vs_generic=%g",
              max_abs_err_cpu, max_abs_err_gen, max_rel_err_gen);
     $display("SUMMARY beats=%0d cycles=%0d (input duty %0d%%)", beats_total, cycles_total,

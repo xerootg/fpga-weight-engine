@@ -39,7 +39,7 @@ float gauss();
 uint16_t rand_fp16_finite(int emin, int emax);
 void raw_block(uint8_t * b, uint16_t d);
 void quant_acts(Job & jb, const std::vector<float> & x);
-void quant_acts_multi(Job & jb, int cols);    // cols gaussian activation columns into jb.act
+void quant_acts_multi(Job & jb, int cols, float scale = 1.0f);  // cols gaussian activation columns into jb.act
 void quant_weights(Job & jb);                 // gaussian weights through ggml's IQ4_XS quantizer
 void raw_weights(Job & jb, int emin, int emax);  // random raw blocks, fp16 d exponents in [emin, emax]
 void pad_rows(Job & jb);

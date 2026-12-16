@@ -15,6 +15,9 @@ mkdir -p "$VEC"
 "$here/run_sim.sh" "$VEC" all "SEED=$SEED"
 # Large result FIFO: the credit counter must not wrap at FDEPTH >= 2048.
 FDEPTH=4096 "$here/run_sim.sh" "$VEC" dot "SEED=$SEED"
+# Smallest result FIFO (the elaboration minimum R*K_MAX): the K-scaled credit must actually stall, with
+# K = 1..4 jobs reserving K*4 entries per row group against 16.
+FDEPTH=16 "$here/run_sim.sh" "$VEC" dot "SEED=$SEED"
 # AXI wrapper bench: random latency and stalls with 64-beat bursts, a burst length that is not a divisor of
 # 4 KiB (every weight region has bursts cut at the boundary), and a fast memory for the streaming rate.
 BURST=64 "$here/run_axi.sh" "$VEC" "SEED=$SEED"
