@@ -62,10 +62,10 @@ covers K blobs; result region end uses the K-scaled size (overlap rules unchange
 
 | Step | What | Where |
 |---|---|---|
-| KC1 | `fwe_dot_top`: K pipelines (act_buf x K, scale FMA x K, dot64 x K, lane_accum x K, conv x K, lane_fma x K, row_reduce x K), row-major packer, credit scaling | RTL |
-| KC2 | `fwe_axi_top`: `K` register, K-blob activation copy (column demux), resident `h_k` tracking, K-scaled checks, `PARAMS` | RTL |
-| KC3 | `tb_fwe_axi` + refgen: K = 1 regression (M1 bit-exact), K = 2 and K = 4 jobs against per-column AVX2 | sim |
-| KC4 | `run_all.sh` green on the box (XSIM, 4 GiB cap) | box |
+| KC1 | `fwe_dot_top`: K pipelines (act_buf x K, scale FMA x K, dot64 x K, lane_accum x K, conv x K, lane_fma x K, row_reduce x K), row-major packer, credit scaling | RTL | done |
+| KC2 | `fwe_axi_top`: `K` register, K-blob activation copy (column demux), resident `h_k` tracking, K-scaled checks, `PARAMS2` | RTL | done |
+| KC3 | `tb_fwe_axi` + refgen: K = 1 regression (M1 bit-exact), K = 2 and K = 4 jobs against per-column AVX2 | sim | done |
+| KC4 | `run_all.sh` green on the box (XSIM, 4 GiB cap): all 5 benches PASS, k256x4/k4096x2/k5120x4 bad=0 in every AXI profile | box | done 2026-12-15 |
 | KC5 | Board build + `fwe-test` K modes (H1K/H2K/H4K) | box, board |
 | KC6 | fwe-engine `backend-fpga` K-column jobs, `--fpga-max-k` above 1, live A/B | fwe-engine |
 
