@@ -78,6 +78,7 @@ module fwe_dot_top #(
   localparam int DLY = LAT - 8;            // int->fp32 conversion delay to meet D
   localparam int SKB = 2;                  // rows in flight between row_reduce and the result FIFO
   localparam int SKAW = $clog2(SKB);
+  localparam int DW = (K_MAX > 1) ? $clog2(K_MAX) : 1;  // row-packer float index: holds 0..K_MAX-1
 
   // ---------------- job registers and counters ----------------
   logic [KW-1:0] k_q;
@@ -355,7 +356,7 @@ module fwe_dot_top #(
   logic [K_MAX-1:0][31:0] skb [SKB];
   logic         skb_last [SKB];
   logic [SKAW:0] skb_wp, skb_rp;             // wrap by overflow
-  logic [1:0]   dr_idx;                      // float index within the row being drained
+  logic [DW-1:0] dr_idx;                     // float index within the row being drained
   logic         skb_overflow;
 
   localparam logic [SKAW:0] SKB_E = SKB'(SKB);
@@ -363,7 +364,7 @@ module fwe_dot_top #(
   wire skb_full = (skb_wp != skb_rp) && ((skb_wp - skb_rp) == SKB_E);
 
   wire dr_en   = (skb_wp != skb_rp);
-  wire row_end = (dr_idx == 2'(k_q - 1));   // last float of the row being drained
+  wire row_end = (dr_idx == (k_q - 1'b1));   // last float of the row being drained
   assign fifo_push = dr_en;
   assign fifo_data = skb[skb_rp[SKAW-1:0]][dr_idx];
   assign fifo_last = row_end && skb_last[skb_rp[SKAW-1:0]];   // tlast only on the job's final float
@@ -383,7 +384,7 @@ module fwe_dot_top #(
         skb_wp <= skb_wp + 1'b1;
       end
       if (fifo_push) begin
-        dr_idx <= row_end ? 2'd0 : dr_idx + 2'd1;
+        dr_idx <= row_end ? '0 : dr_idx + 1'b1;
         if (row_end) skb_rp <= skb_rp + 1'b1;
       end
     end

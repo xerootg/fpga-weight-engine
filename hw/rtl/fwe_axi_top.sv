@@ -523,6 +523,9 @@ module fwe_axi_top #(
         w_data <= s_axil_wdata;
       end
       if (s_axil_bvalid && s_axil_bready) s_axil_bvalid <= 1'b0;
+      // CLEAR also resets K to 1: the register is sticky across jobs, and M1-protocol hosts never write
+      // it, so a leftover K > 1 would corrupt every later K = 1 job of theirs until a reset.
+      if (ctrl_clear && !busy) r_k <= KW'(1);
       if (aw_got && w_got && !s_axil_bvalid) begin
         aw_got <= 1'b0;
         w_got <= 1'b0;
@@ -543,8 +546,8 @@ module fwe_axi_top #(
           11'h00B: r_res_base <= w_data;
           11'h00C: r_job_seq  <= w_data;
           11'h00D: r_scratch  <= w_data;
-          // K: columns per job, 1..K_MAX; out of range reads back 0, fails the check
-          11'h00E: r_k        <= (w_data[31:3] != 0) ? '0 : w_data[KW-1:0];
+          // K: columns per job, 1..K_MAX; 0 or above K_MAX reads back 0 and fails the check
+          11'h00E: r_k        <= (w_data > 32'(K_MAX)) ? '0 : w_data[KW-1:0];
           default: ;
         endcase
       end
