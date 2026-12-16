@@ -361,10 +361,11 @@ module fwe_dot_top #(
 
   wire skb_full = (skb_wp != skb_rp) && ((skb_wp - skb_rp) == SKB_E);
 
-  wire dr_en  = (skb_wp != skb_rp);
+  wire dr_en   = (skb_wp != skb_rp);
+  wire row_end = (dr_idx == 2'(k_q - 1));   // last float of the row being drained
   assign fifo_push = dr_en;
   assign fifo_data = skb[skb_rp[SKAW-1:0]][dr_idx];
-  assign fifo_last = (dr_idx == 2'(k_q - 1)) && skb_last[skb_rp[SKAW-1:0]];
+  assign fifo_last = row_end && skb_last[skb_rp[SKAW-1:0]];   // tlast only on the job's final float
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -381,8 +382,8 @@ module fwe_dot_top #(
         skb_wp <= skb_wp + 1'b1;
       end
       if (fifo_push) begin
-        dr_idx <= fifo_last ? 2'd0 : dr_idx + 2'd1;
-        if (fifo_last) skb_rp <= skb_rp + 1'b1;
+        dr_idx <= row_end ? 2'd0 : dr_idx + 2'd1;
+        if (row_end) skb_rp <= skb_rp + 1'b1;
       end
     end
   end
