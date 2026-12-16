@@ -150,6 +150,13 @@ struct Counters {
 uint32_t g_seq = 1;
 
 Counters run_job(const Dev & d, const HwJob & j) {
+    // Poison the result region (plus one beat) so a job that writes nothing, or lands elsewhere, fails the
+    // compare instead of reading the previous job's answer back.
+    {
+        const size_t floats = (size_t)j.groups * 4 * j.cols;
+        std::vector<uint8_t> poison(((floats * 4 + 31) & ~(size_t)31) + 32, 0xff);
+        d.h2c(j.res_base, poison.data(), poison.size());
+    }
     d.ew(W_BASE, (uint32_t)j.w_base);
     d.ew(W_LEN, j.w_len);
     d.ew(NB, j.nb);
@@ -198,8 +205,10 @@ void print_counters(const char * tag, const HwJob & j, const Counters & c) {
            c.stall_out, c.rd_lat, c.outst, c.act, c.drain, c.total, c.wall_us);
 }
 
-// Load a job's weights at w_base and (optionally) its activation into slot sel; returns the HwJob.
-HwJob stage(const Dev & d, const Job & jb, uint64_t w_base, int sel, bool load, int res_slot) {
+// Load a job's weights at w_base and (optionally) its activation into slot sel; returns the HwJob. res_max
+// bounds the result region (rows_padded * cols floats); mode_bw 'large' deliberately spans both result slots.
+HwJob stage(const Dev & d, const Job & jb, uint64_t w_base, int sel, bool load, int res_slot,
+            size_t res_max = RES_SLOT_BYTES) {
     const std::vector<uint8_t> stream = refgen::weight_stream(jb);
     d.h2c(w_base, stream.data(), stream.size());
     HwJob h;
@@ -213,6 +222,11 @@ HwJob stage(const Dev & d, const Job & jb, uint64_t w_base, int sel, bool load, 
     h.load = load;
     h.act_base = ACT_SLOT[sel];
     h.res_base = RES_SLOT[res_slot];
+    const size_t res_bytes = ((size_t)jb.rows_padded() * jb.cols * 4 + 31) & ~(size_t)31;
+    if (res_bytes > res_max) {
+        fprintf(stderr, "result region of %zu bytes does not fit a %" PRIu64 "-byte slot\n", res_bytes, res_max);
+        exit(1);
+    }
     if (load) {
         const std::vector<uint8_t> region = refgen::act_region(jb);
         if (region.size() > ACT_SLOT_BYTES) {
@@ -226,8 +240,9 @@ HwJob stage(const Dev & d, const Job & jb, uint64_t w_base, int sel, bool load, 
 }
 
 // Read the result floats back and compare every (padded row, column) in row-major order. Returns mismatches.
+// exp_errs: STATUS error bits the job is expected to raise (the 'ovf*' jobs set ERR_SPECIAL by design).
 long check(const Dev & d, const Job & jb, const HwJob & h, const Counters & c, const char * tag,
-           const std::vector<uint32_t> * exp_in = nullptr) {
+           const std::vector<uint32_t> * exp_in = nullptr, uint32_t exp_errs = 0) {
     const int rows = jb.rows_padded();
     const int floats = rows * jb.cols;
     AlignedBuf buf(((size_t)floats * 4 + 31) & ~(size_t)31);
@@ -247,7 +262,10 @@ long check(const Dev & d, const Job & jb, const HwJob & h, const Counters & c, c
         }
     }
     const uint32_t errs = (c.status >> 2) & 0x3f;  // ERR_SPECIAL .. ERR_STRAY
-    if (errs) { fprintf(stderr, "  %s %s: STATUS error bits %02x\n", jb.name.c_str(), tag, errs); ++bad; }
+    if ((errs & ~exp_errs) != 0 || (errs & exp_errs) != exp_errs) {
+        fprintf(stderr, "  %s %s: STATUS error bits %02x, expected %02x\n", jb.name.c_str(), tag, errs, exp_errs);
+        ++bad;
+    }
     if (c.beats != h.w_len / 32) { fprintf(stderr, "  %s %s: BEATS_W %u\n", jb.name.c_str(), tag, c.beats); ++bad; }
     if (c.rows != (uint32_t)floats) { fprintf(stderr, "  %s %s: ROWS_WR %u\n", jb.name.c_str(), tag, c.rows); ++bad; }
     return bad;
@@ -330,6 +348,18 @@ int mode_id(const Dev & d) {
         d.ew(SCRATCH, v);
         if (d.er(SCRATCH) != v) { fprintf(stderr, "SCRATCH wrote %08x read %08x\n", v, d.er(SCRATCH)); ++bad; }
     }
+    // K (docs/m2-kcolumn.md): 1..K_MAX reads back, 0 or above K_MAX reads back 0, an idle CTRL.CLEAR
+    // returns it to 1 (M1-protocol hosts never write K).
+    const uint32_t kmax = params2 & 0xff;
+    if (kmax < 1 || kmax > 8) { fprintf(stderr, "PARAMS2 K_MAX %u out of range\n", kmax); ++bad; }
+    for (uint32_t k = 0; k <= kmax + 2; ++k) {
+        d.ew(K_REG, k);
+        const uint32_t want = (k >= 1 && k <= kmax) ? k : 0;
+        if (d.er(K_REG) != want) { fprintf(stderr, "K wrote %u read %u\n", k, d.er(K_REG)); ++bad; }
+    }
+    d.ew(K_REG, kmax);
+    d.ew(CTRL, 4u);
+    if (d.er(K_REG) != 1) { fprintf(stderr, "K after CLEAR %u (expected 1)\n", d.er(K_REG)); ++bad; }
     const uint32_t f0 = d.er(FREE_LO);
     usleep(1000);
     const uint32_t f1 = d.er(FREE_LO);
@@ -342,25 +372,30 @@ int mode_id(const Dev & d) {
 int mode_refgen(const Dev & d, uint64_t seed) {
     refgen::init(seed);
     std::vector<Job> jobs = refgen::standard_jobs();
-    long bad = 0, rows = 0;
+    long bad = 0, rows = 0, results = 0;
     uint64_t w_base = 0;
     int i = 0;
     for (const Job & jb : jobs) {
         const int sel = i & 1;
+        // 'ovf*' jobs raise ERR_SPECIAL by design (row-reduce overflow from finite partials); everything
+        // else must complete with clean status.
+        const uint32_t ee = jb.name.rfind("ovf", 0) == 0 ? 0x1u : 0x0u;
         const HwJob h = stage(d, jb, w_base, sel, true, i & 1);
         Counters c = run_job(d, h);
-        bad += check(d, jb, h, c, "load");
+        bad += check(d, jb, h, c, "load", nullptr, ee);
         print_counters((jb.name + " load").c_str(), h, c);
         HwJob h2 = h;
         h2.load = false;
         c = run_job(d, h2);
-        bad += check(d, jb, h2, c, "resident");
+        bad += check(d, jb, h2, c, "resident", nullptr, ee);
         print_counters((jb.name + " resident").c_str(), h2, c);
-        rows += 2 * jb.rows_padded() * jb.cols;
+        rows += 2 * jb.rows_padded();
+        results += 2 * jb.rows_padded() * jb.cols;
         w_base += ((uint64_t)h.w_len + 4095) & ~(uint64_t)4095;
         ++i;
     }
-    printf("H1 jobs=%zu rows=%ld mismatches=%ld %s\n", 2 * jobs.size(), rows, bad, bad ? "FAIL" : "PASS");
+    printf("H1 jobs=%zu rows=%ld results=%ld mismatches=%ld %s\n", 2 * jobs.size(), rows, results, bad,
+           bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }
 
@@ -369,7 +404,7 @@ int mode_stress(const Dev & d, int njobs, uint64_t seed) {
     refgen::init(seed);
     auto & rng = refgen::rng();
     struct Resident { bool valid = false; int K = 0; int cols = 0; std::vector<uint8_t> act; } res[2];
-    long bad = 0, rows = 0;
+    long bad = 0, rows = 0, results = 0;
     uint64_t bytes = 0;
     for (int n = 0; n < njobs; ++n) {
         Job jb;
@@ -384,7 +419,7 @@ int mode_stress(const Dev & d, int njobs, uint64_t seed) {
             std::memcpy(jb.act.data(), res[sel].act.data(), jb.act.size());
         } else {
             jb.K = refgen::QK * (int)(1 + rng() % 128);
-            refgen::quant_acts_multi(jb, 1 + (int)(rng() % 4));
+            refgen::quant_acts_multi(jb, 1 + (int)(rng() % 4), (rng() % 4 == 0) ? 1e-3f : 1.0f);
         }
         jb.rows = 1 + (int)(rng() % 64);
         if (rng() % 2) refgen::quant_weights(jb);
@@ -398,7 +433,8 @@ int mode_stress(const Dev & d, int njobs, uint64_t seed) {
         const long b = check(d, jb, h, c, reuse ? "resident" : "load");
         if (b) print_counters(jb.name.c_str(), h, c);
         bad += b;
-        rows += (long)jb.rows_padded() * jb.cols;
+        rows += jb.rows_padded();
+        results += (long)jb.rows_padded() * jb.cols;
         bytes += w_len;
         if (!reuse) {
             res[sel].valid = true;
@@ -406,10 +442,11 @@ int mode_stress(const Dev & d, int njobs, uint64_t seed) {
             res[sel].cols = jb.cols;
             res[sel].act = jb.act;
         }
-        if ((n + 1) % 100 == 0) printf("  %d jobs, %ld rows, %ld mismatches\n", n + 1, rows, bad);
+        if ((n + 1) % 100 == 0) printf("  %d jobs, %ld rows, %ld results, %ld mismatches\n", n + 1, rows,
+                                       results, bad);
     }
-    printf("H2 jobs=%d rows=%ld weight_bytes=%" PRIu64 " mismatches=%ld %s\n", njobs, rows, bytes, bad,
-           bad ? "FAIL" : "PASS");
+    printf("H2 jobs=%d rows=%ld results=%ld weight_bytes=%" PRIu64 " mismatches=%ld %s\n", njobs, rows,
+           results, bytes, bad, bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }
 
@@ -436,7 +473,7 @@ int mode_bw(const Dev & d, int mib, int calls) {
         refgen::raw_weights(jb, 1, 18);
         std::vector<uint32_t> exp(jb.rows_padded());
         for (int r = 0; r < jb.rows_padded(); ++r) exp[r] = refgen::dot_cpu(jb, r);
-        HwJob h = stage(d, jb, 0, 0, true, 0);
+        HwJob h = stage(d, jb, 0, 0, true, 0, RES_SLOT_BYTES * 2);  // 'large' spans both result slots
         h.res_base = RES_SLOT[0];
         for (int rep = 0; rep < 3; ++rep) {
             h.load = rep == 0;
@@ -445,8 +482,10 @@ int mode_bw(const Dev & d, int mib, int calls) {
             print_counters("large", h, c);
         }
     }
-    // FFN slice shapes (13% of the 27B's ffn_up and ffn_down): per-call wall time with resident activations,
-    // single-column and K-column (one weight stream serves cols activation columns).
+    // FFN slice shapes (13% of the 27B's ffn_up and ffn_down): per-call wall time, single-column and
+    // K-column (one weight stream serves cols activation columns). The activation is re-uploaded (H2C) and
+    // LOAD_ACT set on every call, so the engine medians include the K-times-larger activation copy, not
+    // just the per-column pipelines.
     const struct { const char * name; int K, rows, cols; } shapes[] = {
         {"ffn_up", 5120, 2264, 1}, {"ffn_up-k2", 5120, 2264, 2}, {"ffn_up-k4", 5120, 2264, 4},
         {"ffn_down", 17408, 668, 1}};
@@ -515,8 +554,13 @@ int main(int argc, char ** argv) {
     if (!engine_present(d)) return 1;
     // start the sequence after the last echoed one, so a DONE left from an earlier run can never match
     g_seq = (d.er(STATUS) >> 16) + 1;
-    if (mode == "refgen") return mode_refgen(d, (uint64_t)arg(0, 12345));
-    if (mode == "stress") return mode_stress(d, (int)arg(0, 1000), (uint64_t)arg(1, 1));
-    if (mode == "bw") return mode_bw(d, (int)arg(0, 1024), (int)arg(1, 100));
-    usage(argv[0]);
+    int rc = 1;
+    if (mode == "refgen") rc = mode_refgen(d, (uint64_t)arg(0, 12345));
+    else if (mode == "stress") rc = mode_stress(d, (int)arg(0, 1000), (uint64_t)arg(1, 1));
+    else if (mode == "bw") rc = mode_bw(d, (int)arg(0, 1024), (int)arg(1, 100));
+    else usage(argv[0]);
+    // K is sticky across processes and M1-protocol hosts (fwe-engine backend-fpga, the llama hook) never
+    // write it: leave it at 1 so a host started after this test does not inherit the last job's K.
+    d.ew(K_REG, 1u);
+    return rc;
 }
