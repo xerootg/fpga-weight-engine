@@ -346,6 +346,7 @@ module fwe_dot_top #(
     assign blk_valid_c[c]  = col_blk_valid;
     assign lf_special_c[c] = lf_special;
     assign lf_overlap_c[c] = lf_overlap;
+    assign rr_special_c[c] = rr_special;
     assign res_valid_c[c]  = col_res_valid;
     assign res_c[c]        = col_res;
   end
