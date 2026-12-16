@@ -159,18 +159,22 @@ module tb_fwe_dot #(
     if (fj == 0) $fatal(1, "missing jobs.txt");
     void'($value$plusargs("MAXJOBS=%d", max_jobs));
     while (!$feof(fj) && total_jobs < max_jobs) begin
-      r = $fscanf(fj, "%s %d %d %d %d\n", name, nb, groups, rows, beats);
-      if (r != 5) break;
+      int cols;
+      r = $fscanf(fj, "%s %d %d %d %d %d\n", name, nb, groups, rows, beats, cols);
+      if (r != 6) break;
+      if (cols != 1) continue;  // the dot bench pins the single-column shape (docs/m2-kcolumn.md)
       load_acts(name, nb, total_jobs[0]);
       @(negedge clk);
       cfg_nb = nb[7:0]; cfg_groups = groups[15:0]; cfg_act_sel = total_jobs[0]; start = 1;
       @(negedge clk);
       start = 0;
       t0 = $time;
+      $display("[%0t] tb: job %s started (nb=%0d groups=%0d beats=%0d)", $time, name, nb, groups, beats);
       fork
         drive_weights(name, beats);
         check_results(name, groups * R, rows);
       join
+      $display("[%0t] tb: job %s fork done", $time, name);
       cycles_total += ($time - t0) / 2;
       beats_total += beats;
       // No result may follow the job's last row: hold tready high well past the pipeline latency.
