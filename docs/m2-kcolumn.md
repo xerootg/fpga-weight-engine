@@ -52,7 +52,7 @@ per-column result.
 |---|---|---|
 | 0x00E | `K` | new RW, columns per job, 1..K_MAX (out of range reads back 0 and fails the check) |
 | 0x00F | `PARAMS2` | new RO, [7:0] K_MAX (PARAMS keeps its M1 layout) |
-| 0x024 | `ACT_BASE` | column c blob at `ACT_BASE + c * act_beats * 32` |
+| 0x024 | `ACT_BASE` | column c blob at `ACT_BASE + c * act_beats * 32`; host slots widened to 256 KiB each (0x7FF0_0000 and 0x7FF4_0000, adjacent below the result slots; a K = 4, NB = 128 region is 133,120 bytes) |
 | 0x02C | `RES_BASE` | result region is `groups * 4 * K * 4` bytes (rows * K floats) |
 
 Checks added to `CHK3`: `1 <= j_k <= K_MAX`; without `LOAD_ACT`, `j_k <= h_k[j_sel]`; activation region end
@@ -66,7 +66,37 @@ covers K blobs; result region end uses the K-scaled size (overlap rules unchange
 | KC2 | `fwe_axi_top`: `K` register, K-blob activation copy (column demux), resident `h_k` tracking, K-scaled checks, `PARAMS2` | RTL | done |
 | KC3 | `tb_fwe_axi` + refgen: K = 1 regression (M1 bit-exact), K = 2 and K = 4 jobs against per-column AVX2 | sim | done |
 | KC4 | `run_all.sh` green on the box (XSIM, 4 GiB cap): all 5 benches PASS, k256x4/k4096x2/k5120x4 bad=0 in every AXI profile | box | done 2026-12-15 |
-| KC5 | Board build + `fwe-test` K modes (H1K/H2K/H4K) | box, board |
-| KC6 | fwe-engine `backend-fpga` K-column jobs, `--fpga-max-k` above 1, live A/B | fwe-engine |
+| KC5 | Board build + `fwe-test` K modes (H1K/H2K/H4K) | box, board | done 2026-12-15 |
+| KC6 | fwe-engine `backend-fpga` K-column jobs, `--fpga-max-k` above 1, live A/B | fwe-engine | - |
+
+## Measurements
+
+### Build (2026-12-15)
+
+Vivado 2026.1, `hw/shell/build_fwe.tcl`, 1 job: timing met at 333 MHz on the first try, WNS +0.056 ns,
+WHS +0.010 ns (tighter than the M1 build's +0.191: four more pipelines share the ui_clk). MIG calibrated
+at DDR4-2666, DQS gate tracking running.
+
+### Hardware tests (2026-12-15, xdma `poll_mode=1`)
+
+| test | result |
+|---|---|
+| H0 | ID/PARAMS/PARAMS2 read back (R=4, LAT=13, log2 FDEPTH=9, NB_MAX=128, K_MAX=4), PASS |
+| H1 refgen jobs | 24 jobs (12 shapes, load + resident), 584 rows, 0 mismatches, PASS |
+| H2 random stress, seed 777 | 1,000 jobs with random K 1..4, NB, groups, bases and resident reuse, 80,912 rows, 303.7 MB of weights, 0 mismatches, PASS |
+| H4 1 GiB stream | 7.66 GB/s, 0.719 beats/cycle, 0 mismatches, PASS (same as M1: the weight path is unchanged) |
+
+K-column per-call timings (H4, 100 calls each, `ffn_up` 2,264 rows x K = 5,120, resident activation):
+
+| shape | engine median | call median | host overhead |
+|---|---|---|---|
+| ffn_up K=1 | 805.5 us | 843.7 us | 38.1 us |
+| ffn_up K=2 | 807.1 us | 862.4 us | 55.2 us |
+| ffn_up K=4 | 810.4 us | 865.6 us | 55.2 us |
+
+One weight stream serves K columns at the same 7.6 GB/s, so the engine's effective weight rate scales
+with K: K=4 delivers about 30.5 GB/s of weight bytes per token against 7.6 GB/s at K=1. The extra
+engine time for K=4 is ~5 us (~0.6%) — the per-column pipelines add no stall on the board, matching the
+simulation. The host overhead grows slightly with K (the activation region is K times larger, one H2C).
 
 Results go back into this document as they are measured.

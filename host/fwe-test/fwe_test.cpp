@@ -56,11 +56,14 @@ constexpr double CLK_HZ = 333.25e6;         // MIG ui_clk with DDR4-2666 (block 
 
 // Host DDR4 map (section 3.3).
 constexpr uint64_t W_REGION_END = 0x7FF00000;
-constexpr uint64_t ACT_SLOT[2] = {0x7FF00000, 0x7FF10000};
-constexpr uint64_t ACT_SLOT_BYTES = 0x10000;
+// Milestone 2 K-column mode (docs/m2-kcolumn.md): the activation region holds K blobs, up to
+// 4 * 1040 * 32 = 133,120 bytes for NB = 128. The free space below the result slots is 512 KiB, so the
+// two slots are 256 KiB each and adjacent (regions are half-open; the engine refuses any real overlap).
+constexpr uint64_t ACT_SLOT[2] = {0x7FF00000, 0x7FF40000};
+constexpr uint64_t ACT_SLOT_BYTES = 0x40000;
 constexpr uint64_t RES_SLOT[2] = {0x7FF80000, 0x7FFC0000};
 constexpr uint64_t RES_SLOT_BYTES = 0x40000;
-static_assert((8 * 128 + 128 / 8) * 32 <= ACT_SLOT_BYTES, "an NB = 128 activation must fit a slot");
+static_assert((uint64_t)4 * (8 * 128 + 128 / 8) * 32 <= ACT_SLOT_BYTES, "a K = 4, NB = 128 activation region must fit a slot");
 static_assert(ACT_SLOT[1] + ACT_SLOT_BYTES <= RES_SLOT[0], "activation slots overlap the result slots");
 
 double now_us() {
