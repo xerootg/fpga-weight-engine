@@ -407,7 +407,8 @@ hw/sim/work/refgen/fmagen 200000 12345 > hw/sim/vectors/fma.hex
 hw/sim/run_sim.sh hw/sim/vectors all SEED=1 GAP=30 STALL=30
 # timing check of one block (out of context, 3.0 ns):
 vivado -mode batch -nojournal -source hw/syn/ooc_synth.tcl -tclargs fp32_fma build/ooc_fma hw/rtl/fp32_fma.sv
-FDEPTH=8 hw/sim/run_sim.sh hw/sim/vectors dot SEED=6 GAP=20 STALL=90
+# result-FIFO credit backpressure: FDEPTH at its minimum, R*K_MAX = 16
+FDEPTH=16 hw/sim/run_sim.sh hw/sim/vectors dot SEED=6 GAP=20 STALL=90
 ```
 
 `run_sim.sh` prints `FMA PASS` / `PASS` or `FAIL` with the first mismatching rows; `+TRACE=<n>` prints internal

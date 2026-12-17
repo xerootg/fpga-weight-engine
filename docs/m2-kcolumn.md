@@ -16,11 +16,12 @@ per-column result.
 
 ## Decisions
 
-1. **K_MAX = 4 build-time, K runtime 1..4.** The per-column cost from the M1 utilization split is about 8.8 k
-   LUTs + 16 RAMB36 per column without DSP packing (dot64 0.8 k, lane_accum 0.5 k, five fp32_fma ~7.5 k,
-   act_buf 16 RAMB36); K = 4 lands near 45 k engine LUTs (~39% of the chip with the shell). DSP48E2 packing
-   (two MACs per DSP, shared weight operand) is a later pass; it only pays from K = 4 and is pure area, not
-   protocol.
+1. **K_MAX = 4 build-time, K runtime 1..4.** The pre-build estimate of ~8.8 k LUTs + 16 RAMB36 per column
+   (dot64 0.8 k, lane_accum 0.5 k, five fp32_fma ~7.5 k, act_buf 16 RAMB36) was well off: the routed
+   2026-12-15 build measures `fwe_0` at 62,495 LUTs against M1's 19,144 — about 14.4 k LUTs per added
+   column (the estimate missed decode/tag fanout and per-column control). Whole-design: 102,226 CLB LUTs
+   (47.12%), 137.5 BRAM tiles, 118 DSPs; see Build below. DSP48E2 packing (two MACs per DSP, shared weight
+   operand) is a later pass; it only pays from K = 4 and is pure area, not protocol.
 2. **Row-major result stream, `fwe_axi_wr` unchanged.** All K columns share the weight path and therefore
    produce each row's K floats in the same cycle (identical pipeline latencies, same tags). The dot top pushes
    them row-major (row 0 columns 0..K-1, row 1 columns 0..K-1, ...) into the existing result FIFO at one fp32
@@ -34,8 +35,10 @@ per-column result.
    padded fp32 scales) sits at `ACT_BASE + c * blob_bytes`, `blob_bytes = act_beats * 32`. `LOAD_ACT` copies all
    K blobs. The resident-half check tracks the K of the last load per half: a job without `LOAD_ACT` may only
    use `j_k <= h_k[half]` (columns beyond the last load would read stale data).
-5. **New register `K` at 0x00E** (RW, 1..K_MAX; 0 or above K_MAX fails the configuration check like `NB`).
-   `PARAMS` exposes K_MAX in bits [15:8] (was reserved 0). `W_LEN`, `NB`, `GROUPS` are per-column and unchanged.
+5. **New register `K` at byte offset 0x038** (word index 0x00E; RW, 1..K_MAX; 0 or above K_MAX reads back 0
+   and fails the configuration check like `NB`). K_MAX is exposed in the new read-only `PARAMS2` at byte
+   offset 0x03C, bits [7:0]. `PARAMS` keeps its M1 layout: [15:8] is LAT, not K_MAX. `W_LEN`, `NB`,
+   `GROUPS` are per-column and unchanged.
 6. **Bit-exactness scope.** K = 1 must reproduce M1 bit for bit (the K = 1 build is the regression gate). For
    K = 2..4 every (row, column) is exact against the per-column AVX2 `vec_dot` order. ggml's tiled kernel for
    ne11 >= 8 has a different float order; K_MAX = 4 stays inside the `vec_dot` regime.
@@ -50,43 +53,57 @@ per-column result.
 
 | Offset | Name | Change |
 |---|---|---|
-| 0x00E | `K` | new RW, columns per job, 1..K_MAX (out of range reads back 0 and fails the check) |
-| 0x00F | `PARAMS2` | new RO, [7:0] K_MAX (PARAMS keeps its M1 layout) |
+| 0x038 | `K` | new RW, columns per job, 1..K_MAX; 0 or above K_MAX reads back 0 and fails the check. Sticky across jobs: `CTRL.CLEAR` (while idle) or reset returns it to 1, so M1-protocol hosts that never write `K` recover |
+| 0x03C | `PARAMS2` | new RO, [7:0] K_MAX (PARAMS keeps its M1 layout) |
 | 0x024 | `ACT_BASE` | column c blob at `ACT_BASE + c * act_beats * 32`; host slots widened to 256 KiB each (0x7FF0_0000 and 0x7FF4_0000, adjacent below the result slots; a K = 4, NB = 128 region is 133,120 bytes) |
 | 0x02C | `RES_BASE` | result region is `groups * 4 * K * 4` bytes (rows * K floats) |
+| 0x060 | `ROWS_WR` | unchanged address; now counts fp32 results written, i.e. rows × K per job (M1 counted rows) |
 
 Checks added to `CHK3`: `1 <= j_k <= K_MAX`; without `LOAD_ACT`, `j_k <= h_k[j_sel]`; activation region end
 covers K blobs; result region end uses the K-scaled size (overlap rules unchanged).
 
 ## Work order
 
-| Step | What | Where |
-|---|---|---|
+| Step | What | Where | Status |
+|---|---|---|---|
 | KC1 | `fwe_dot_top`: K pipelines (act_buf x K, scale FMA x K, dot64 x K, lane_accum x K, conv x K, lane_fma x K, row_reduce x K), row-major packer, credit scaling | RTL | done |
 | KC2 | `fwe_axi_top`: `K` register, K-blob activation copy (column demux), resident `h_k` tracking, K-scaled checks, `PARAMS2` | RTL | done |
 | KC3 | `tb_fwe_axi` + refgen: K = 1 regression (M1 bit-exact), K = 2 and K = 4 jobs against per-column AVX2 | sim | done |
 | KC4 | `run_all.sh` green on the box (XSIM, 4 GiB cap): all 5 benches PASS, k256x4/k4096x2/k5120x4 bad=0 in every AXI profile | box | done 2026-12-15 |
+| KC4a | Audit fixes: `rr_special_c` driven (row-reduce overflow raised no `ERR_SPECIAL`), K = 3 and NB = 128 K-column shapes, K-column dot bench at FDEPTH = 16, K-scaled bound/overlap refusals, per-column `ERR_SPECIAL`, K read-back and `CLEAR` | RTL, sim | done 2026-12-16 |
 | KC5 | Board build + `fwe-test` K modes (H1K/H2K/H4K) | box, board | done 2026-12-15 |
 | KC6 | fwe-engine `backend-fpga` K-column jobs, `--fpga-max-k` above 1, live A/B | fwe-engine | - |
+
+**Hosts must write `K` before every job.** `K` is sticky: it keeps its value across jobs and processes, and
+only an idle `CTRL.CLEAR` or a reset returns it to 1. The M1-protocol hosts write neither `K` nor `CLEAR` —
+`fwe-engine` `backend-fpga` (`crates/backend-fpga/src/xdma.rs` register list: no 0x038, `CTRL` only 1 or 3)
+and the llama.cpp hook (`CTRL` only 1 or 3) — so the `CLEAR` reset does not protect them on its own: after any
+K > 1 job, every later K = 1 job of theirs computes rows × K results and fails the `ROWS_WR` check (or,
+without the check, misreads the result layout) until `K` is rewritten, `CLEAR` is issued or the bitstream
+is reloaded. `fwe-test` writes `K = 1` before it exits, so a test run leaves the M1 path usable. KC6 must
+write `K` (1 or the job's K) before every `START`.
 
 ## Measurements
 
 ### Build (2026-12-15)
 
-Vivado 2026.1, `hw/shell/build_fwe.tcl`, 1 job: timing met at 333 MHz on the first try, WNS +0.056 ns,
-WHS +0.010 ns (tighter than the M1 build's +0.191: four more pipelines share the ui_clk). MIG calibrated
-at DDR4-2666, DQS gate tracking running.
+Vivado 2026.1, `hw/shell/build_fwe.tcl`, 1 job: timing met at 333 MHz on the first try, WNS +0.056 ns
+(M1 build: +0.191), WHS +0.010 ns (unchanged from M1). Utilization (utilization_placed.rpt /
+util_hier.rpt): 102,226 CLB LUTs (47.12%), 137.5 BRAM tiles, 118 DSPs; `fwe_0` 62,495 LUTs (M1: 19,144).
+MIG calibrated at DDR4-2666, DQS gate tracking running.
 
-### Hardware tests (2026-12-15, xdma `poll_mode=1`)
+### Hardware tests (2026-12-15, xdma `poll_mode=1`; H1/H2/H4 logs in `~/fwe-run/logs/2026-12-15/` on the board host)
 
 | test | result |
 |---|---|
-| H0 | ID/PARAMS/PARAMS2 read back (R=4, LAT=13, log2 FDEPTH=9, NB_MAX=128, K_MAX=4), PASS |
-| H1 refgen jobs | 24 jobs (12 shapes, load + resident), 584 rows, 0 mismatches, PASS |
-| H2 random stress, seed 777 | 1,000 jobs with random K 1..4, NB, groups, bases and resident reuse, 80,912 rows, 303.7 MB of weights, 0 mismatches, PASS |
+| H0 | ID/PARAMS/PARAMS2 read back (R=4, LAT=13, log2 FDEPTH=9, NB_MAX=128, K_MAX=4), PASS — output not saved; re-run and logged on 2026-12-16 below |
+| H1 refgen jobs | 24 jobs (12 shapes, load + resident), 416 rows / 584 results (rows x K), 0 mismatches, PASS |
+| H2 random stress, seed 777 | 1,000 jobs with random K 1..4, NB, groups, bases and resident reuse, 80,912 results (rows x K), 303.7 MB of weights, 0 mismatches, PASS |
 | H4 1 GiB stream | 7.66 GB/s, 0.719 beats/cycle, 0 mismatches, PASS (same as M1: the weight path is unchanged) |
 
-K-column per-call timings (H4, 100 calls each, `ffn_up` 2,264 rows x K = 5,120, resident activation):
+K-column per-call timings (H4, 100 calls each, `ffn_up` 2,264 rows x K = 5,120; the activation is
+re-uploaded — H2C plus `LOAD_ACT` — on every call, so the engine medians include the K-times-larger
+activation copy and its first-read latency, not just the per-column pipelines):
 
 | shape | engine median | call median | host overhead |
 |---|---|---|---|
@@ -96,7 +113,8 @@ K-column per-call timings (H4, 100 calls each, `ffn_up` 2,264 rows x K = 5,120, 
 
 One weight stream serves K columns at the same 7.6 GB/s, so the engine's effective weight rate scales
 with K: K=4 delivers about 30.5 GB/s of weight bytes per token against 7.6 GB/s at K=1. The extra
-engine time for K=4 is ~5 us (~0.6%) — the per-column pipelines add no stall on the board, matching the
-simulation. The host overhead grows slightly with K (the activation region is K times larger, one H2C).
+engine time for K=4 is ~5 us (~0.6%), most of it the larger activation copy and read latency (the
+per-column pipelines add no stall on the board, matching the simulation). The host overhead is a flat
+step from K=1 to K>1 (38.1 -> 55.2 us, identical at K=2 and K=4), not a per-column cost.
 
 Results go back into this document as they are measured.
