@@ -85,7 +85,39 @@ write `K` (1 or the job's K) before every `START`.
 
 ## Measurements
 
-### Build (2026-12-15)
+### Build (2026-12-16, audit fixes)
+
+Same flow (`hw/shell/build_fwe.tcl`, 1 job) at commit f8c0af5's RTL: timing met at 333 MHz, WNS +0.018 ns,
+WHS +0.010 ns. 102,328 CLB LUTs (47.16%), 137.5 BRAM tiles, 118 DSPs; `fwe_0` 62,620 LUTs (+125 for the
+driven `rr_special` paths). The `fwe_0` synthesis log no longer reports `Synth 8-3848 Net rr_special_c ... does
+not have driver` (the 2026-12-15 build did). Bitstream sha256 `e30714f7448d88e7...`; the 2026-12-15 bitstream
+and project are archived in `~/fpga-build/fwe/adbea34/` on the board host.
+
+### Hardware tests (2026-12-16, xdma `poll_mode=1`, logs in `~/fwe-run/logs/2026-12-16/` on the board host)
+
+| test | result |
+|---|---|
+| H0 | ID `FWE1`, PARAMS R=4, LAT=13, log2 FDEPTH=9, NB_MAX=128, PARAMS2 K_MAX=4; K read-back 0..6 and `CLEAR` -> K = 1; PASS (`h0.log`) |
+| H1 refgen jobs | 32 jobs (16 shapes incl. k1024x3, k32768x4, ovfk1/ovfk2, load + resident), 488 rows / 808 results, 0 mismatches; the ovf jobs raise `ERR_SPECIAL` as expected; PASS (`h1.log`) |
+| H2 random stress, seed 777 | 1,000 jobs, random K 1..4, 1e-3 activations in a quarter of the loads, result slot poisoned before every job: 33,296 rows / 75,872 results, 299.5 MB of weights, 0 mismatches, PASS (`h2.log`) |
+| H4 1 GiB stream | 7.66 GB/s, 0.719 beats/cycle, 0 mismatches, PASS (`h4.log`) |
+
+H4 per-call (100 calls, activation H2C + `LOAD_ACT` every call; the result poisoning runs outside the timed
+call):
+
+| shape | engine median | call median | host overhead |
+|---|---|---|---|
+| ffn_up K=1 | 805.5 us | 842.9 us | 37.4 us |
+| ffn_up K=2 | 807.2 us | 847.9 us | 40.8 us |
+| ffn_up K=4 | 810.4 us | 859.6 us | 49.2 us |
+| ffn_down K=1 | 809.1 us | 848.3 us | 39.2 us |
+
+Engine medians match 2026-12-15 to 0.1 us. The host overhead differs from the 2026-12-15 run (38.1 / 55.2 /
+55.2 us): here it grows with K, there it was a flat step, so the host-side split is run-to-run noise at this
+size and needs more calls before it is quoted. A first pass of this run (`run1-poison-in-timed-call/`) had the
+result poisoning inside the timed call and is not used for timings; its H0/H1/H2/H4 also passed.
+
+### Build (2026-12-15, commit adbea34)
 
 Vivado 2026.1, `hw/shell/build_fwe.tcl`, 1 job: timing met at 333 MHz on the first try, WNS +0.056 ns
 (M1 build: +0.191), WHS +0.010 ns (unchanged from M1). Utilization (utilization_placed.rpt /
@@ -114,7 +146,8 @@ activation copy and its first-read latency, not just the per-column pipelines):
 One weight stream serves K columns at the same 7.6 GB/s, so the engine's effective weight rate scales
 with K: K=4 delivers about 30.5 GB/s of weight bytes per token against 7.6 GB/s at K=1. The extra
 engine time for K=4 is ~5 us (~0.6%), most of it the larger activation copy and read latency (the
-per-column pipelines add no stall on the board, matching the simulation). The host overhead is a flat
-step from K=1 to K>1 (38.1 -> 55.2 us, identical at K=2 and K=4), not a per-column cost.
+per-column pipelines add no stall on the board, matching the simulation). In this run the host overhead was a
+flat step from K=1 to K>1 (38.1 -> 55.2 us, identical at K=2 and K=4); the 2026-12-16 run above measured
+37.4 / 40.8 / 49.2 us instead, so neither shape is established.
 
 Results go back into this document as they are measured.
