@@ -149,14 +149,15 @@ struct Counters {
 
 uint32_t g_seq = 1;
 
+// Poison the result region (plus one beat) so a job that writes nothing, or lands elsewhere, fails the compare
+// instead of reading the previous job's answer back. Kept out of run_job so timed calls do not include it.
+void poison_results(const Dev & d, const HwJob & j) {
+    const size_t floats = (size_t)j.groups * 4 * j.cols;
+    std::vector<uint8_t> poison(((floats * 4 + 31) & ~(size_t)31) + 32, 0xff);
+    d.h2c(j.res_base, poison.data(), poison.size());
+}
+
 Counters run_job(const Dev & d, const HwJob & j) {
-    // Poison the result region (plus one beat) so a job that writes nothing, or lands elsewhere, fails the
-    // compare instead of reading the previous job's answer back.
-    {
-        const size_t floats = (size_t)j.groups * 4 * j.cols;
-        std::vector<uint8_t> poison(((floats * 4 + 31) & ~(size_t)31) + 32, 0xff);
-        d.h2c(j.res_base, poison.data(), poison.size());
-    }
     d.ew(W_BASE, (uint32_t)j.w_base);
     d.ew(W_LEN, j.w_len);
     d.ew(NB, j.nb);
@@ -381,11 +382,13 @@ int mode_refgen(const Dev & d, uint64_t seed) {
         // else must complete with clean status.
         const uint32_t ee = jb.name.rfind("ovf", 0) == 0 ? 0x1u : 0x0u;
         const HwJob h = stage(d, jb, w_base, sel, true, i & 1);
+        poison_results(d, h);
         Counters c = run_job(d, h);
         bad += check(d, jb, h, c, "load", nullptr, ee);
         print_counters((jb.name + " load").c_str(), h, c);
         HwJob h2 = h;
         h2.load = false;
+        poison_results(d, h2);
         c = run_job(d, h2);
         bad += check(d, jb, h2, c, "resident", nullptr, ee);
         print_counters((jb.name + " resident").c_str(), h2, c);
@@ -429,6 +432,7 @@ int mode_stress(const Dev & d, int njobs, uint64_t seed) {
         const uint64_t slots = (W_REGION_END - w_len) / 4096;
         const uint64_t w_base = (rng() % slots) * 4096;
         const HwJob h = stage(d, jb, w_base, sel, !reuse, (int)(rng() & 1));
+        poison_results(d, h);
         const Counters c = run_job(d, h);
         const long b = check(d, jb, h, c, reuse ? "resident" : "load");
         if (b) print_counters(jb.name.c_str(), h, c);
@@ -477,6 +481,7 @@ int mode_bw(const Dev & d, int mib, int calls) {
         h.res_base = RES_SLOT[0];
         for (int rep = 0; rep < 3; ++rep) {
             h.load = rep == 0;
+            poison_results(d, h);
             const Counters c = run_job(d, h);
             bad += check(d, jb, h, c, "large", &exp);
             print_counters("large", h, c);
@@ -507,6 +512,7 @@ int mode_bw(const Dev & d, int mib, int calls) {
         Stats wall, eng, call;
         AlignedBuf out(((size_t)jb.rows_padded() * jb.cols * 4 + 31) & ~(size_t)31);
         for (int i = 0; i < calls; ++i) {
+            poison_results(d, h);  // untimed
             // one call as the engine hook would make it: activation H2C, job with LOAD_ACT, results C2H
             const double t0 = now_us();
             d.h2c(h.act_base, region.data(), region.size());
