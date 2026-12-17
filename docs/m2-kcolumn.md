@@ -72,7 +72,7 @@ covers K blobs; result region end uses the K-scaled size (overlap rules unchange
 | KC4 | `run_all.sh` green on the box (XSIM, 4 GiB cap): all 5 benches PASS, k256x4/k4096x2/k5120x4 bad=0 in every AXI profile | box | done 2026-12-15 |
 | KC4a | Audit fixes: `rr_special_c` driven (row-reduce overflow raised no `ERR_SPECIAL`), K = 3 and NB = 128 K-column shapes, K-column dot bench at FDEPTH = 16, K-scaled bound/overlap refusals, per-column `ERR_SPECIAL`, K read-back and `CLEAR` | RTL, sim | done 2026-12-16 |
 | KC5 | Board build + `fwe-test` K modes (H1K/H2K/H4K) | box, board | done 2026-12-15 |
-| KC6 | fwe-engine `backend-fpga` K-column jobs, `--fpga-max-k` above 1, live A/B | fwe-engine | - |
+| KC6 | fwe-engine `backend-fpga` K-column jobs, `--fpga-max-k` above 1, live A/B | fwe-engine | done 2026-12-17 ([fwe-engine #28](https://github.com/xerootg/fwe-engine/pull/28)) |
 
 **Hosts must write `K` before every job.** `K` is sticky: it keeps its value across jobs and processes, and
 only an idle `CTRL.CLEAR` or a reset returns it to 1. The engine latches `K` at `START`, so a host may write it
@@ -83,11 +83,33 @@ at any time. Current state of each host:
 - `fwe-test` writes each job's `K`, and puts `K` back to 1 on a normal return, on `exit()` after an error,
   and on SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGABRT, SIGSEGV and SIGBUS. Checked on the board on 2026-12-17: `K` read 1..4 during
   `stress`, and 1 after a SIGINT mid-run. SIGKILL cannot be caught, which is why every host must write `K`.
-- `fwe-engine` `backend-fpga` does not write `K` yet (`crates/backend-fpga/src/xdma.rs`: no 0x038, `CTRL`
-  only 1 or 3). After a K > 1 job left by a killed process, its K = 1 jobs fail the region checks or the
-  `ROWS_WR` check until `K` is rewritten. KC6 must write `K` (1 or the job's K) before every `START`.
+- `fwe-engine` `backend-fpga` (KC6, [fwe-engine #28](https://github.com/xerootg/fwe-engine/pull/28)) reads
+  `K_MAX` from `PARAMS2[7:0]` at open (0, an M1 bitstream, means one column) and writes the job's `K` before
+  every `START`, outside its register shadow cache, so a `K` left by a killed process never reaches a job.
+  A batch wider than `K_MAX` is split into jobs of at most `K_MAX` columns. On `Drop` it writes `K = 1` back
+  when the engine is idle, for hosts that never write `K`.
 
 ## Measurements
+
+### KC6 host integration (2026-12-17, logs in `~/fwe-run/logs/2026-12-17/kc6/` on the board host)
+
+`fwe verify-fpga` (fwe-engine #28 build, engine `K_MAX` = 4): bit-exact against the CPU reference for K = 1..8
+at 128x5120, 2264x5120 and 1912x17408 (K = 5..8 run as two jobs), plus the live CPU + FPGA split at K = 3.
+A repeated batch reuses the resident activations (0 loads) for K <= 4 and reloads once per job above that.
+Engine time at 2264x5120: 805.8 us at K = 1, 810.5 us at K = 4, so four columns cost about 0.6% more than one.
+
+Live A/B, Qwen3.8-27B, CPU + FPGA with no GPU, `--use-mtp --fpga-share 0.11 --fpga-max-k 4`, 64 tokens
+greedy, two runs each, origin/main (one job per column) against the K-column build:
+
+| | main | K-column |
+|---|---|---|
+| decode | 1.51 / 1.49 tok/s | 1.66 / 1.56 tok/s |
+| FPGA wait | 64.7 / 66.2 ms/step | 4.4 / 3.4 ms/step |
+| FPGA jobs | 11,440 | 5,808 |
+| token ids | identical | identical |
+
+These runs shared CPU cores with a production service and had no GPU, so the absolute tok/s is not
+representative; the FPGA wait and job count are the result.
 
 ### Build (2026-12-16, audit fixes)
 
