@@ -51,7 +51,7 @@ constexpr uint32_t ENG = 0x6000;
 enum Reg : uint32_t {
     ID = 0x000, CTRL = 0x008, STATUS = 0x00C, W_BASE = 0x010, W_LEN = 0x014, NB = 0x018, GROUPS = 0x01C,
     ACT_SEL = 0x020, ACT_BASE = 0x024, ACT_NB = 0x028, RES_BASE = 0x02C, JOB_SEQ = 0x030, CYC_TOTAL = 0x040,
-    BEATS_W = 0x04C, ROWS_WR = 0x060,
+    K = 0x038, BEATS_W = 0x04C, ROWS_WR = 0x060,
 };
 constexpr uint32_t ID_VALUE = 0x46574531;  // "FWE1"
 constexpr double CLK_HZ = 333.25e6;
@@ -554,6 +554,10 @@ void fwe_hook_start(const struct fwe_slice * cs, const void * act_q8k, float * d
     cfg(ACT_BASE, (uint32_t)ACT_SLOT);
     cfg(ACT_NB, (uint32_t)s->nb);
     cfg(RES_BASE, (uint32_t)RES_SLOT);
+    // M2 bitstreams keep K (activation columns per job) across jobs and processes, so another host can
+    // leave it above 1. Write it on every job, past the shadow cache; on an M1 bitstream 0x038 is unmapped
+    // and the write is ignored.
+    d.ew(K, 1u);
     d.ew(JOB_SEQ, g.seq);
     d.ew(CTRL, g.cur_load ? 3u : 1u);
     g.shadow_valid = true;

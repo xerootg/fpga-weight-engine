@@ -163,8 +163,8 @@ rows.
 | Range | Use |
 |---|---|
 | `0x0000_0000 .. 0x7FEF_FFFF` | weight slices, each matrix 4 KiB aligned |
-| `0x7FF0_0000`, `0x7FF1_0000` | activation slots 0 and 1 (64 KiB each; the largest blob, NB = 128, is 33,280 B) |
-| `0x7FF8_0000`, `0x7FFC_0000` | result slots 0 and 1 (256 KiB each, 65,536 rows) |
+| `0x7FF0_0000`, `0x7FF4_0000` | activation slots 0 and 1 — widened to 256 KiB each in M2 (`docs/m2-kcolumn.md`); the largest region, K = 4 with NB = 128, is 133,120 B |
+| `0x7FF8_0000`, `0x7FFC_0000` | result slots 0 and 1 (256 KiB each); since M2 a job's result region is rows × K fp32 results — 65,536 results per slot, i.e. 16,384 rows at K = 4 |
 
 ## 4. Control and status registers
 
@@ -195,7 +195,7 @@ registers are ignored; unmapped offsets read 0 with `OKAY` (no `SLVERR`, so a st
 | 0x054 | `STALL_OUT` | RO | weight phase, after the first weight beat is accepted: `rd_fifo` not empty but the engine not ready (result credit or realign) |
 | 0x058 | `RD_LAT_FIRST` | RO | first weight AR to its first R beat |
 | 0x05C | `OUTST_MAX` | RO | most read beats in flight at once |
-| 0x060 | `ROWS_WR` | RO | result rows written |
+| 0x060 | `ROWS_WR` | RO | result rows written (since M2: fp32 results written, rows × K; `docs/m2-kcolumn.md`) |
 | 0x064 | `CYC_DRAIN` | RO | last weight beat to `DONE` |
 | 0x070 | `FREE_LO` | RO | free-running 64-bit `ui_clk` counter, low word (reading it latches the high word) |
 | 0x074 | `FREE_HI` | RO | latched high word |

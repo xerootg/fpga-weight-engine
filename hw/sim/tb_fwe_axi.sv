@@ -8,8 +8,10 @@
 // last write response.
 // Sequence: ID/PARAMS/SCRATCH; every job with LOAD_ACT (halves alternate) and again without LOAD_ACT; two jobs
 // resident in the two halves at once; bad configurations (ERR_CFG, no AXI traffic); CLEAR; START while busy;
-// stray beats; RLAST errors; a dot-core error not leaking into the next job; SLVERR on activation reads, weight
-// reads and the last write response (ERR_AXI); results ending exactly at 2 GiB.
+// stray beats; RLAST errors; a dot-core error not leaking into the next job; NaN scales in column 0 and in
+// column 1 of a K = 2 job (ERR_SPECIAL) with the stale column masked at K = 1; row-reduce overflow jobs
+// ('ovf*', ERR_SPECIAL from finite partials); SLVERR on activation reads, weight reads and the last write
+// response (ERR_AXI); results ending exactly at 2 GiB; K-scaled region bounds and overlaps.
 // Every result row is compared bit for bit with ggml's AVX2 kernel output, and the bytes after the last row of a
 // partial beat must stay untouched.
 // Plusargs: +VEC=<dir> +SEED=<n> +LATMIN=<cycles> +LATMAX=<cycles> +RGAP=<%> +ARSTALL=<%> +AWSTALL=<%>
@@ -252,6 +254,7 @@ module tb_fwe_axi #(
   localparam logic [12:0] A_ID = 13'h000, A_PARAMS = 13'h004, A_CTRL = 13'h008, A_STATUS = 13'h00C,
       A_W_BASE = 13'h010, A_W_LEN = 13'h014, A_NB = 13'h018, A_GROUPS = 13'h01C, A_ACT_SEL = 13'h020,
       A_ACT_BASE = 13'h024, A_ACT_NB = 13'h028, A_RES_BASE = 13'h02C, A_JOB_SEQ = 13'h030, A_SCRATCH = 13'h034,
+      A_K = 13'h038, A_PARAMS2 = 13'h03C,
       A_CYC_TOTAL = 13'h040, A_CYC_ACT = 13'h044, A_CYC_W = 13'h048, A_BEATS_W = 13'h04C,
       A_STALL_DDR = 13'h050, A_STALL_OUT = 13'h054, A_RD_LAT = 13'h058, A_OUTST = 13'h05C, A_ROWS_WR = 13'h060,
       A_CYC_DRAIN = 13'h064, A_FREE_LO = 13'h070, A_FREE_HI = 13'h074;
@@ -260,13 +263,25 @@ module tb_fwe_axi #(
   typedef struct {
     string name;
     int nb, groups, rows, beats;
+    int cols;   // activation columns (milestone 2 K-column mode); results are row-major
     int reps;   // the weight stream holds the vector job's groups this many times over (results repeat too)
     longint w_base, act_base, res_base;
   } job_t;
   job_t jobs[$];
 
+  function automatic int job_idx(input string name);
+    foreach (jobs[i]) if (jobs[i].name == name) return i;
+    $fatal(1, "jobs.txt has no '%s' job", name);
+    return -1;
+  endfunction
+
+  // bytes of one activation blob (8*NB quant beats + ceil(NB/8) scale beats)
+  function automatic longint blob_bytes(input int nb);
+    return 32 * (8 * nb + (nb + 7) / 8);
+  endfunction
+
   task automatic load_job(inout job_t jb);
-    int fd, r;
+    int fd, r, blob_words;
     logic [255:0] w;
     logic [511:0] q;
     logic [31:0] d;
@@ -278,22 +293,28 @@ module tb_fwe_axi #(
       mem[jb.w_base / 32 + i] = w;
     end
     $fclose(fd);
-    // activation, section 3.1 layout: qs (256 * nb bytes), then fp32 d per super-block padded to 32 bytes
+    // activation, section 3.1 layout: qs (256 * nb bytes), then fp32 d per super-block padded to 32 bytes;
+    // a K-column job holds cols such blobs back to back (docs/m2-kcolumn.md)
     fd = $fopen({vec, "/", jb.name, ".aq.hex"}, "r");
-    for (int e = 0; e < 4 * jb.nb; e++) begin
-      r = $fscanf(fd, "%h\n", q);
-      mem[jb.act_base / 32 + 2 * e] = q[255:0];
-      mem[jb.act_base / 32 + 2 * e + 1] = q[511:256];
+    blob_words = 8 * jb.nb + (jb.nb + 7) / 8;
+    for (int c = 0; c < jb.cols; c++) begin
+      for (int e = 0; e < 4 * jb.nb; e++) begin
+        r = $fscanf(fd, "%h\n", q);
+        mem[jb.act_base / 32 + c * blob_words + 2 * e] = q[255:0];
+        mem[jb.act_base / 32 + c * blob_words + 2 * e + 1] = q[511:256];
+      end
     end
     $fclose(fd);
     fd = $fopen({vec, "/", jb.name, ".ad.hex"}, "r");
     sb = '0;
-    for (int j = 0; j < jb.nb; j++) begin
-      r = $fscanf(fd, "%h\n", d);
-      sb[32 * (j % 8) +: 32] = d;
-      if (j % 8 == 7 || j == jb.nb - 1) begin
-        mem[jb.act_base / 32 + 8 * jb.nb + j / 8] = sb;
-        sb = '0;
+    for (int c = 0; c < jb.cols; c++) begin
+      for (int j = 0; j < jb.nb; j++) begin
+        r = $fscanf(fd, "%h\n", d);
+        sb[32 * (j % 8) +: 32] = d;
+        if (j % 8 == 7 || j == jb.nb - 1) begin
+          mem[jb.act_base / 32 + c * blob_words + 8 * jb.nb + j / 8] = sb;
+          sb = '0;
+        end
       end
     end
     $fclose(fd);
@@ -314,12 +335,17 @@ module tb_fwe_axi #(
   endtask
 
   task automatic run_job(input job_t jb, input bit load, input bit sel, input string tag,
-                         input logic [5:0] exp_err = 6'd0, input bit cmp = 1);
+                         input logic [5:0] exp_err = 6'd0, input bit cmp = 1, input int k_ovr = 0);
     logic [31:0] st, v, cyc_w, beats_w, sd, so, lat, outst, rows_wr, ctot, cact, cdr;
-    int fd, r, bad, rows_p, nbeats;
+    int fd, r, bad, rows_p, floats_p, nbeats, cols_eff;
     logic [31:0] e_cpu, e_gen;
+    // k_ovr runs a job with fewer columns than the vector holds (the extra blobs are stale data whose
+    // error flags must be masked); the expected-value compare is per jb.cols, so cmp must stay 0 then.
+    cols_eff = (k_ovr > 0) ? k_ovr : jb.cols;
+    if (k_ovr > 0 && cmp) fail("k_ovr with cmp");
     rows_p = jb.groups * R;
-    nbeats = (rows_p + 7) / 8;
+    floats_p = rows_p * cols_eff;
+    nbeats = (floats_p + 7) / 8;
     // poison the result area (one beat further than written, to catch overruns)
     for (int b = 0; b <= nbeats; b++) mem[jb.res_base / 32 + b] = {8{32'h5a5a_5a5a}};
     res_lo = jb.res_base;
@@ -328,6 +354,7 @@ module tb_fwe_axi #(
     axil_write(A_W_LEN, 32'(jb.beats * 32));
     axil_write(A_NB, 32'(jb.nb));
     axil_write(A_GROUPS, 32'(jb.groups));
+    axil_write(A_K, 32'(cols_eff));
     axil_write(A_ACT_SEL, 32'(sel));
     axil_write(A_ACT_BASE, jb.act_base[31:0]);
     axil_write(A_ACT_NB, 32'(jb.nb));
@@ -350,34 +377,39 @@ module tb_fwe_axi #(
     axil_read(A_ROWS_WR, rows_wr);
     axil_read(A_CYC_DRAIN, cdr);
     if (beats_w != jb.beats) fail($sformatf("%s %s: BEATS_W %0d expected %0d", jb.name, tag, beats_w, jb.beats));
-    if (rows_wr != rows_p) fail($sformatf("%s %s: ROWS_WR %0d expected %0d", jb.name, tag, rows_wr, rows_p));
+    if (rows_wr != floats_p) fail($sformatf("%s %s: ROWS_WR %0d expected %0d", jb.name, tag, rows_wr, floats_p));
     if (outst > 512) fail($sformatf("%s %s: OUTST_MAX %0d above the FIFO depth", jb.name, tag, outst));
     if (!load && cact != 0) fail($sformatf("%s %s: CYC_ACT %0d without LOAD_ACT", jb.name, tag, cact));
-    // compare
+    // compare: result floats are row-major (row 0 columns 0..cols-1, ...); the exp file holds one line per
+    // (padded row, column), so a repeated weight stream repeats whole row groups
     bad = 0;
     if (cmp) begin
       logic [31:0] exp_rows[$];
+      int exp_rows_real;
+      exp_rows_real = rows_p / jb.reps * jb.cols;
       fd = $fopen({vec, "/", jb.name, ".exp.hex"}, "r");
-      for (int i = 0; i < rows_p / jb.reps; i++) begin
+      for (int i = 0; i < exp_rows_real; i++) begin
         r = $fscanf(fd, "%h %h\n", e_cpu, e_gen);
         exp_rows.push_back(e_cpu);
       end
       $fclose(fd);
-      for (int i = 0; i < rows_p; i++) begin
+      for (int i = 0; i < floats_p; i++) begin
         logic [255:0] b;
         logic [31:0] got;
+        int exp_i;
+        exp_i = ((i / jb.cols) % (rows_p / jb.reps)) * jb.cols + (i % jb.cols);
         b = mem_rd(jb.res_base / 32 + i / 8);
         got = b[32 * (i % 8) +: 32];
-        if (got !== exp_rows[i % exp_rows.size()]) begin
+        if (got !== exp_rows[exp_i]) begin
           bad++;
-          if (bad <= 5) fail($sformatf("%s %s row %0d: got %08x expected %08x", jb.name, tag, i, got,
-                                       exp_rows[i % exp_rows.size()]));
+          if (bad <= 5) fail($sformatf("%s %s float %0d (row %0d col %0d): got %08x expected %08x", jb.name, tag,
+                                       i, i / jb.cols, i % jb.cols, got, exp_rows[exp_i]));
         end
       end
     end
     begin
       logic [255:0] b;
-      for (int i = rows_p; i < 8 * nbeats; i++) begin
+      for (int i = floats_p; i < 8 * nbeats; i++) begin
         b = mem_rd(jb.res_base / 32 + i / 8);
         if (b[32 * (i % 8) +: 32] !== 32'h5a5a_5a5a) fail($sformatf("%s %s: bytes after the last row written", jb.name, tag));
       end
@@ -385,21 +417,21 @@ module tb_fwe_axi #(
       if (b !== {8{32'h5a5a_5a5a}}) fail($sformatf("%s %s: beat after the result area written", jb.name, tag));
     end
     total_bad += bad;
-    total_rows += rows_p;
+    total_rows += floats_p;
     jobs_run++;
     sum_beats += beats_w;
     sum_cyc_w += cyc_w;
     sum_stall_ddr += sd;
     sum_stall_out += so;
-    $display("  %-7s %-9s sel=%0d rows=%3d bad=%0d beats=%5d cyc_w=%5d beats/cyc=%.3f stall_ddr=%0d stall_out=%0d rd_lat=%0d outst_max=%0d cyc_act=%0d drain=%0d total=%0d",
-             jb.name, tag, sel, rows_p, bad, beats_w, cyc_w, real'(beats_w) / real'(cyc_w > 0 ? cyc_w : 1), sd, so,
+    $display("  %-8s %-9s sel=%0d cols=%0d rows=%3d bad=%0d beats=%5d cyc_w=%5d beats/cyc=%.3f stall_ddr=%0d stall_out=%0d rd_lat=%0d outst_max=%0d cyc_act=%0d drain=%0d total=%0d",
+             jb.name, tag, sel, cols_eff, rows_p, bad, beats_w, cyc_w, real'(beats_w) / real'(cyc_w > 0 ? cyc_w : 1), sd, so,
              lat, outst, cact, cdr, ctot);
   endtask
 
   // A configuration the engine must refuse: DONE and ERR_CFG at once, no AXI traffic.
   task automatic bad_cfg(input job_t jb, input string what, input logic [31:0] w_base, input logic [31:0] w_len,
                          input logic [31:0] nb, input logic [31:0] groups, input logic [31:0] act_base,
-                         input logic [31:0] res_base, input bit load, input int act_nb = -1);
+                         input logic [31:0] res_base, input bit load, input int act_nb = -1, input int k = 1);
     logic [31:0] st;
     longint ar0, aw0;
     ar0 = ar_count;
@@ -408,6 +440,7 @@ module tb_fwe_axi #(
     axil_write(A_W_LEN, w_len);
     axil_write(A_NB, nb);
     axil_write(A_GROUPS, groups);
+    axil_write(A_K, 32'(k));
     axil_write(A_ACT_BASE, act_base);
     axil_write(A_ACT_NB, 32'(act_nb < 0 ? jb.nb : act_nb));
     axil_write(A_RES_BASE, res_base);
@@ -424,7 +457,7 @@ module tb_fwe_axi #(
   endtask
 
   initial begin
-    int fj, r, nb, groups, rows, beats;
+    int fj, r, nb, groups, rows, beats, cols;
     string name;
     logic [31:0] v, st;
     if (!$value$plusargs("VEC=%s", vec)) vec = "vectors";
@@ -440,16 +473,18 @@ module tb_fwe_axi #(
              vec, seed, BURST, lat_min, lat_max, rgap, arstall, awstall, wstall, bdly);
 
     // jobs: weights in 1 MiB slots from 16 MiB (4 KiB aligned); activations 32-byte aligned but not 4 KiB
-    // aligned, so the activation copy has bursts cut at 4 KiB; results in 64 KiB slots near the top of DDR4
+    // aligned, so the activation copy has bursts cut at 4 KiB, in 256 KiB slots (a K = 4, NB = 128 region
+    // is 133,120 bytes); results in 64 KiB slots near the top of DDR4
     fj = $fopen({vec, "/jobs.txt"}, "r");
     if (fj == 0) $fatal(1, "missing jobs.txt");
     while (!$feof(fj)) begin
       job_t jb;
-      r = $fscanf(fj, "%s %d %d %d %d\n", name, nb, groups, rows, beats);
-      if (r != 5) break;
-      jb.name = name; jb.nb = nb; jb.groups = groups; jb.rows = rows; jb.beats = beats; jb.reps = 1;
+      r = $fscanf(fj, "%s %d %d %d %d %d\n", name, nb, groups, rows, beats, cols);
+      if (r != 6) break;
+      jb.name = name; jb.nb = nb; jb.groups = groups; jb.rows = rows; jb.beats = beats;
+      jb.cols = cols; jb.reps = 1;
       jb.w_base = 64'h0100_0000 + 64'h0010_0000 * jobs.size();
-      jb.act_base = 64'h7FF0_0000 + 64'h0001_0000 * jobs.size() + 64'h7E0;
+      jb.act_base = 64'h7F80_0000 + 64'h0004_0000 * jobs.size() + 64'h7E0;
       jb.res_base = 64'h7FF8_0000 + 64'h0001_0000 * (jobs.size() % 8);
       jobs.push_back(jb);
     end
@@ -469,6 +504,9 @@ module tb_fwe_axi #(
     axil_read(A_PARAMS, v);
     $display("  ID ok, PARAMS %08x (R=%0d LAT=%0d log2 FDEPTH=%0d NB_MAX=%0d)", v, v[7:0], v[15:8], v[23:16], v[31:24]);
     if (v[31:24] != 8'd128) fail("NB_MAX not 128");
+    axil_read(A_PARAMS2, v);
+    $display("  PARAMS2 %08x (K_MAX=%0d)", v, v[7:0]);
+    if (v[7:0] != 8'd4) fail("K_MAX not 4");
     axil_write(A_SCRATCH, 32'hcafe_f00d);
     axil_read(A_SCRATCH, v);
     if (v != 32'hcafe_f00d) fail($sformatf("SCRATCH %08x", v));
@@ -481,8 +519,10 @@ module tb_fwe_axi #(
     bad_cfg(jobs[1], "resident half not loaded since reset", jobs[1].w_base, jobs[1].beats * 32, jobs[1].nb,
             jobs[1].groups, jobs[1].act_base, jobs[1].res_base, 0);
 
-    // every job with LOAD_ACT, then again from the resident activation
+    // every job with LOAD_ACT, then again from the resident activation (the 'ovf*' jobs are flag tests
+    // with an expected ERR_SPECIAL, run in their own block below)
     foreach (jobs[i]) begin
+      if (jobs[i].name.substr(0, 2) == "ovf") continue;
       run_job(jobs[i], 1, i % 2, "load");
       run_job(jobs[i], 0, i % 2, "resident");
     end
@@ -521,6 +561,33 @@ module tb_fwe_axi #(
       bad_cfg(j, "ACT_NB below NB with LOAD_ACT", j.w_base, wl, j.nb, j.groups, j.act_base, j.res_base, 1, j.nb - 1);
       bad_cfg(j, "NB above the resident activation", j.w_base, j.groups * (j.nb + 1) * 544, j.nb + 1, j.groups,
               j.act_base, j.res_base, 0);
+      // K-column refusals (docs/m2-kcolumn.md): the K register range, and resident columns that a past load
+      // did not cover (they would read stale data)
+      bad_cfg(j, "K = 0", j.w_base, wl, j.nb, j.groups, j.act_base, j.res_base, 1, -1, 0);
+      bad_cfg(j, "K = 5 above K_MAX", j.w_base, wl, j.nb, j.groups, j.act_base, j.res_base, 1, -1, 5);
+      bad_cfg(j, "K = 256 (register keeps 3 bits)", j.w_base, wl, j.nb, j.groups, j.act_base, j.res_base, 1,
+              -1, 256);
+      // K read-back: in range reads back, 0 or above K_MAX reads back 0; CTRL.CLEAR (idle) returns K to 1
+      begin
+        logic [31:0] kv;
+        for (int k = 0; k <= 9; k++) begin
+          axil_write(A_K, 32'(k));
+          axil_read(A_K, kv);
+          if (kv != ((k >= 1 && k <= 4) ? 32'(k) : 32'd0)) fail($sformatf("K wrote %0d read back %0d", k, kv));
+        end
+        axil_write(A_K, 32'd3);
+        axil_write(A_CTRL, 32'h4);
+        axil_read(A_K, kv);
+        if (kv != 32'd1) fail($sformatf("K after CLEAR %0d (expected 1)", kv));
+      end
+      // load k4096x2's 2 columns into half 1, then a K = 4 resident job is refused
+      begin
+        job_t j2;
+        j2 = jobs[job_idx("k4096x2")];
+        run_job(j2, 1, 1, "prime-k2");
+        bad_cfg(j2, "K above the resident columns", j2.w_base, j2.beats * 32, j2.nb, j2.groups, j2.act_base,
+                j2.res_base, 0, -1, 4);
+      end
     end
     axil_write(A_CTRL, 32'h4);
     axil_read(A_STATUS, st);
@@ -627,6 +694,37 @@ module tb_fwe_axi #(
       run_job(j, 1, 1, "cleared");
     end
 
+    // ERR_SPECIAL per column (docs/m2-kcolumn.md): a NaN scale in column 1 of a K = 2 job raises it; the
+    // same stale NaN is masked when the job runs with K = 1 (columns at or above K are inactive).
+    begin
+      job_t j;
+      longint sa;
+      logic [255:0] keep, nan;
+      j = jobs[job_idx("k4096x2")];
+      sa = (j.act_base + blob_bytes(j.nb)) / 32 + 8 * j.nb;  // column 1's first scale beat
+      keep = mem_rd(sa);
+      nan = keep;
+      nan[31:0] = 32'h7fc0_0000;
+      mem[sa] = nan;
+      run_job(j, 1, 0, "nan-col1", 6'b000001, 0);
+      mem[sa] = keep;
+      run_job(j, 0, 0, "nan-col1-k1", 6'b000000, 0, 1);
+    end
+
+    // Row-reduce overflow (docs/m2-kcolumn.md): every lane partial is finite, but the level-1 lane-pair
+    // adds overflow to -Inf, so ERR_SPECIAL must come from rr_special even though no FMA unit sets its
+    // flag. K = 1 (the shape that regressed against main when rr_special_c was undriven), then K = 2 with
+    // the overflow blob in column 1; at K = 1 the stale column-1 overflow is masked.
+    begin
+      job_t j1, j2;
+      j1 = jobs[job_idx("ovfk1")];
+      j2 = jobs[job_idx("ovfk2")];
+      run_job(j1, 1, 0, "ovf-k1", 6'b000001, 0);
+      run_job(j2, 1, 0, "ovf-k2", 6'b000001, 0);
+      run_job(j2, 0, 0, "ovf-k2-res", 6'b000001, 0);
+      run_job(j2, 0, 0, "ovf-k1-masked", 6'b000000, 0, 1);
+    end
+
     // SLVERR on an activation read, a weight read and the job's last write response: each sets ERR_AXI, DONE still
     // waits for the last write response (the memory model checks that), and the next START or an idle CLEAR clears
     // it. The model still returns the right data, so the results are compared as usual.
@@ -677,6 +775,46 @@ module tb_fwe_axi #(
       bad_cfg(j, "257 groups at the top", j.w_base, (j.beats + jobs[e].beats / jobs[e].groups) * 32, j.nb, 257,
               j.act_base, j.res_base, 0);
       for (int b = 0; b < 128; b++) mem[j.res_base / 32 + b] = keep[b];
+    end
+
+    // K-scaled region checks (docs/m2-kcolumn.md). A K = 4 result region of 64 groups (4 KiB) ending exactly
+    // at 2 GiB is accepted and compared (the weight stream is k5120x4 repeated, so its results repeat); 65
+    // groups are refused. K = 3: 86 groups (4,128 bytes) at the top are refused, and so is the same region
+    // reaching into weights 4 KiB above it (both fit at K = 1). An activation whose K-th blob (and only that
+    // one) crosses RES_BASE, or 2 GiB, is refused. The +16 rounding for odd groups at odd K cannot change a
+    // check outcome (every boundary is at least 32-byte aligned), so it has no refusal case of its own.
+    begin
+      job_t j4, j3, j2;
+      int e;
+      logic [255:0] keep[$];
+      e = job_idx("k5120x4");
+      j4 = jobs[e];
+      if (64 % j4.groups != 0) $fatal(1, "k5120x4 groups must divide 64 (has %0d)", j4.groups);
+      j4.reps = 64 / j4.groups;
+      j4.groups = 64;
+      j4.beats = jobs[e].beats * j4.reps;
+      j4.w_base = 64'h0300_0000;
+      j4.res_base = 64'h7FFF_F000;
+      for (int c = 0; c < j4.reps; c++)
+        for (int i = 0; i < jobs[e].beats; i++)
+          mem[j4.w_base / 32 + c * jobs[e].beats + i] = mem_rd(jobs[e].w_base / 32 + i);
+      for (int b = 0; b < 128; b++) keep.push_back(mem_rd(j4.res_base / 32 + b));
+      run_job(j4, 1, 0, "res-top-k4");
+      bad_cfg(j4, "K=4 result beyond 2 GiB", j4.w_base, (j4.beats + jobs[e].beats / jobs[e].groups) * 32, j4.nb,
+              65, j4.act_base, j4.res_base, 0, -1, 4);
+      for (int b = 0; b < 128; b++) mem[j4.res_base / 32 + b] = keep[b];
+
+      j3 = jobs[job_idx("k1024x3")];
+      bad_cfg(j3, "K=3 result beyond 2 GiB (86 groups)", 64'h0100_0000, 86 * j3.nb * 544, j3.nb, 86, j3.act_base,
+              32'h7FFF_F000, 1, -1, 3);
+      bad_cfg(j3, "K=3 result reaches the weights", 64'h7F00_1000, 86 * j3.nb * 544, j3.nb, 86, j3.act_base,
+              32'h7F00_0000, 1, -1, 3);
+      // K-1 blobs end 32 bytes before RES_BASE, the K-th crosses it
+      bad_cfg(j3, "K=3 activation's 3rd blob crosses RES_BASE", 64'h0100_0000, j3.groups * j3.nb * 544, j3.nb,
+              j3.groups, 32'(64'h7FFF_F000 - 2 * blob_bytes(j3.nb) - 32), 32'h7FFF_F000, 1, j3.nb, 3);
+      j2 = jobs[job_idx("k32768x4")];
+      bad_cfg(j2, "K=4 LOAD_ACT 4th blob beyond 2 GiB", 64'h0100_0000, j2.nb * 544, j2.nb, 1,
+              32'(64'h8000_0000 - 3 * blob_bytes(j2.nb) - 32), 32'h7F00_0000, 1, j2.nb, 4);
     end
 
     begin

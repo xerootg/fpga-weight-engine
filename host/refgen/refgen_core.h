@@ -22,8 +22,9 @@ struct Job {
     std::string name;
     int K = 0;
     int rows = 0;                  // real rows; w is padded to a multiple of R with all-zero blocks
+    int cols = 1;                  // activation columns (milestone 2 K-column mode); results are row-major
     std::vector<uint8_t> w;        // rows x nb x 136, row major
-    std::vector<uint8_t> act;      // nb x 292 (block_q8_K)
+    std::vector<uint8_t> act;      // cols x nb x 292 (block_q8_K), column major (column c first)
     int nb() const { return K / QK; }
     int groups() const { return (rows + R - 1) / R; }
     int rows_padded() const { return groups() * R; }
@@ -38,6 +39,7 @@ float gauss();
 uint16_t rand_fp16_finite(int emin, int emax);
 void raw_block(uint8_t * b, uint16_t d);
 void quant_acts(Job & jb, const std::vector<float> & x);
+void quant_acts_multi(Job & jb, int cols, float scale = 1.0f);  // cols gaussian activation columns into jb.act
 void quant_weights(Job & jb);                 // gaussian weights through ggml's IQ4_XS quantizer
 void raw_weights(Job & jb, int emin, int emax);  // random raw blocks, fp16 d exponents in [emin, emax]
 void pad_rows(Job & jb);
@@ -46,8 +48,9 @@ void pad_rows(Job & jb);
 // the same jobs in refgen and fwe-test.
 std::vector<Job> standard_jobs();
 
-uint32_t dot_cpu(const Job & jb, int row);            // fp32 bits of the dispatched ggml kernel
+uint32_t dot_cpu(const Job & jb, int row, int col = 0);  // fp32 bits of the dispatched ggml kernel
 std::vector<uint8_t> weight_stream(const Job & jb);   // group, super-block, row order (docs/m1-design.md)
-std::vector<uint8_t> act_blob(const Job & jb);        // DDR4 layout of docs/m1-hw-integration.md 3.1
+std::vector<uint8_t> act_blob(const Job & jb, int col = 0);  // DDR4 layout of docs/m1-hw-integration.md 3.1
+std::vector<uint8_t> act_region(const Job & jb);      // cols act blobs back to back (docs/m2-kcolumn.md)
 
 }  // namespace refgen

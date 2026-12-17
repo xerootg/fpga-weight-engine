@@ -74,6 +74,8 @@ module fwe_axi_top #(
   localparam int R      = 4;
   localparam int LAT    = 13;
   localparam int NB_MAX = 128;
+  localparam int K_MAX  = 4;
+  localparam int KW     = $clog2(K_MAX + 1);
   localparam logic [31:0] ID_VALUE = 32'h4657_4531;  // "FWE1"
 
   // ---------------- fixed AXI attributes ----------------
@@ -93,6 +95,7 @@ module fwe_axi_top #(
   logic [7:0]  r_nb, r_act_nb;
   logic [15:0] r_groups;
   logic        r_act_sel;
+  logic [KW-1:0] r_k;
 
   // ---------------- job state ----------------
   typedef enum logic [3:0] {S_IDLE, S_CHK1, S_CHK2, S_CHK3, S_ACT, S_ACT_END, S_DSTART, S_RUN} state_t;
@@ -102,11 +105,14 @@ module fwe_axi_top #(
   logic [7:0]  j_nb, j_act_nb;
   logic [15:0] j_groups;
   logic        j_sel, j_load;
+  logic [KW-1:0] j_k;
   logic [7:0]  h_nb [2];       // super-blocks last loaded into each activation half (0: none since reset)
+  logic [KW-1:0] h_k [2];      // columns last loaded into each activation half (0: none since reset)
   logic [23:0] j_gn;           // groups * nb
   logic [34:0] j_wlen_exp;     // groups * 4 * nb * 136
   logic [32:0] j_w_end, j_res_end, j_act_end;   // region ends (exclusive), bytes
-  logic [10:0] j_act_beats;    // 8 * act_nb + ceil(act_nb / 8)
+  logic [10:0] j_act_beats;    // per column: 8 * act_nb + ceil(act_nb / 8)
+  logic [31:0] j_act_beats_total;  // j_k * j_act_beats
   logic        cfg_ok;
 
   logic        st_done, e_special, e_align, e_internal, e_axi, e_cfg, e_stray;
@@ -136,22 +142,30 @@ module fwe_axi_top #(
     .dout(f_dout), .dvalid(f_dvalid), .overflow(f_overflow));
 
   // ---------------- activation copy ----------------
-  logic [10:0]  a_cnt;           // activation beats consumed
+  // The activation region holds j_k blobs back to back, column c's blob at ACT_BASE + c * blob_bytes
+  // (docs/m2-kcolumn.md). a_cnt counts beats within the current blob, a_col is the current column; a blob is
+  // its qs beats (paired into 512-bit act_buf entries) then its scale beats (one fp32 per cycle).
+  logic [10:0]  a_cnt;           // activation beats consumed within the current blob
+  logic [KW-1:0] a_col;          // column of the current blob
   logic [255:0] a_lo;
   logic         a_wr_en;
+  logic [KW-1:0] a_wr_col;
   logic [8:0]   a_wr_addr;
   logic [511:0] a_wr_data;
   logic         sc_busy;
   logic [2:0]   sc_i;
   logic [7:0]   sc_idx;          // super-block index of the current scale
+  logic [KW-1:0] sc_col;         // column of the blob being drained
   logic [255:0] sc_reg;
   logic         a_wd_en;
+  logic [KW-1:0] a_wd_col;
   logic [6:0]   a_wd_addr;
   logic [31:0]  a_wd_data;
   wire  [10:0]  a_qs_beats = {j_act_nb, 3'd0};
   // registered flags keep wide compares out of the FIFO pop path
-  logic         a_more;          // a_cnt != j_act_beats
-  logic         a_in_qs;         // a_cnt < 8 * act_nb
+  logic         a_more;          // beats left in the job (any blob)
+  logic         a_last_blob;     // a_col is the last column
+  logic         a_in_qs;         // a_cnt < 8 * act_nb within the current blob
   wire          a_pop = (st == S_ACT) && f_dvalid && a_more && (a_in_qs || !sc_busy);
 
   // ---------------- weight stream ----------------
@@ -168,15 +182,17 @@ module fwe_axi_top #(
   logic [31:0] res_tdata;
   logic        res_tvalid, res_tready, res_tlast;
 
-  fwe_dot_top #(.R(R), .LAT(LAT), .FDEPTH(FDEPTH)) u_dot (
+  fwe_dot_top #(.R(R), .LAT(LAT), .FDEPTH(FDEPTH), .K_MAX(K_MAX)) u_dot (
     .clk(clk), .rst(rst),
     .s_axis_w_tdata(f_dout), .s_axis_w_tvalid(w_tvalid), .s_axis_w_tready(w_tready),
     .s_axis_w_tlast(w_last),
-    .act_wr_en(a_wr_en), .act_wr_buf(j_sel), .act_wr_addr(a_wr_addr), .act_wr_data(a_wr_data),
-    .act_wd_en(a_wd_en), .act_wd_buf(j_sel), .act_wd_addr(a_wd_addr), .act_wd_data(a_wd_data),
+    .act_wr_en(a_wr_en), .act_wr_col(a_wr_col), .act_wr_buf(j_sel), .act_wr_addr(a_wr_addr),
+    .act_wr_data(a_wr_data),
+    .act_wd_en(a_wd_en), .act_wd_col(a_wd_col), .act_wd_buf(j_sel), .act_wd_addr(a_wd_addr),
+    .act_wd_data(a_wd_data),
     .m_axis_res_tdata(res_tdata), .m_axis_res_tvalid(res_tvalid), .m_axis_res_tready(res_tready),
     .m_axis_res_tlast(res_tlast),
-    .cfg_nb(j_nb), .cfg_groups(j_groups), .cfg_act_sel(j_sel), .start(d_start),
+    .cfg_k(j_k), .cfg_nb(j_nb), .cfg_groups(j_groups), .cfg_act_sel(j_sel), .start(d_start),
     .busy(d_busy), .done(d_done), .err_special(d_special), .err_align(d_align), .err_internal(d_internal));
 
   // ---------------- result writer ----------------
@@ -219,6 +235,8 @@ module fwe_axi_top #(
       d_armed <= 1'b0;
       h_nb[0] <= '0;
       h_nb[1] <= '0;
+      h_k[0] <= '0;
+      h_k[1] <= '0;
     end else begin
       d_start <= 1'b0;
       wr_start <= 1'b0;
@@ -252,7 +270,7 @@ module fwe_axi_top #(
         rd_cmd_valid <= 1'b1;
         if (rd_q == 2'd0) begin
           rd_cmd_addr  <= j_act_base;
-          rd_cmd_beats <= 32'(j_act_beats);
+          rd_cmd_beats <= j_act_beats_total;
           rd_q <= 2'd1;
         end else begin
           rd_cmd_addr  <= j_w_base;
@@ -269,6 +287,7 @@ module fwe_axi_top #(
             j_nb       <= r_nb;
             j_groups   <= r_groups;
             j_sel      <= r_act_sel;
+            j_k        <= r_k;
             j_act_base <= r_act_base;
             j_act_nb   <= r_act_nb;
             j_res_base <= r_res_base;
@@ -290,14 +309,18 @@ module fwe_axi_top #(
         S_CHK2: begin
           j_wlen_exp <= 35'(j_gn) * 35'd544;
           j_w_end    <= 33'(j_w_base) + 33'(j_w_len);
-          // 16 bytes per group; an odd group count ends in a half-written beat, padded to 32 bytes
-          j_res_end  <= 33'(j_res_base) + 33'({j_groups, 4'd0}) + (j_groups[0] ? 33'd16 : 33'd0);
-          j_act_end  <= 33'(j_act_base) + 33'({j_act_beats, 5'd0});
+          // rows * K floats of 4 bytes; an odd groups*K count ends in a half-written beat, padded to 32 bytes
+          j_res_end  <= 33'(j_res_base) + 33'({j_groups, 4'd0}) * 33'(j_k)
+                        + ((j_groups[0] && j_k[0]) ? 33'd16 : 33'd0);
+          j_act_beats_total <= 32'(j_act_beats) * 32'(j_k);
+          // column c's blob sits at ACT_BASE + c * blob_bytes, blob_bytes = act_beats * 32
+          j_act_end  <= 33'(j_act_base) + 33'({j_act_beats, 5'd0}) * 33'(j_k);
           st <= S_CHK3;
         end
         S_CHK3: begin
           logic ok;
           ok = (j_nb != 0) && (j_nb <= 8'(NB_MAX)) && (j_groups != 0)
+               && (j_k != '0) && (j_k <= KW'(K_MAX))
                && (j_w_base[11:0] == 12'd0) && (35'(j_w_len) == j_wlen_exp)
                && (j_w_end <= 33'h0_8000_0000)
                && (j_res_base[11:0] == 12'd0)
@@ -305,27 +328,33 @@ module fwe_axi_top #(
                // the result region must not overlap the weights it is computed from (the writer runs while
                // weight reads are still issued, with no ordering between AR and AW)
                && !((j_res_end > 33'(j_w_base)) && (j_w_end > 33'(j_res_base)));
-          // the dot core reads NB activation blocks: the copy, or the resident half, must cover all of them
+          // the dot core reads NB activation blocks in every column: the copy, or the resident half, must
+          // cover all of them for all j_k columns (a half loaded with fewer columns has stale data beyond)
           if (j_load)
             ok = ok && (j_act_base[4:0] == 5'd0) && (j_act_nb >= j_nb) && (j_act_nb <= 8'(NB_MAX))
                     && (j_act_end <= 33'h0_8000_0000)
                     && !((j_res_end > 33'(j_act_base)) && (j_act_end > 33'(j_res_base)));
           else
-            ok = ok && (h_nb[j_sel] >= j_nb);
+            ok = ok && (h_nb[j_sel] >= j_nb) && (h_k[j_sel] >= j_k);
           if (!ok) begin
             e_cfg <= 1'b1;
             st_done <= 1'b1;
             done_seq <= j_seq[15:0];
             st <= S_IDLE;
           end else begin
-            if (j_load) h_nb[j_sel] <= j_act_nb;
+            if (j_load) begin
+              h_nb[j_sel] <= j_act_nb;
+              h_k[j_sel]  <= j_k;
+            end
             rd_q <= j_load ? 2'd0 : 2'd1;
             wr_start <= 1'b1;
             a_cnt <= '0;
+            a_col <= '0;
             w_cnt <= '0;
             w_more <= 1'b1;                      // w_total >= 17 for any accepted job
             w_last <= (w_total == 32'd1);
             a_more <= 1'b1;
+            a_last_blob <= (j_k == KW'(1));
             a_in_qs <= 1'b1;
             sc_busy <= 1'b0;
             st <= j_load ? S_ACT : S_DSTART;
@@ -333,18 +362,28 @@ module fwe_axi_top #(
         end
         S_ACT: begin
           if (a_pop) begin
-            a_cnt <= a_cnt + 11'd1;
-            a_more <= (a_cnt + 11'd1 != j_act_beats);
-            a_in_qs <= (a_cnt + 11'd1 < a_qs_beats);
+            // blob boundary: the last beat of a column's blob moves to the next column (or ends the copy)
+            if (a_cnt + 11'd1 == j_act_beats) begin
+              a_cnt <= '0;
+              a_col <= a_col + 1'b1;
+              a_more <= !a_last_blob;
+              a_last_blob <= (a_col + 1'b1 == j_k - 1);
+              a_in_qs <= 1'b1;
+            end else begin
+              a_cnt <= a_cnt + 11'd1;
+              a_in_qs <= (a_cnt + 11'd1 < a_qs_beats);
+            end
             if (a_cnt < a_qs_beats) begin
               if (!a_cnt[0]) a_lo <= f_dout;
               else begin
                 a_wr_en   <= 1'b1;
+                a_wr_col  <= a_col;
                 a_wr_addr <= a_cnt[9:1];
                 a_wr_data <= {f_dout, a_lo};
               end
             end else begin
               sc_reg  <= f_dout;
+              sc_col  <= a_col;
               sc_busy <= 1'b1;
               sc_i    <= 3'd0;
               sc_idx  <= {a_cnt[7:0] - a_qs_beats[7:0], 3'd0};  // (a_cnt - 8 * act_nb) * 8
@@ -352,6 +391,7 @@ module fwe_axi_top #(
           end
           if (sc_busy) begin
             a_wd_en   <= 1'b1;
+            a_wd_col  <= sc_col;
             a_wd_addr <= sc_idx[6:0] + 7'(sc_i);
             a_wd_data <= sc_reg[32*sc_i +: 32];
             sc_i <= sc_i + 3'd1;
@@ -423,7 +463,7 @@ module fwe_axi_top #(
         end
       end
       if (lat_on) begin
-        if (rd_accept && rx_cnt == (j_load ? 32'(j_act_beats) : 32'd0)) lat_on <= 1'b0;
+        if (rd_accept && rx_cnt == (j_load ? j_act_beats_total : 32'd0)) lat_on <= 1'b0;
         else c_lat <= c_lat + 1;
       end
       if (w_cyc_on) c_w <= c_w + 1;
@@ -468,7 +508,7 @@ module fwe_axi_top #(
       ctrl_load <= 1'b0;
       ctrl_clear <= 1'b0;
       r_w_base <= '0; r_w_len <= '0; r_nb <= '0; r_groups <= '0; r_act_sel <= 1'b0; r_act_base <= '0;
-      r_act_nb <= '0; r_res_base <= '0; r_job_seq <= '0; r_scratch <= '0;
+      r_act_nb <= '0; r_res_base <= '0; r_job_seq <= '0; r_scratch <= '0; r_k <= KW'(1);
       free_hi_latch <= '0;
     end else begin
       ctrl_start <= 1'b0;
@@ -483,6 +523,9 @@ module fwe_axi_top #(
         w_data <= s_axil_wdata;
       end
       if (s_axil_bvalid && s_axil_bready) s_axil_bvalid <= 1'b0;
+      // CLEAR also resets K to 1: the register is sticky across jobs, and M1-protocol hosts never write
+      // it, so a leftover K > 1 would corrupt every later K = 1 job of theirs until a reset.
+      if (ctrl_clear && !busy) r_k <= KW'(1);
       if (aw_got && w_got && !s_axil_bvalid) begin
         aw_got <= 1'b0;
         w_got <= 1'b0;
@@ -503,6 +546,8 @@ module fwe_axi_top #(
           11'h00B: r_res_base <= w_data;
           11'h00C: r_job_seq  <= w_data;
           11'h00D: r_scratch  <= w_data;
+          // K: columns per job, 1..K_MAX; 0 or above K_MAX reads back 0 and fails the check
+          11'h00E: r_k        <= (w_data > 32'(K_MAX)) ? '0 : w_data[KW-1:0];
           default: ;
         endcase
       end
@@ -530,6 +575,9 @@ module fwe_axi_top #(
           11'h00B: s_axil_rdata <= r_res_base;
           11'h00C: s_axil_rdata <= r_job_seq;
           11'h00D: s_axil_rdata <= r_scratch;
+          11'h00E: s_axil_rdata <= 32'(r_k);
+          // PARAMS2: [7:0] K_MAX
+          11'h00F: s_axil_rdata <= {24'd0, 8'(K_MAX)};
           11'h010: s_axil_rdata <= c_total;
           11'h011: s_axil_rdata <= c_act;
           11'h012: s_axil_rdata <= c_w;
