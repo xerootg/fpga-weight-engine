@@ -75,13 +75,17 @@ covers K blobs; result region end uses the K-scaled size (overlap rules unchange
 | KC6 | fwe-engine `backend-fpga` K-column jobs, `--fpga-max-k` above 1, live A/B | fwe-engine | - |
 
 **Hosts must write `K` before every job.** `K` is sticky: it keeps its value across jobs and processes, and
-only an idle `CTRL.CLEAR` or a reset returns it to 1. The M1-protocol hosts write neither `K` nor `CLEAR` —
-`fwe-engine` `backend-fpga` (`crates/backend-fpga/src/xdma.rs` register list: no 0x038, `CTRL` only 1 or 3)
-and the llama.cpp hook (`CTRL` only 1 or 3) — so the `CLEAR` reset does not protect them on its own: after any
-K > 1 job, every later K = 1 job of theirs computes rows × K results and fails the `ROWS_WR` check (or,
-without the check, misreads the result layout) until `K` is rewritten, `CLEAR` is issued or the bitstream
-is reloaded. `fwe-test` writes `K = 1` before it exits, so a test run leaves the M1 path usable. KC6 must
-write `K` (1 or the job's K) before every `START`.
+only an idle `CTRL.CLEAR` or a reset returns it to 1. The engine latches `K` at `START`, so a host may write it
+at any time. Current state of each host:
+
+- The llama.cpp hook writes `K = 1` before every `START`, outside its register shadow cache. On an M1
+  bitstream 0x038 is unmapped and the write is ignored.
+- `fwe-test` writes each job's `K`, and puts `K` back to 1 on every way out of the process: normal return,
+  `exit(1)` on an error, and SIGINT/SIGTERM/SIGHUP. Checked on the board on 2026-12-17: `K` read 1..4 during
+  `stress`, and 1 after a SIGINT mid-run. SIGKILL cannot be caught, which is why every host must write `K`.
+- `fwe-engine` `backend-fpga` does not write `K` yet (`crates/backend-fpga/src/xdma.rs`: no 0x038, `CTRL`
+  only 1 or 3). After a K > 1 job left by a killed process, its K = 1 jobs fail the region checks or the
+  `ROWS_WR` check until `K` is rewritten. KC6 must write `K` (1 or the job's K) before every `START`.
 
 ## Measurements
 

@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +96,13 @@ struct AlignedBuf {
     AlignedBuf & operator=(const AlignedBuf &) = delete;
 };
 
+// K is sticky across jobs and processes, and M1-protocol hosts may not write it. Every way out of this
+// process (normal return, exit(1) on an error, SIGINT/SIGTERM/SIGHUP) puts it back to 1. The engine latches K
+// at START, so the write is safe even while a job runs. SIGKILL cannot be caught; hosts must still write K.
+volatile uint32_t * g_bar = nullptr;
+void restore_k() { if (g_bar) g_bar[(ENG + K_REG) / 4] = 1u; }
+void restore_k_on_signal(int sig) { restore_k(); _exit(128 + sig); }
+
 struct Dev {
     int fu = -1, fh = -1, fc = -1;
     volatile uint32_t * bar = nullptr;
@@ -108,6 +116,9 @@ struct Dev {
         void * m = mmap(nullptr, BAR_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fu, 0);
         if (m == MAP_FAILED) { perror("mmap user BAR"); exit(1); }
         bar = (volatile uint32_t *)m;
+        g_bar = bar;
+        atexit(restore_k);
+        for (int sig : {SIGINT, SIGTERM, SIGHUP}) signal(sig, restore_k_on_signal);
     }
     uint32_t rd(uint32_t off) const { return bar[off / 4]; }
     void wr(uint32_t off, uint32_t v) const { bar[off / 4] = v; }
@@ -153,7 +164,10 @@ uint32_t g_seq = 1;
 // instead of reading the previous job's answer back. Kept out of run_job so timed calls do not include it.
 void poison_results(const Dev & d, const HwJob & j) {
     const size_t floats = (size_t)j.groups * 4 * j.cols;
-    std::vector<uint8_t> poison(((floats * 4 + 31) & ~(size_t)31) + 32, 0xff);
+    size_t bytes = ((floats * 4 + 31) & ~(size_t)31) + 32;
+    // the extra beat must not cross the top of the engine's 2 GiB window (a region may end exactly there)
+    if (j.res_base + bytes > 0x80000000ull) bytes = 0x80000000ull - j.res_base;
+    std::vector<uint8_t> poison(bytes, 0xff);
     d.h2c(j.res_base, poison.data(), poison.size());
 }
 
@@ -565,8 +579,5 @@ int main(int argc, char ** argv) {
     else if (mode == "stress") rc = mode_stress(d, (int)arg(0, 1000), (uint64_t)arg(1, 1));
     else if (mode == "bw") rc = mode_bw(d, (int)arg(0, 1024), (int)arg(1, 100));
     else usage(argv[0]);
-    // K is sticky across processes and M1-protocol hosts (fwe-engine backend-fpga, the llama hook) never
-    // write it: leave it at 1 so a host started after this test does not inherit the last job's K.
-    d.ew(K_REG, 1u);
-    return rc;
+    return rc;  // restore_k (atexit) leaves K at 1
 }
