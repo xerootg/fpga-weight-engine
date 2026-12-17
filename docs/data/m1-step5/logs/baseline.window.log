@@ -1,0 +1,24 @@
+=== window baseline: bash -c bash /home/xero/m1s5/fwe/host/m1-step5/bench.sh /home/xero/llama-ab/build/bin baseline 5 64; bash /home/xero/m1s5/fwe/host/m1-step5/refs.sh /home/xero/m1s5/bin/fwe_ref base_a; bash /home/xero/m1s5/fwe/host/m1-step5/refs.sh /home/xero/m1s5/bin/fwe_ref base_b
+--- state before 2026-12-10T10:30:32Z
+loadavg: 0.04 0.18 0.26
+top cpu:  6.0 kubelet; 5.8 containerd; 2.6 rke2; 0.7 alloy; 0.6 speaker;
+llama-fpga: active
+gpu: 5580 MiB, 6144 MiB, 32
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+--- state stopped 2026-12-10T10:30:33Z
+loadavg: 0.12 0.20 0.27
+top cpu:  6.0 kubelet; 5.8 containerd; 2.6 rke2; 0.7 alloy; 0.6 speaker;
+llama-fpga: inactive
+gpu: 0 MiB, 6144 MiB, 32
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+command exit code: 0
+--- state after 2026-12-10T10:36:19Z
+loadavg: 5.56 3.50 1.73
+top cpu:  110 llama-server; 100 ps; 5.8 kubelet; 5.6 containerd; 2.5 rke2;
+llama-fpga: active
+gpu: 5580 MiB, 6144 MiB, 51
+cptc/parallel worker processes on this host: 0 (the CPTC worker runs in the agent container, not here)
+frozen systemd scopes: 0
+health: {"status":"ok"}

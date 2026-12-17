@@ -1,0 +1,5 @@
+I'll make the four edits: SCHEMA, the dataclass field, `from_row`, and the `fail()` method.
+
+<tool_call>
+{"name": "edit_file", "arguments": {"path": "jobqueue/queue.py", "old_string": "    updated REAL NOT NULL,\n    error TEXT\n);", "new_string": "    updated REAL NOT NULL,\n    error TEXT,\n    failed_at REAL\n);"}}
+</tool_call><|im_end|>

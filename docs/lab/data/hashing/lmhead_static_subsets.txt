@@ -1,0 +1,6 @@
+specials excluded from targets; distinct tokens in context: 1956
+ctx          rows 0.008  top1 hit 0.867  mass 0.836
+id<16k       rows 0.064  top1 hit 0.836  mass 0.834
+id<32k       rows 0.129  top1 hit 0.910  mass 0.912
+id<64k       rows 0.258  top1 hit 0.965  mass 0.964
+ctx+id<32k   rows 0.130  top1 hit 0.973  mass 0.966

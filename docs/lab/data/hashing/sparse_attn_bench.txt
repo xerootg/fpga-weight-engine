@@ -1,0 +1,15 @@
+layer=31 keys=8192 threads=8 frac=0.020 | dense_perhead_ms=4.96 dense_grouped_ms=3.58 sparse_ms=1.78 (scan 1.08 select 0.49 attend 0.25) union_rows=0.052 relerr=0.1907 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=8192 threads=8 frac=0.050 | dense_perhead_ms=4.82 dense_grouped_ms=3.65 sparse_ms=1.74 (scan 0.87 select 0.51 attend 0.44) union_rows=0.117 relerr=0.1239 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=8192 threads=8 frac=0.100 | dense_perhead_ms=5.03 dense_grouped_ms=3.67 sparse_ms=2.24 (scan 0.87 select 0.57 attend 0.89) union_rows=0.221 relerr=0.0798 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=30488 threads=8 frac=0.020 | dense_perhead_ms=29.73 dense_grouped_ms=13.24 sparse_ms=5.68 (scan 3.77 select 1.29 attend 0.79) union_rows=0.047 relerr=0.0850 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=30488 threads=8 frac=0.050 | dense_perhead_ms=31.73 dense_grouped_ms=13.77 sparse_ms=6.18 (scan 3.14 select 1.43 attend 1.86) union_rows=0.110 relerr=0.0579 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=30488 threads=8 frac=0.100 | dense_perhead_ms=30.00 dense_grouped_ms=13.64 sparse_ms=8.76 (scan 3.76 select 1.91 attend 3.20) union_rows=0.211 relerr=0.0383 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=131072 threads=8 frac=0.020 | dense_perhead_ms=146.02 dense_grouped_ms=50.28 sparse_ms=23.13 (scan 15.49 select 5.11 attend 3.13) union_rows=0.047 relerr=0.0884 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=131072 threads=8 frac=0.050 | dense_perhead_ms=140.56 dense_grouped_ms=55.49 sparse_ms=25.78 (scan 13.75 select 5.90 attend 7.10) union_rows=0.110 relerr=0.0590 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=131072 threads=8 frac=0.100 | dense_perhead_ms=142.05 dense_grouped_ms=51.29 sparse_ms=33.72 (scan 14.39 select 6.76 attend 13.03) union_rows=0.212 relerr=0.0388 grouped_vs_perhead_err=0.0e+00
+layer=3 keys=30488 threads=8 frac=0.050 | dense_perhead_ms=33.07 dense_grouped_ms=12.43 sparse_ms=7.18 (scan 3.91 select 1.20 attend 2.19) union_rows=0.137 relerr=0.0738 grouped_vs_perhead_err=0.0e+00
+layer=55 keys=30488 threads=8 frac=0.050 | dense_perhead_ms=31.90 dense_grouped_ms=13.83 sparse_ms=6.19 (scan 3.24 select 1.31 attend 1.81) union_rows=0.115 relerr=0.0251 grouped_vs_perhead_err=0.0e+00
+layer=63 keys=30488 threads=8 frac=0.050 | dense_perhead_ms=31.62 dense_grouped_ms=14.18 sparse_ms=5.75 (scan 3.01 select 1.13 attend 1.73) union_rows=0.111 relerr=0.0168 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=30488 threads=1 frac=0.050 | dense_perhead_ms=107.72 dense_grouped_ms=42.40 sparse_ms=20.85 (scan 12.10 select 3.63 attend 5.18) union_rows=0.110 relerr=0.0579 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=30488 threads=4 frac=0.050 | dense_perhead_ms=33.64 dense_grouped_ms=13.66 sparse_ms=6.86 (scan 3.95 select 1.41 attend 1.64) union_rows=0.110 relerr=0.0579 grouped_vs_perhead_err=0.0e+00
+layer=31 keys=30488 threads=16 frac=0.050 | dense_perhead_ms=23.05 dense_grouped_ms=7.78 sparse_ms=5.10 (scan 2.43 select 1.68 attend 1.14) union_rows=0.110 relerr=0.0579 grouped_vs_perhead_err=0.0e+00

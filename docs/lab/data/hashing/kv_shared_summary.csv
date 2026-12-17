@@ -1,0 +1,17 @@
+strategy,per_head_frac_of_union_method,rows_read,mass,relerr
+exact_shared,0.01,0.026,0.872,0.091
+exact_shared,0.02,0.055,0.913,0.060
+exact_shared,0.05,0.131,0.953,0.031
+exact_shared,0.1,0.240,0.976,0.016
+exact_union,0.01,0.026,0.870,0.093
+exact_union,0.02,0.055,0.910,0.062
+exact_union,0.05,0.131,0.952,0.032
+exact_union,0.1,0.240,0.974,0.017
+lowrank_shared,0.01,0.026,0.818,0.133
+lowrank_shared,0.02,0.052,0.872,0.087
+lowrank_shared,0.05,0.120,0.928,0.048
+lowrank_shared,0.1,0.218,0.959,0.027
+lowrank_union,0.01,0.026,0.817,0.133
+lowrank_union,0.02,0.052,0.871,0.088
+lowrank_union,0.05,0.120,0.927,0.048
+lowrank_union,0.1,0.218,0.959,0.027

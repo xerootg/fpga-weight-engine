@@ -1,0 +1,6 @@
+# prompt=B_edit.txt prompt_tokens=1831 dense_tokens=160
+config,first_divergence,gen_tokens,identical
+oracle:0.25,151,160,0
+oracle:0.15,151,160,0
+oracle:0.4:all:0.7:0.7,160,160,1
+oracle:0.3:all:0.6:0.6,160,160,1

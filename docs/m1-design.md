@@ -55,6 +55,7 @@ and accumulated in fp32.
 3. IQ4_XS dot-product pipeline in HDL, simulated against ggml reference vectors (Vivado XSIM).
 4. Host library: load slices, run a matvec, compare with ggml CPU result.
 5. llama.cpp hook: per-matrix row split CPU + FPGA, measure decode tokens/s and check output against baseline.
+   Done 2026-12-10: +1.2 to +1.9% decode, output bit-identical (`docs/m1-step5.md`).
 
 ## Out of scope for milestone 1
 

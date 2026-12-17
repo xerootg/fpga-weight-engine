@@ -1,0 +1,11 @@
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 5677 MiB):
+ggml_cuda_init: device 0: host bank not available (integrated = 0, host pointer for registered memory = 1, pageable access = 0, host page tables = 0)
+  Device 0: NVIDIA GeForce RTX 3050, compute capability 8.6, VMM: yes, VRAM: 5677 MiB
+fwe_hook: enabled, share gate 0.0850 up 0.0950 down 0.0850, engine 7.60 GB/s for polling, verify 0
+fwe_hook: WARNING: xdma poll_mode is 0; every H2C/C2H costs about 60 us more
+fwe_hook summary: 118 weights, 469.6 MiB of DDR4 used, upload 469.3 MiB in 0.25 s, decode calls per weight (= tokens) 321
+  role       n   calls  share   acts |     pre     h2c  engine    done    post    rows |     cpu    wait  polls in_loop
+  ffn_gate  36   11556 0.0848  11556 |    88.5    87.5   525.6   633.0    55.3   688.3 |   668.6    22.8  16.82   95.4%
+  ffn_up    40   12840 0.0949   2889 |    23.1    22.1   587.7   627.4    55.3   682.7 |   660.1    25.9  11.19   77.8%
+  ffn_down  42   13482 0.0844  13482 |    92.6    90.9   524.3   644.7    53.6   698.3 |   679.8    22.2  14.09   92.0%
+  (us per call; done, rows and cpu are times since the call started; wait = thread 0's wait for the FPGA rows after its chunks; in_loop = calls whose rows were collected between chunks)

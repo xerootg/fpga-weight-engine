@@ -1,0 +1,43 @@
+poll_mode 1
+fwe_ref /home/xero/m1s5/out/hook_off/A_new: n_prompt=72 prefill 1.14 s (63.4 t/s), 127 single-token decodes 24.41 s (5.203 t/s)
+fwe_ref /home/xero/m1s5/out/hook_off/B_edit: n_prompt=1831 prefill 8.19 s (223.5 t/s), 127 single-token decodes 25.35 s (5.011 t/s)
+fwe_ref /home/xero/m1s5/out/hook_off/C_tests: n_prompt=1839 prefill 8.23 s (223.4 t/s), 127 single-token decodes 25.84 s (4.915 t/s)
+fwe_ref /home/xero/m1s5/out/hook_off/D_prose: n_prompt=56 prefill 1.15 s (48.8 t/s), 127 single-token decodes 26.04 s (4.878 t/s)
+fwe_ref /home/xero/m1s5/out/hook_off/E_tool: n_prompt=2216 prefill 10.09 s (219.6 t/s), 127 single-token decodes 26.00 s (4.884 t/s)
+fwe_ref /home/xero/m1s5/out/hook_on/A_new: n_prompt=72 prefill 1.14 s (63.3 t/s), 127 single-token decodes 25.88 s (4.908 t/s)
+fwe_ref /home/xero/m1s5/out/hook_on/B_edit: n_prompt=1831 prefill 8.20 s (223.2 t/s), 127 single-token decodes 25.93 s (4.899 t/s)
+fwe_ref /home/xero/m1s5/out/hook_on/C_tests: n_prompt=1839 prefill 8.30 s (221.5 t/s), 127 single-token decodes 26.32 s (4.825 t/s)
+fwe_ref /home/xero/m1s5/out/hook_on/D_prose: n_prompt=56 prefill 1.11 s (50.3 t/s), 127 single-token decodes 26.10 s (4.865 t/s)
+fwe_ref /home/xero/m1s5/out/hook_on/E_tool: n_prompt=2216 prefill 10.14 s (218.6 t/s), 127 single-token decodes 25.78 s (4.926 t/s)
+fwe_ref /home/xero/m1s5/out/hook_verify/A_new: n_prompt=72 prefill 1.13 s (63.7 t/s), 127 single-token decodes 31.93 s (3.977 t/s)
+fwe_ref /home/xero/m1s5/out/hook_verify/B_edit: n_prompt=1831 prefill 8.28 s (221.2 t/s), 127 single-token decodes 31.98 s (3.971 t/s)
+fwe_ref /home/xero/m1s5/out/hook_verify/C_tests: n_prompt=1839 prefill 8.22 s (223.6 t/s), 127 single-token decodes 31.63 s (4.015 t/s)
+fwe_ref /home/xero/m1s5/out/hook_verify/D_prose: n_prompt=56 prefill 1.11 s (50.5 t/s), 127 single-token decodes 31.82 s (3.991 t/s)
+fwe_ref /home/xero/m1s5/out/hook_verify/E_tool: n_prompt=2216 prefill 10.03 s (220.9 t/s), 127 single-token decodes 31.85 s (3.988 t/s)
+== base_a vs hook_off
+A_new: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+B_edit: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+C_tests: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+D_prose: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+E_tool: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+== base_a vs hook_on
+A_new: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+B_edit: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+C_tests: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+D_prose: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+E_tool: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+== base_a vs hook_verify
+A_new: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+B_edit: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+C_tests: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+D_prose: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+E_tool: IDENTICAL steps=128/128 tokens_equal=128 last_logits_equal=True
+  verify: 17444720 rows compared, 0 mismatches
+  verify: 17444720 rows compared, 0 mismatches
+  verify: 17444720 rows compared, 0 mismatches
+  verify: 17444720 rows compared, 0 mismatches
+  verify: 17444720 rows compared, 0 mismatches
+  ffn_gate  36    4572 0.0848   4572 |    26.1    25.1   525.6   570.4    53.0   623.4 |   644.7     3.4   4.37   99.2%
+  ffn_up    40    5080 0.0949   1143 |     7.1     6.0   587.6   613.1    19.8   632.9 |   631.5     4.3   3.57   87.5%
+  ffn_down  42    5334 0.0844   5334 |    30.0    28.2   524.3   589.2    39.5   628.7 |   646.6     3.4   3.62   99.2%
+no FATAL

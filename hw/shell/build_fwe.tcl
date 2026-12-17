@@ -4,15 +4,18 @@
 # (docs/m1-hw-integration.md section 6).
 # Usage, from an empty build directory:
 #   vivado -mode batch -nojournal -source <repo>/hw/shell/build_fwe.tcl \
-#          -tclargs <fpga_sio checkout> <repo> [jobs] [full|validate]
+#          -tclargs <fpga_sio checkout> <repo> [jobs] [full|validate] [burst]
 # validate: create the project, edit and validate the block design, print the address map, stop (no synthesis).
 # full:     the same, then synthesis, implementation and bitstream. The default 1 job stays under a 27 GB cap;
 #           with 2 the DDR4 and XDMA IP syntheses can run together (up to 7 processes each) and exceed it.
+# burst:    the engine's read burst in beats (fwe_axi_wrap BURST, 1..128), default 64.
 set sio  [file normalize [lindex $argv 0]]
 set repo [file normalize [lindex $argv 1]]
 set jobs [expr {[llength $argv] > 2 ? [lindex $argv 2] : 1}]
 set mode [expr {[llength $argv] > 3 ? [lindex $argv 3] : "full"}]
+set burst [expr {[llength $argv] > 4 ? [lindex $argv 4] : 64}]
 if {$mode ni {full validate}} { error "mode must be full or validate" }
+if {![string is integer -strict $burst] || $burst < 1 || $burst > 128} { error "burst must be 1..128" }
 
 set origin_dir $sio/fpga_tests/XCKU5P_SINGLE_QSFP_dma_ddr4
 set ::origin_dir_loc $origin_dir
@@ -40,6 +43,8 @@ set_property CONFIG.NUM_SI 2 [get_bd_cells axi_smc]
 set_property -dict [list CONFIG.NUM_MI 6 CONFIG.NUM_CLKS 3] [get_bd_cells axi_smc_1]
 
 create_bd_cell -type module -reference fwe_axi_wrap fwe_0
+set_property CONFIG.BURST $burst [get_bd_cells fwe_0]
+puts "BUILDNOTE fwe_0 BURST=[get_property CONFIG.BURST [get_bd_cells fwe_0]]"
 connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk] [get_bd_pins fwe_0/clk] [get_bd_pins axi_smc_1/aclk2]
 connect_bd_net [get_bd_pins rst_ddr4_0_333M/peripheral_aresetn] [get_bd_pins fwe_0/aresetn]
 connect_bd_intf_net [get_bd_intf_pins fwe_0/m_axi] [get_bd_intf_pins axi_smc/S01_AXI]

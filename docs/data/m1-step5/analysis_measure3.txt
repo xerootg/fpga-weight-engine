@@ -1,0 +1,35 @@
+# host/m1-step5/analyze_bench.py docs/data/m1-step5/logs --prefix r [options], replicate window measure3 (2026-12-10 12:33 UTC)
+
+$ analyze_bench.py logs --prefix r 
+skipped: none, first sample of each invocation dropped: False
+
+depth 0
+  B: 4.728 +- 0.021 t/s (n=15)   per invocation: 4.743, 4.715, 4.725
+  F: 4.804 +- 0.029 t/s (n=15)   per invocation: 4.786, 4.801, 4.824
+  H: 4.720 +- 0.024 t/s (n=15)   per invocation: 4.715, 4.719, 4.725
+  F vs B: +1.61 %  Welch t = 8.1, per-round F-B: +0.043, +0.086, +0.099
+  F vs H: +1.77 %  Welch t = 8.6, per-round F-H: +0.071, +0.082, +0.098
+
+depth 8192
+  B: 4.691 +- 0.127 t/s (n=15)   per invocation: 4.687, 4.689, 4.697
+  F: 4.749 +- 0.138 t/s (n=15)   per invocation: 4.737, 4.755, 4.756
+  H: 4.688 +- 0.134 t/s (n=15)   per invocation: 4.696, 4.697, 4.670
+  F vs B: +1.25 %  Welch t = 1.2, per-round F-B: +0.049, +0.067, +0.059
+  F vs H: +1.31 %  Welch t = 1.2, per-round F-H: +0.040, +0.058, +0.086
+
+$ analyze_bench.py logs --prefix r --drop-first
+skipped: none, first sample of each invocation dropped: True
+
+depth 0
+  B: 4.723 +- 0.019 t/s (n=12)   per invocation: 4.736, 4.714, 4.720
+  F: 4.804 +- 0.030 t/s (n=12)   per invocation: 4.788, 4.803, 4.820
+  H: 4.718 +- 0.019 t/s (n=12)   per invocation: 4.724, 4.713, 4.717
+  F vs B: +1.71 %  Welch t = 7.8, per-round F-B: +0.052, +0.089, +0.101
+  F vs H: +1.82 %  Welch t = 8.3, per-round F-H: +0.064, +0.090, +0.103
+
+depth 8192
+  B: 4.630 +- 0.020 t/s (n=12)   per invocation: 4.628, 4.625, 4.638
+  F: 4.686 +- 0.050 t/s (n=12)   per invocation: 4.672, 4.690, 4.696
+  H: 4.624 +- 0.032 t/s (n=12)   per invocation: 4.633, 4.638, 4.603
+  F vs B: +1.21 %  Welch t = 3.6, per-round F-B: +0.044, +0.065, +0.058
+  F vs H: +1.33 %  Welch t = 3.6, per-round F-H: +0.039, +0.052, +0.093

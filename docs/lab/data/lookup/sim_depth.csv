@@ -1,0 +1,13 @@
+prompt,depth,attention,ngram_tok_per_pass,ngram_speedup,ngram_tok_s,mtp_speedup,plain_tok_s
+B_edit,1024,per-token,14.97,9.60,43.6,2.75,4.55
+B_edit,1024,batched,14.97,14.97,68.1,2.90,4.55
+B_edit,8192,per-token,14.97,4.71,17.7,2.39,3.76
+B_edit,8192,batched,14.97,14.97,56.3,2.90,3.76
+B_edit,32768,per-token,14.97,1.25,2.8,1.40,2.26
+B_edit,32768,batched,14.97,14.97,33.9,2.90,2.26
+B_doc,1024,per-token,6.54,5.10,23.2,2.75,4.55
+B_doc,1024,batched,6.54,6.54,29.7,2.90,4.55
+B_doc,8192,per-token,6.54,3.11,11.7,2.39,3.76
+B_doc,8192,batched,6.54,6.54,24.6,2.90,3.76
+B_doc,32768,per-token,6.54,1.00,2.3,1.40,2.26
+B_doc,32768,batched,6.54,6.54,14.8,2.90,2.26

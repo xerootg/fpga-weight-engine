@@ -1,0 +1,9 @@
+# prompt=E_tool.txt prompt_tokens=2216 dense_tokens=90
+config,first_divergence,gen_tokens,identical
+oracle:0.75,10,91,0
+oracle:0.5,10,91,0
+oracle:0.35,10,91,0
+up:0.75,10,94,0
+up:0.5,7,99,0
+none:1:all:0.75,10,94,0
+oracle:0.5:all:0.75:0.75,90,90,1

@@ -1,0 +1,4 @@
+# 2026-12-10T12:13:32Z bench m_B_3 bin=/home/xero/m1s5/llama-base/build/bin env: 
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 5677 MiB):
+ggml_cuda_init: device 0: host bank not available (integrated = 0, host pointer for registered memory = 1, pageable access = 0, host page tables = 0)
+  Device 0: NVIDIA GeForce RTX 3050, compute capability 8.6, VMM: yes, VRAM: 5677 MiB

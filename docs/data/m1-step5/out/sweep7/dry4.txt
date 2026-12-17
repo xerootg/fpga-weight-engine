@@ -1,0 +1,17 @@
+```rust
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// A token-bucket rate limiter that allows up to `capacity` tokens to be held,
+/// with tokens refilling at `refill_per_sec` tokens per second.
+///
+/// The rate limiter is thread-safe and can be shared across threads via `Arc`.
+#[derive(Debug)]
+pub struct RateLimiter {
+    inner: Mutex<RateLimiterInner>,
+}
+
+#[derive(Debug)]
+struct RateLimiterInner {
+    capacity: u64,
+    refill_per_sec:

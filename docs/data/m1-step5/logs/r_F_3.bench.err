@@ -1,0 +1,11 @@
+# 2026-12-10T12:52:11Z bench r_F_3 bin=/home/xero/m1s5/llama-hook/build/bin env: FWE_SHARE_DOWN=0.085 FWE_ENABLE=1 FWE_SHARE_GATE=0.085 FWE_SHARE_UP=0.095 
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 5677 MiB):
+ggml_cuda_init: device 0: host bank not available (integrated = 0, host pointer for registered memory = 1, pageable access = 0, host page tables = 0)
+  Device 0: NVIDIA GeForce RTX 3050, compute capability 8.6, VMM: yes, VRAM: 5677 MiB
+fwe_hook: enabled, share gate 0.0850 up 0.0950 down 0.0850, engine 7.60 GB/s for polling, verify 0
+fwe_hook summary: 118 weights, 469.6 MiB of DDR4 used, upload 469.3 MiB in 0.21 s, decode calls per weight (= tokens) 642
+  role       n   calls  share   acts |     pre     h2c  engine    done    post    rows |     cpu    wait  polls in_loop
+  ffn_gate  36   23112 0.0848  23112 |    30.1    29.2   525.6   574.9    52.1   626.9 |   646.4     6.5   6.57   98.6%
+  ffn_up    40   25680 0.0949   5778 |     8.0     6.9   587.7   613.5    19.0   632.5 |   629.1     5.5   4.23   85.9%
+  ffn_down  42   26964 0.0844  26964 |    33.9    32.2   524.3   590.5    37.4   627.9 |   642.7     6.5   5.71   98.5%
+  (us per call; done, rows and cpu are times since the call started; wait = thread 0's wait for the FPGA rows after its chunks; in_loop = calls whose rows were collected between chunks)

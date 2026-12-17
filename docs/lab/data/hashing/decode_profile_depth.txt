@@ -1,0 +1,26 @@
+== depth 0 (t8 ngl12 f16)
+steps=16 cpu_ms_per_step=275.8
+  MUL_MAT                  244.65 ms   88.7%
+  GET_ROWS                  12.52 ms    4.5%
+  GATED_DELTA_NET            4.05 ms    1.5%
+  CPY                        3.98 ms    1.4%
+  CONCAT                     2.00 ms    0.7%
+  RMS_NORM                   1.78 ms    0.6%
+  SCALE                      1.51 ms    0.5%
+  UNARY                      1.51 ms    0.5%
+  SSM_CONV                   0.97 ms    0.4%
+  ADD                        0.90 ms    0.3%
+  flash-attention nodes per step: 13  ms each: 0.1 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+== depth 8192 (t8 ngl12 f16)
+steps=16 cpu_ms_per_step=344.2
+  MUL_MAT                  245.52 ms   71.3%
+  FLASH_ATTN_EXT            68.50 ms   19.9%
+  GET_ROWS                  12.61 ms    3.7%
+  GATED_DELTA_NET            3.89 ms    1.1%
+  CPY                        3.85 ms    1.1%
+  CONCAT                     1.91 ms    0.6%
+  RMS_NORM                   1.78 ms    0.5%
+  UNARY                      1.59 ms    0.5%
+  SCALE                      1.02 ms    0.3%
+  SSM_CONV                   0.94 ms    0.3%
+  flash-attention nodes per step: 13  ms each: 5.1 5.2 5.2 5.3 5.3 5.2 5.3 5.2 5.3 5.3 5.4 5.3 5.3

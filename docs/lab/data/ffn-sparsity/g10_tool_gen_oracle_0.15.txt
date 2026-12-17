@@ -1,0 +1,5 @@
+I'll make the four edits: add `failed_at` to SCHEMA, the Job dataclass, `from_row`, and the `fail()` method.
+
+<tool_call>
+{"name": "edit_file", "arguments": {"path": "jobqueue/queue.py", "old_string": "    created REAL NOT NULL,\n    updated REAL NOT NULL,\n    error TEXT\n);", "new_string": "    created REAL NOT NULL,\n    updated REAL NOT NULL,\n    error TEXT,\n    failed_at REAL\n);"}}
+</tool_call><|im_end|>

@@ -1,0 +1,21 @@
+method,budget,rows_read_mean
+ivf,0.01,0.017
+ivf,0.02,0.026
+ivf,0.05,0.053
+ivf,0.1,0.140
+ivf,0.2,0.290
+ivf,0.3,0.307
+ivf_exact_top20,1,0.996
+simhash256,0.01,0.010
+simhash256,0.02,0.020
+simhash256,0.05,0.050
+simhash256,0.1,0.100
+simhash256,0.2,0.200
+simhash256,0.3,0.300
+simhash64,0.01,0.010
+simhash64,0.02,0.020
+simhash64,0.05,0.050
+simhash64,0.1,0.100
+simhash64,0.2,0.200
+simhash64,0.3,0.300
+# k-means IVF degenerated (cluster sizes min 1, median 2, max 64,890 of 248,320 rows; radius/row-norm 0.57); top-1 metrics in lmhead.csv for this run counted <|im_end|> as a target and are superseded by lmhead_lowrank_summary.txt

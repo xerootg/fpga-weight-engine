@@ -1,0 +1,56 @@
+# base start 09:26:15 load 4.94 4.76 4.58
+# base end 09:26:37
+# base start 10:13:29 load 4.97 5.24 5.58
+# base end 10:15:43
+# runs start 11:45:59 load 6.93 7.34 6.92
+kld_code_q4kpure.log:Mean    KLD:   0.023355 ±   0.000873
+kld_code_q4kpure.log:Same top p: 95.294 ± 0.332 %
+kld_wiki_q4kpure.log:Mean    KLD:   0.029888 ±   0.001124
+kld_wiki_q4kpure.log:Same top p: 90.809 ± 0.452 %
+kld_code_iq4xs_gpu.log:Mean    KLD:   0.016237 ±   0.000666
+kld_code_iq4xs_gpu.log:Same top p: 96.324 ± 0.295 %
+kld_wiki_iq4xs_gpu.log:Mean    KLD:   0.019311 ±   0.000934
+kld_wiki_iq4xs_gpu.log:Same top p: 93.505 ± 0.386 %
+== code dense 11:49:28 2.64 4.91 6.03
+Mean PPL(Q)                   :   2.213990 ±   0.060039
+Mean PPL(base)                :   2.200696 ±   0.058402
+Mean PPL(Q)/PPL(base)         :   1.006041 ±   0.004312
+Mean PPL(Q)-PPL(base)         :   0.013294 ±   0.009517
+Mean    KLD:   0.017041 ±   0.000757
+Same top p: 96.299 ± 0.296 %
+== code 0.6:0.8:0.8 11:57:41 16.11 13.53 9.90
+Mean PPL(Q)                   :   2.223151 ±   0.060423
+Mean PPL(base)                :   2.200696 ±   0.058402
+Mean PPL(Q)/PPL(base)         :   1.010204 ±   0.004747
+Mean PPL(Q)-PPL(base)         :   0.022456 ±   0.010493
+Mean    KLD:   0.024356 ±   0.001118
+Same top p: 95.686 ± 0.318 %
+== code 0.4:0.7:0.7 12:06:04 15.94 15.00 12.10
+Mean PPL(Q)                   :   2.281787 ±   0.064017
+Mean PPL(base)                :   2.200696 ±   0.058402
+Mean PPL(Q)/PPL(base)         :   1.036848 ±   0.006817
+Mean PPL(Q)-PPL(base)         :   0.081091 ±   0.015395
+Mean    KLD:   0.047384 ±   0.001976
+Same top p: 93.750 ± 0.379 %
+== wiki dense 12:14:30 14.30 14.74 13.15
+Mean PPL(Q)                   :   7.432235 ±   0.291294
+Mean PPL(base)                :   7.373594 ±   0.289529
+Mean PPL(Q)/PPL(base)         :   1.007953 ±   0.003446
+Mean PPL(Q)-PPL(base)         :   0.058641 ±   0.025367
+Mean    KLD:   0.019668 ±   0.000859
+Same top p: 93.358 ± 0.390 %
+== wiki 0.6:0.8:0.8 12:22:32 13.39 13.83 13.32
+Mean PPL(Q)                   :   7.468221 ±   0.292468
+Mean PPL(base)                :   7.373594 ±   0.289529
+Mean PPL(Q)/PPL(base)         :   1.012833 ±   0.004505
+Mean PPL(Q)-PPL(base)         :   0.094627 ±   0.033130
+Mean    KLD:   0.028893 ±   0.001110
+Same top p: 91.667 ± 0.433 %
+== wiki 0.4:0.7:0.7 12:30:51 15.70 14.77 13.89
+Mean PPL(Q)                   :   7.723508 ±   0.306523
+Mean PPL(base)                :   7.373594 ±   0.289529
+Mean PPL(Q)/PPL(base)         :   1.047455 ±   0.006282
+Mean PPL(Q)-PPL(base)         :   0.349913 ±   0.048238
+Mean    KLD:   0.062051 ±   0.002681
+Same top p: 89.436 ± 0.481 %
+# runs end 12:39:09
