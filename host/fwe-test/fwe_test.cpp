@@ -96,12 +96,18 @@ struct AlignedBuf {
     AlignedBuf & operator=(const AlignedBuf &) = delete;
 };
 
-// K is sticky across jobs and processes, and M1-protocol hosts may not write it. Every way out of this
-// process (normal return, exit(1) on an error, SIGINT/SIGTERM/SIGHUP) puts it back to 1. The engine latches K
-// at START, so the write is safe even while a job runs. SIGKILL cannot be caught; hosts must still write K.
+// K is sticky across jobs and processes, and M1-protocol hosts may not write it. A normal return, exit() on an
+// error, and the catchable signals below put it back to 1. The engine latches K at START, so the write is safe
+// even while a job runs. SIGKILL cannot be caught, so every host must still write K before each job.
 volatile uint32_t * g_bar = nullptr;
 void restore_k() { if (g_bar) g_bar[(ENG + K_REG) / 4] = 1u; }
 void restore_k_on_signal(int sig) { restore_k(); _exit(128 + sig); }
+void arm_restore_k(volatile uint32_t * bar) {
+    g_bar = bar;
+    atexit(restore_k);
+    for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGABRT, SIGSEGV, SIGBUS})
+        signal(sig, restore_k_on_signal);
+}
 
 struct Dev {
     int fu = -1, fh = -1, fc = -1;
@@ -116,9 +122,6 @@ struct Dev {
         void * m = mmap(nullptr, BAR_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fu, 0);
         if (m == MAP_FAILED) { perror("mmap user BAR"); exit(1); }
         bar = (volatile uint32_t *)m;
-        g_bar = bar;
-        atexit(restore_k);
-        for (int sig : {SIGINT, SIGTERM, SIGHUP}) signal(sig, restore_k_on_signal);
     }
     uint32_t rd(uint32_t off) const { return bar[off / 4]; }
     void wr(uint32_t off, uint32_t v) const { bar[off / 4] = v; }
@@ -569,7 +572,8 @@ int main(int argc, char ** argv) {
 
     Dev d;
     d.open_all(pfx);
-    if (mode == "probe") return mode_probe(d, (int)arg(0, 1000));
+    if (mode == "probe") return mode_probe(d, (int)arg(0, 1000));  // no engine registers touched
+    arm_restore_k(d.bar);
     if (mode == "id") return mode_id(d);
     if (!engine_present(d)) return 1;
     // start the sequence after the last echoed one, so a DONE left from an earlier run can never match

@@ -80,8 +80,8 @@ at any time. Current state of each host:
 
 - The llama.cpp hook writes `K = 1` before every `START`, outside its register shadow cache. On an M1
   bitstream 0x038 is unmapped and the write is ignored.
-- `fwe-test` writes each job's `K`, and puts `K` back to 1 on every way out of the process: normal return,
-  `exit(1)` on an error, and SIGINT/SIGTERM/SIGHUP. Checked on the board on 2026-12-17: `K` read 1..4 during
+- `fwe-test` writes each job's `K`, and puts `K` back to 1 on a normal return, on `exit()` after an error,
+  and on SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGABRT, SIGSEGV and SIGBUS. Checked on the board on 2026-12-17: `K` read 1..4 during
   `stress`, and 1 after a SIGINT mid-run. SIGKILL cannot be caught, which is why every host must write `K`.
 - `fwe-engine` `backend-fpga` does not write `K` yet (`crates/backend-fpga/src/xdma.rs`: no 0x038, `CTRL`
   only 1 or 3). After a K > 1 job left by a killed process, its K = 1 jobs fail the region checks or the
