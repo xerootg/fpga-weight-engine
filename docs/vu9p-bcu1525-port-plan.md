@@ -43,7 +43,7 @@ The Alveo U200 (`xcu200-fsgd2104-2-e`, XCU200) for comparison: same die class an
 DDR4-2400 RDIMM (64 GB, ECC, 77 GB/s), Gen3 x16, 2 × QSFP28, passive dual-slot card, 215 W card load
 (65 W slot + 150 W aux), 225 W tier with the 8-pin aux per the card user guide
 [datasheet: DS962 v1.7 Table 1; UG1289 v1.1 Table 1]. It matters here mainly as (a) the documentation
-sibling and (b) the only VU9P-class part the free Alveo licence tier covers (section 3).
+sibling and (b) the only VU9P-class part the Alveo device tier covers (section 2).
 
 ## 1. Goal and why
 
@@ -132,9 +132,9 @@ invasive probes come first and nothing can make the damage worse.
 
 ### Step 1: power with no PCIe host, fan confirmed
 
-1. Bench power or the server with the slot empty of the card's PCIe connection is not possible for a PCIe
-   card — power it in the target 1U server but with the host **off**, aux 8-pin PCIe connected, and
-   measure: the fan spins (the VCU1525 is an actively cooled board [assumption: verify — the board file
+1. Power the card without a PCIe host first: a powered mining-style riser feeds slot 12 V and 3.3 V from a
+   bench or spare ATX supply (paperclip or switch on PS_ON), with the aux 8-pin from the same supply. No
+   host bus is attached, so a fault cannot take a host down with it. Then measure: the fan spins (the VCU1525 is an actively cooled board [assumption: verify — the board file
    declares `heat_sink_type=medium`; mining practice added case fans]), no component gets hot in the
    first minute (finger-safe IR or touch test on the power stages), current draw from the aux rail is
    small while unconfigured.
@@ -520,7 +520,7 @@ H0/H1/H2/H4, `fwe verify-fpga`) unchanged.
 |---|---|---|
 | Unknown hardware damage | Any subsystem may be dead | Bring-up gates isolate it; the plan works with 2–3 of 4 channels (M5 gate scales); power-stage faults stop everything early, cheaply |
 | UDIMMs without ECC | Silent weight corruption shows up as wrong tokens, not errors | Bit-exact test gates per load; optional host-side CRC over weight regions; weights are re-loadable in about a minute over x16 [assumption: 16 GB at ~10 GB/s measured-class DMA] |
-| Vivado tier cost | Builds blocked after the 60-day evaluation | Price Core/Pro before M4; Lab Edition keeps programming/flash work unblocked; XSIM simulation runs on any tier [assumption: verify simulator tiering] |
+| Vivado tier cost | Builds blocked after the 60-day evaluation; the owner will not buy a licence for this card | Start the evaluation only once the card passes Steps 0–2 (Lab Edition covers those), and batch builds into that window; Lab Edition keeps programming/flash work unblocked; XSIM simulation runs on any tier [assumption: verify simulator tiering]. No open-source place-and-route and bitstream flow exists for XCVU9P as of 2026-12 (openXC7 covers 7-series only; prjuray is a dormant bitstream-documentation project), so there is no licence-free build path |
 | −2L silicon at 333 MHz (2666 path) | Timing closure risk if 2666 is adopted | Baseline plan is 300 MHz; 333 MHz is only the optional M11; the -2 0.85 V primitive limits are identical to the proven KU5P -2 [datasheet: DS923] |
 | SLR congestion near MIGs | Routing failures or frequency loss at 4 engines | One engine per SLR region, pblocks by CLOCKREGION range, Laguna registers on any forced crossing [datasheet: UG949]; first build measures, no assumptions |
 | xdma driver quirks on the new host | The `preadv` panic class and poll-mode behaviour repeat | The backend already avoids vectored calls and documents the trap [measured: `docs/hw-library/board.md`]; run P0-style probes before bulk traffic |
@@ -542,11 +542,14 @@ power/airflow tables, and — decisively — the Alveo licence tier does not cov
 
 1. **XBB1526 identity**: is there a schematic or board file for the XBB1526 marking, or should bring-up
    treat it as VCU1525 rev-compatible and diff by silkscreen? (Assumption today: VCU1525-compatible.)
-2. **Licence budget**: is a Vivado Core or Pro subscription acceptable for the build window, or should
-   the plan fit inside the 60-day Enterprise evaluation and free Lab Edition?
+2. **Licence budget** (answered 2026-12-17): no paid licence. The plan fits inside free Lab Edition plus
+   the 60-day Enterprise evaluation, started only after the card passes Steps 0–2.
 3. **DIMMs**: what is actually populated (SPD read in M2 will answer), and is buying 4 × 16 GB UDIMMs to
    reach 64 GB on the table, or is the mining-typical 16 GB the working capacity?
-4. **Fault history**: anything known about how the card was damaged (transport, power event, mining
+4. **Fault history** (partly answered 2026-12-17): the card appears to have sat submerged in an unknown
+   liquid. Surface rust on the shields and blue corrosion on capacitors; cleaned in 91 % isopropyl and
+   dried at low oven heat. Step 0's rail-to-ground checks and per-part comparisons get extra weight. Still
+   open: anything else known (transport, power event, mining
    thermal)? It changes which bring-up gates get extra attention.
 5. **Aux power**: is a spare 8-pin PCIe (CPU/PEG-class) cable available from the host PSU for the card?
 6. **Network peer**: which ConnectX-7 port and cable type (DAC length) on the Spark-class machine, and is
@@ -556,7 +559,7 @@ power/airflow tables, and — decisively — the Alveo licence tier does not cov
    by address), or wipe to a single image after the backup?
 9. **DDR4-2666**: is the MIG-patch path (community-maintained) acceptable to try after M4, or is 2400 the
    stability bar for production?
-10. **Host slot sharing**: the target 1U server has one x16 slot — confirm no riser/bifurcation change is
+10. **Host slot sharing**: the target host has one x16 slot — confirm no riser/bifurcation change is
     planned that would retrain the link below x16.
 
 ## 13. References
