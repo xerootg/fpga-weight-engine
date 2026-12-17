@@ -32,8 +32,8 @@ Where the two are known to differ, this document says so.
 | Block RAM | 2,160 × 36 Kb | [datasheet: DS890 Table 9, cross-checked against a third-party device compilation; re-verify with a Vivado device query] |
 | UltraRAM | 960 × 288 Kb = 33.75 MiB | [datasheet: DS962 v1.7 Table 1] |
 | DSP48E2 | 6,840 | [datasheet: DS962 v1.7 Table 1] |
-| PCIe | Gen3 x16 wired (lanes on GTY channels X1Y20–X1Y35, quads 224–227; refclk MGTREFCLK0_226; PERST# on BD21) | [measured: corundum VCU1525 XDC] |
-| QSFP28 | 2. QSFP0 = quad 231 (channels X1Y48–X1Y51, common X1Y12), QSFP1 = quad 230 (X1Y44–X1Y47, common X1Y11); refclks from an SI570 and an SI5335 (FS pins set 156.25 or 161.1328125 MHz) | [measured: corundum VCU1525 XDC; d953i BCU1525_QSFP.xdc] |
+| PCIe | Gen3 x16 wired (lanes on GTY channels X1Y20–X1Y35, quads 224–227; refclk MGTREFCLK0_226; PERST# on BD21) | [measured: corundum and Rosebud VCU1525 XDCs — two independent projects, identical assignments] |
+| QSFP28 | 2. QSFP0 = quad 231 (channels X1Y48–X1Y51, common X1Y12), QSFP1 = quad 230 (X1Y44–X1Y47, common X1Y11); refclks from an SI570 and an SI5335 (FS pins set 156.25 or 161.1328125 MHz) | [measured: corundum and Rosebud VCU1525 XDCs; d953i BCU1525_QSFP.xdc] |
 | DDR4 | 4 DIMM sockets. Board file presets: 4 × MIG, 72-bit, Micron MTA18ASF2G72PZ-2G3 RDIMM (16 GB, DDR4-2400, ECC), AXI 512-bit, 300 MHz reference clock. **BCU1525 boards take UDIMMs, 64-bit, rank 1** — the community XDCs say so explicitly | [measured: XilinxBoardStore `boards/Xilinx/vcu1525/1.3` preset.xml; d953i BCU1525_DIMM0.xdc comment "For BCU1525 Only! DDR4 UDIMM 64-bit, rank 1"] |
 | Configuration | 1 Gb QSPI NOR flash `mt25qu01g` (x1/x2/x4), master SPI mode M[2:0]=001 hardwired, JTAG always available | [measured: Zetheron non-volatile setup guide (mt25qu01g for VCU1525/BCU1525); corundum XDC config constraints] |
 | USB | front USB: JTAG to the FPGA (Vivado Hardware Manager auto-connect) plus a Silicon Labs CP2105 USB-UART bridge | [measured: Zetheron instructions; XilinxBoardStore board.xml component CP2105-F01-GM] |
@@ -160,9 +160,17 @@ invasive probes come first and nothing can make the damage worse.
 ### Step 3: first volatile bitstream (the real "does the die work" test)
 
 1. Build a trivial design (LED blink + SYSMON AXI dump + the engine's ID register) for
-   `xcvu9p-fsgd2104-2L-e` from the VCU1525 board-file pins (LEDs BC21/BB21/BA20, DIP switches, UART)
-   [measured: corundum XDC; XilinxBoardStore part0_pins.xml]. Load over JTAG (volatile; nothing in flash
-   is touched).
+   `xcvu9p-fsgd2104-2L-e` from the VCU1525 board-file pins (LEDs BC21/BB21/BA20, DIP switches, UART).
+   **Starting XDC: the Rosebud project's working VCU1525 file**
+   (`fpga_src/boards/VCU1525_200g_8RPU/fpga.xdc`), MIT-licensed (LICENSE, copyright Moein Khazraee
+   2019–2023) [measured: fetched and compared 2026-12-17]. It covers the four 300 MHz DDR reference
+   clocks, the SI570 user clock, LEDs, reset, DIP switches, UART, both QSFP28s (QSFP0 on GTY quad 231),
+   DDR4 and PCIe, for `xcvu9p-fsgd2104-2L-e` — the same assignments as the corundum XDC, which is the
+   same file lineage with more config constraints and I/O timing exceptions added. Cross-check both
+   against the XilinxBoardStore board files; where all three agree, treat the pin as settled; where they
+   differ (Rosebud leaves a few QSFP0 TX/RX lines active that corundum comments out), resolve against the
+   board files and the silkscreen during bring-up. Load over JTAG (volatile; nothing in flash is
+   touched).
 2. Gate: bitstream loads, DONE goes high, the UART echoes, SYSMON shows a temperature rise consistent
    with an active die. This proves die, JTAG, configuration path and at least one I/O bank.
 3. **Mining bitstream in flash does not block any of this.** JTAG programming overrides the mode pins;
@@ -467,7 +475,7 @@ submission order (submit all four engines, then wait) already does this on the P
 | Power inputs | PCIe slot (75 W class) + 8-pin PCIe aux on the upper back edge of the card | [measured: Zetheron instructions, step 6: "connect an additional 8-pin PCIe power connector to the upper back of the card"] |
 | PSU sizing | Mining guidance: allow 350 W per card | [measured: Zetheron instructions, required hardware list] |
 | Core voltage | 0.85 V stock (LTC3884, NVRAM-persistent setting); mining practice ran 0.70–0.95 V | [measured: Zetheron non-volatile guide and instructions] |
-| Cooling | Active heatsink + fan on the VCU1525-class board; mining rigs added high case airflow on open frames | [assumption: board files declare `heat_sink_type=medium` with 20–30 °C heatsink range; Zetheron requires "high ambient airflow". Verify the fan in bring-up step 1.] |
+| Cooling | Active heatsink + fan on the VCU1525-class board; mining rigs added high case airflow on open frames. Mechanical reference: the `d953i/vcu1525_mechanical` repo (Apache-2.0) has STEP models and drawings of the board (active and passive versions), the heatsink, heat spreaders, cover and bracket — dimensions are hand-measured and "for reference only", but they give heatsink and clearance numbers for the enclosure plan | [assumption: board files declare `heat_sink_type=medium` with 20–30 °C heatsink range; Zetheron requires "high ambient airflow". Verify the fan in bring-up step 1.] |
 | Die limits | Absolute max Tj 125 °C; −2LE above Tj 100 °C is a limited-lifetime region (up to 110 °C bounded to 1% of device lifetime) | [datasheet: DS923 v1.5 absolute maximums and note 14] |
 | Monitoring | SYSMON (UG580 measurement-error note applies: account for ±3 °C class errors when reading) | [datasheet: DS923 v1.5 note 13] |
 | Sibling card comparison | Alveo U200/U250: 215 W card load (65 W slot + 150 W aux), 225 W tier with the 8-pin aux; card shutdown at FPGA 107 °C / board 125 °C by the satellite controller; passive card needing 300–750 LFM depending on inlet temperature and QSFP rating | [datasheet: DS962 v1.7 Tables 1, 6, 9–12; UG1289 v1.1 Table 1] |
@@ -575,6 +583,8 @@ Board files and community sources:
 |---|---|
 | XilinxBoardStore, `boards/Xilinx/vcu1525/1.3` (board.xml, part0_pins.xml, preset.xml) | The Vivado board part: pinout, 4 × MIG presets (MTA18ASF2G72PZ-2G3, 72-bit, AXI 512), JTAG chain, UART/LED/DIP pins, PCIe block location |
 | corundum (Corundum NIC project), `fpga/lib/pcie/example/VCU1525/fpga/fpga.xdc` | Full community XDC: part string, config constraints, PCIe 16 lanes with GT site comments, QSFP0/1 quads and refclks, clocks, LEDs |
+| Rosebud (UCSD sysnet), `fpga_src/boards/VCU1525_200g_8RPU/fpga.xdc`, MIT (© 2019–2023 Moein Khazraee) | Second working VCU1525 XDC, same lineage and assignments as corundum: 4 × 300 MHz DDR clocks, SI570 user clock, LEDs, reset, DIP, UART, both QSFP28s (QSFP0 = GTY quad 231), DDR4, PCIe. Used as the starting XDC (bring-up step 3) |
+| d953i/vcu1525_mechanical (Apache-2.0) | 3D models and drawings of the VCU1525 board (active and passive enclosures), heatsink (STEP), heat spreaders, cover and bracket — hand-measured, reference-only, for heatsink/clearance planning |
 | d953i/Custom_Part_Data_Files (Apache-2.0) | BCU1525-specific XDCs (UDIMM 64-bit note, QSFP I2C mux map), custom MIG part CSVs for Ballistix/Micron/Samsung UDIMMs, XDMA + 4 × MIG example build (tested to Vivado 2023.2), DDR4-2666 MIG patch |
 | d953i/vcu1525_scripts | Multi-card bitstream loading scripts (VCU/BCU/BTU) |
 | Zetheron Technology, "Non-Volatile FPGA Programming Guide" (2018) and "VCU1525 (VU9P) Crypto-Mining Installation & Operating Instructions" (2018) | Flash part (mt25qu01g), MCS flow and timings, 8-pin aux connector, stock 0.85 V core voltage, LTC3884/DC1613A voltage control, 350 W/card PSU sizing, airflow expectations |
