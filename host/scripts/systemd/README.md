@@ -1,0 +1,64 @@
+# fwe-serve with the FPGA: systemd pieces
+
+These files run the fwe-engine OpenAI server with the FPGA when the engine is there, and
+GPU-only when it is not.
+
+| File | Install as | What it does |
+|---|---|---|
+| `fwe-serve-launch` | `/usr/local/bin/fwe-serve-launch` | ExecStart wrapper. It reads the engine ID (`FWE1`) and PARAMS2 K_MAX from BAR0 through `/dev/xdma0_user`. If both are good, it appends `--fpga-dev /dev/xdma0 --fpga-cpu 16 --fpga-max-k 4 --fpga-share 0.10`. If not, it starts GPU-only and logs the reason to the journal. |
+| `fwe-serve.service.d/fpga.conf` | `/etc/systemd/system/fwe-serve.service.d/fpga.conf` | Drop-in that routes ExecStart through the wrapper, using the unit's own command line unchanged. It sets `CPUAffinity=0-16`: workers stay on 0-15 and the FPGA worker gets 16. It also adds `SupplementaryGroups=fpga`. |
+| `fwe-serve.service.d/zz-fpga-off.conf.example` | `.../fwe-serve.service.d/zz-fpga-off.conf` (temporary) | Forces GPU-only (`FWE_FPGA=off`) for an A/B test on the same server. |
+| `fwe-fpga-up` | `/usr/local/bin/fwe-fpga-up` | Unloads xdma, programs the bitstream over JTAG with Vivado in batch mode, rescans PCIe, then runs `host/scripts/xdma/load-xdma.sh`. |
+| `fwe-fpga-up.service` | `/etc/systemd/system/fwe-fpga-up.service` | Oneshot unit that runs `fwe-fpga-up` at boot, ordered `Before=fwe-serve.service`. |
+
+```
+sudo install -m 755 fwe-serve-launch fwe-fpga-up /usr/local/bin/
+sudo install -D -m 644 fwe-serve.service.d/fpga.conf /etc/systemd/system/fwe-serve.service.d/fpga.conf
+sudo install -m 644 fwe-fpga-up.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable fwe-fpga-up
+```
+
+## Why a reboot needs all of this
+
+The FPGA loses its configuration on a power cycle and is programmed over JTAG, so after a
+boot:
+
+1. no Xilinx function is on PCIe until the bitstream is loaded;
+2. once it is loaded, a PCIe rescan is needed so the card enumerates;
+3. then the patched xdma driver has to be loaded in poll mode, with its completion threads
+   off the compute CPUs (`load-xdma.sh`, from the xdma poll_cpus change). Its udev rule
+   gives `/dev/xdma*` group `fpga`, mode 0660.
+
+`fwe-fpga-up.service` does those three steps in order. fwe-serve does not depend on it.
+The unit is ordered before fwe-serve but not required by it, and fwe-serve does not pull
+it in. If programming or the driver load fails, the wrapper finds no engine and the server
+starts GPU-only.
+
+Set the unit's `Environment=` paths for the host: the Vivado `settings64.sh`, the Tcl
+script that programs the device, and `load-xdma.sh`. Its `User=` must own the Vivado
+install, have access to the JTAG cable and have passwordless sudo. Stop fwe-serve before
+running the unit by hand, because it unloads xdma:
+
+```
+sudo systemctl stop fwe-serve
+sudo systemctl start fwe-fpga-up && journalctl -u fwe-fpga-up -b
+sudo systemctl start fwe-serve
+```
+
+## Checking it
+
+```
+journalctl -u fwe-serve | grep fwe-serve-launch   # "FPGA on: engine FWE1 K_MAX=4 ..." or the reason it is off
+journalctl -u fwe-serve | grep fpga_ddr4          # "fpga_ddr4=794.8 MiB [176 matrices, cpu=Some(16), poll=Some(true)]"
+```
+
+Measured on the target host with fwe-engine 9998565, through the HTTP API (chat
+completion, temperature 0, 200 tokens, `timings.predicted_per_second`):
+
+| | decode tok/s |
+|---|---|
+| FPGA on, share 0.10 | 6.46, 6.33; after reprogramming via the unit: 5.64 (first request), 6.16, 6.15, 6.13 |
+| GPU-only (`FWE_FPGA=off`) | 5.44, 5.43 |
+
+The generated text was identical in both modes.

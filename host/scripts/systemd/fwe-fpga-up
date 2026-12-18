@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Bring the FPGA up after boot: program the engine bitstream over JTAG with Vivado in
+# batch mode, rescan PCIe so the card enumerates, then load the patched xdma driver
+# (load-xdma.sh, poll mode, completion threads off the compute CPUs).
+# Run by fwe-fpga-up.service as the user that owns the Vivado install; it uses sudo for
+# rmmod, the PCIe rescan and load-xdma.sh's own root steps.
+# Environment:
+#   VIVADO_SETTINGS  Vivado settings64.sh
+#   FWE_PROG_TCL     Vivado batch script that programs the device (open_hw_manager,
+#                    connect_hw_server, program_hw_devices ...)
+#   LOAD_XDMA        path to host/scripts/xdma/load-xdma.sh
+#   FWE_PCI_ID       vendor:device of the card (default 10ee: any Xilinx function)
+set -euo pipefail
+
+log() { echo "fwe-fpga-up: $*"; }
+die() { echo "fwe-fpga-up: $*" >&2; exit 1; }
+for v in VIVADO_SETTINGS FWE_PROG_TCL LOAD_XDMA; do
+  [ -n "${!v:-}" ] && [ -f "${!v}" ] || die "$v is not set or not a file"
+done
+pci_id=${FWE_PCI_ID:-10ee:}
+
+# The driver must not be bound while the device is reprogrammed.
+if [ -d /sys/module/xdma ]; then
+  log "unloading xdma"
+  sudo rmmod xdma || die "rmmod xdma failed; stop whatever holds /dev/xdma* (fwe-serve) first"
+fi
+
+log "programming FPGA ($FWE_PROG_TCL)"
+out=$(bash -c 'source "$1" >/dev/null && vivado -mode batch -nojournal -nolog -source "$2"' \
+  _ "$VIVADO_SETTINGS" "$FWE_PROG_TCL" 2>&1) || { echo "$out" | tail -n 30 >&2; die "vivado failed"; }
+echo "$out" | grep -E "^MIG |^ERROR:|^CRITICAL WARNING:|End of startup" || true
+echo "$out" | grep -q "^ERROR:" && die "vivado reported an error"
+
+log "rescanning PCIe"
+echo 1 | sudo tee /sys/bus/pci/rescan >/dev/null
+for _ in $(seq 20); do
+  lspci -d "$pci_id" 2>/dev/null | grep -q . && break
+  sleep 0.5
+done
+lspci -d "$pci_id" | grep -q . || die "no $pci_id device after rescan"
+lspci -d "$pci_id"
+
+log "loading xdma"
+"$LOAD_XDMA"
+log "done"

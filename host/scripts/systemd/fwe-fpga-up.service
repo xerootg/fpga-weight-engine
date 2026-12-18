@@ -1,0 +1,23 @@
+# Program the FPGA, rescan PCIe and load the patched xdma driver at boot, before
+# fwe-serve. fwe-serve does not depend on it: if this fails, fwe-serve-launch finds no
+# engine and starts GPU-only. Install as /etc/systemd/system/fwe-fpga-up.service, set the
+# paths below, then `systemctl daemon-reload && systemctl enable fwe-fpga-up`.
+[Unit]
+Description=Program the FPGA weight engine and load the xdma driver
+After=local-fs.target systemd-udevd.service
+Before=fwe-serve.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# User that owns the Vivado install and has passwordless sudo.
+User=xero
+Environment=HOME=/home/xero
+Environment=VIVADO_SETTINGS=/home/xero/Xilinx/2026.1/Vivado/settings64.sh
+Environment=FWE_PROG_TCL=/home/xero/fwe-run/prog_engine.tcl
+Environment=LOAD_XDMA=/home/xero/fwe-hw/host/scripts/xdma/load-xdma.sh
+ExecStart=/usr/local/bin/fwe-fpga-up
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target
