@@ -93,7 +93,7 @@ module fwe_axi_wr #(
   always_ff @(posedge clk) begin
     if (rst) begin
       pk_n <= '0;
-      last_pushed <= 1'b0;
+      last_pushed <= 1'b1;   // no result is taken before the first start
       fb_wp <= '0;
       fb_rp <= '0;
       pushed <= '0;
