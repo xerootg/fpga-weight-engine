@@ -1,0 +1,77 @@
+diff --git a/XDMA/linux-kernel/xdma/xdma_thread.c b/XDMA/linux-kernel/xdma/xdma_thread.c
+index c28f183..4b1d128 100644
+--- a/XDMA/linux-kernel/xdma/xdma_thread.c
++++ b/XDMA/linux-kernel/xdma/xdma_thread.c
+@@ -24,6 +24,21 @@
+ 
+ #include <linux/kernel.h>
+ #include <linux/slab.h>
++#include <linux/moduleparam.h>
++#include <linux/cpumask.h>
++
++/*
++ * poll_cpus: CPU list (e.g. "17-19") for the poll_mode completion threads.
++ * Each cmpl_status_th busy-polls the descriptor writeback of its engine while
++ * a transfer is in flight, bound to one CPU. By default they take the first
++ * online CPUs; if a busy compute pool spins there, every transfer waits until
++ * the scheduler preempts a worker. Empty (default) keeps the old placement.
++ * With fewer CPUs than threads, threads wrap around the list.
++ */
++static char *poll_cpus;
++module_param(poll_cpus, charp, 0444);
++MODULE_PARM_DESC(poll_cpus,
++	"CPU list for poll_mode completion threads (default: first online CPUs)");
+ 
+ 
+ /* ********************* global variables *********************************** */
+@@ -294,6 +309,50 @@ int xdma_threads_create(unsigned int num_threads)
+ 		return -ENOMEM;
+ 	}
+ 
++	if (poll_cpus && *poll_cpus) {
++		cpumask_var_t mask;
++
++		if (!zalloc_cpumask_var(&mask, GFP_KERNEL)) {
++			rv = -ENOMEM;
++			goto cleanup_threads;
++		}
++		rv = cpulist_parse(poll_cpus, mask);
++		if (!rv)
++			cpumask_and(mask, mask, cpu_online_mask);
++		if (rv || cpumask_empty(mask)) {
++			pr_err("poll_cpus \"%s\": no usable online CPU\n",
++				poll_cpus);
++			free_cpumask_var(mask);
++			rv = -EINVAL;
++			goto cleanup_threads;
++		}
++		thp = cs_threads;
++		cpu = cpumask_first(mask);
++		while (thread_cnt < num_threads) {
++			thp->cpu = cpu;
++			thp->timeout = 0;
++			thp->fproc = xdma_thread_cmpl_status_proc;
++			thp->fpending = xdma_thread_cmpl_status_pend;
++			rv = xdma_kthread_start(thp, "cmpl_status_th",
++						thread_cnt);
++			if (rv < 0) {
++				free_cpumask_var(mask);
++				while (thread_cnt--)
++					xdma_kthread_stop(&cs_threads[thread_cnt]);
++				goto cleanup_threads;
++			}
++			pr_info("cmpl_status_th%u on cpu %d\n", thread_cnt,
++				cpu);
++			thread_cnt++;
++			thp++;
++			cpu = cpumask_next(cpu, mask);
++			if (cpu >= nr_cpu_ids)
++				cpu = cpumask_first(mask);
++		}
++		free_cpumask_var(mask);
++		return 0;
++	}
++
+ 	/* N dma writeback monitoring threads */
+ 	thp = cs_threads;
+ 	for_each_online_cpu(cpu) {
