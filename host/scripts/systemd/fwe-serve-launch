@@ -27,8 +27,10 @@ if [ "${FWE_FPGA:-on}" = off ]; then
   reason="FWE_FPGA=off"
 else
   # Reads the engine's ID (0x6000) and PARAMS2 (0x603C) from BAR0 with aligned 32-bit
-  # loads. Prints K_MAX on success, or a reason on stderr and exits non-zero.
-  if out=$(python3 -I - "${dev}_user" 2>&1 <<'PY'
+  # loads. Prints K_MAX on stdout on success, or a reason on stderr and exits non-zero.
+  # timeout: a wedged BAR read must not hang service start.
+  errf=$(mktemp 2>/dev/null) || errf=/dev/null
+  if out=$(timeout 5 python3 -I - "${dev}_user" 2>"$errf" <<'PY'
 import mmap, os, sys
 path = sys.argv[1]
 ENG, ID, PARAMS2 = 0x6000, 0x000, 0x03C
@@ -52,11 +54,19 @@ print(k_max)
 PY
   ); then
     k=$out
-    [ "$k" -lt "$max_k" ] && max_k=$k
-    fpga_flags=(--fpga-dev "$dev" --fpga-cpu "$cpu" --fpga-max-k "$max_k" --fpga-share "$share")
+    if [[ "$k" =~ ^[0-9]+$ ]] && [ "$k" -ge 1 ]; then
+      [ "$k" -lt "$max_k" ] && max_k=$k
+      fpga_flags=(--fpga-dev "$dev" --fpga-cpu "$cpu" --fpga-max-k "$max_k" --fpga-share "$share")
+    else
+      reason="BAR0 probe printed a non-numeric K_MAX: '${k:0:80}'"
+    fi
   else
-    reason=$out
+    rc=$?
+    reason=$(head -c 300 "$errf")
+    [ "$rc" -eq 124 ] && reason="BAR0 probe timed out after 5 s"
+    [ -n "$reason" ] || reason="BAR0 probe failed (exit $rc)"
   fi
+  [ "$errf" = /dev/null ] || rm -f "$errf"
 fi
 
 if [ ${#fpga_flags[@]} -gt 0 ]; then
