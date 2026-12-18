@@ -11,7 +11,8 @@
 // stray beats; RLAST errors; a dot-core error not leaking into the next job; NaN scales in column 0 and in
 // column 1 of a K = 2 job (ERR_SPECIAL) with the stale column masked at K = 1; row-reduce overflow jobs
 // ('ovf*', ERR_SPECIAL from finite partials); SLVERR on activation reads, weight reads and the last write
-// response (ERR_AXI); results ending exactly at 2 GiB; K-scaled region bounds and overlaps.
+// response (ERR_AXI); results ending exactly at 2 GiB; K-scaled region bounds and overlaps; a resident job on a
+// half whose load copy failed (ERR_AXI, poisoned half). Queue tests Q1 to Q15 (docs/m3-pipelined-engine.md).
 // Every result row is compared bit for bit with ggml's AVX2 kernel output, and the bytes after the last row of a
 // partial beat must stay untouched.
 // Plusargs: +VEC=<dir> +SEED=<n> +LATMIN=<cycles> +LATMAX=<cycles> +RGAP=<%> +ARSTALL=<%> +AWSTALL=<%>
@@ -76,6 +77,26 @@ module tb_fwe_axi #(
   // burst that ends the current result region
   bit inj_rresp = 0, inj_bresp = 0;
   longint rresp_lo = 0, rresp_hi = 0;
+  // BRESP SLVERR on the burst ending at bresp_at instead (a chosen queue entry's last burst); -1: res_hi
+  longint bresp_at = -1;
+  // RLAST inverted on the first R beat read from [flip_lo[i], flip_hi[i]) (a chosen queue entry's reads)
+  bit inj_flip[2] = '{0, 0};
+  longint flip_lo[2] = '{0, 0}, flip_hi[2] = '{0, 0};
+
+  // queued batches: every job's result region (when empty, the single region res_lo..res_hi applies)
+  longint q_lo[$], q_hi[$];
+
+  function automatic bit in_res(input longint a);
+    if (q_lo.size() == 0) return (a >= res_lo) && (a + 32 <= res_hi);
+    foreach (q_lo[i]) if (a >= q_lo[i] && a + 32 <= q_hi[i]) return 1;
+    return 0;
+  endfunction
+
+  function automatic bit at_res_end(input longint e);
+    if (q_lo.size() == 0) return e == res_hi;
+    foreach (q_hi[i]) if (e == q_hi[i]) return 1;
+    return 0;
+  endfunction
 
   function automatic logic [255:0] mem_rd(input longint beat_addr);
     if (mem.exists(beat_addr)) return mem[beat_addr];
@@ -130,10 +151,17 @@ module tb_fwe_axi #(
         inj_r = 0;
       end else if (arq.size() > 0 && arq[0].due <= cyc && $urandom_range(99) >= rgap) begin
         longint ra;
+        bit fl;
         ra = arq[0].addr + 32 * r_beat;
+        fl = flip_rlast;
+        for (int f = 0; f < 2; f++)
+          if (inj_flip[f] && ra >= flip_lo[f] && ra < flip_hi[f]) begin
+            fl = 1;
+            inj_flip[f] = 0;
+          end
         m_axi_rvalid <= 1;
         m_axi_rdata  <= mem_rd(ra / 32);
-        m_axi_rlast  <= (r_beat == arq[0].len - 1) ^ flip_rlast;
+        m_axi_rlast  <= (r_beat == arq[0].len - 1) ^ fl;
         flip_rlast = 0;
         if (inj_rresp && ra >= rresp_lo && ra < rresp_hi) begin
           m_axi_rresp <= 2'b10;
@@ -158,11 +186,11 @@ module tb_fwe_axi #(
         if (awq.size() == 0) fail("W beat without a pending AW");
         else begin
           a = awq[0].addr + 32 * w_beat;
-          if (a < res_lo || a + 32 > res_hi) fail($sformatf("W beat at %08x outside the result area", a));
+          if (!in_res(a)) fail($sformatf("W beat at %08x outside the result area", a));
           if (m_axi_wlast != (w_beat == awq[0].len - 1)) fail($sformatf("WLAST wrong at beat %0d", w_beat));
           if (m_axi_wstrb != 32'hffff_ffff) begin
             partial_strb++;
-            if (a + 32 != res_hi) fail($sformatf("partial WSTRB %08x not on the last beat", m_axi_wstrb));
+            if (!at_res_end(a + 32)) fail($sformatf("partial WSTRB %08x not on the last beat", m_axi_wstrb));
             if (m_axi_wstrb != 32'h0000_ffff) fail($sformatf("unexpected WSTRB %08x", m_axi_wstrb));
           end
           begin
@@ -197,7 +225,8 @@ module tb_fwe_axi #(
         inj_b = 0;
       end else begin
         m_axi_bvalid <= (bq.size() > 0) && (bq[0].due <= cyc);
-        m_axi_bresp  <= (inj_bresp && bq.size() > 0 && bq[0].end_addr == res_hi) ? 2'b10 : 2'b00;
+        m_axi_bresp  <= (inj_bresp && bq.size() > 0 && bq[0].end_addr == ((bresp_at >= 0) ? bresp_at : res_hi))
+                        ? 2'b10 : 2'b00;
       end
     end
   end
@@ -211,6 +240,15 @@ module tb_fwe_axi #(
                        awq.size(), bq.size()));
     end
     prev_done = dut.st_done;
+  end
+
+  // The activation copy must never write the half the dot core reads while the core runs a job (C_ACTWAIT):
+  // checked on every act_buf write, whether or not the overwritten words would still have been read.
+  always @(posedge clk) begin
+    if (!rst && dut.d_busy
+        && ((dut.u_dot.act_wr_en && dut.u_dot.act_wr_buf == dut.u_dot.sel_q)
+            || (dut.u_dot.act_wd_en && dut.u_dot.act_wd_buf == dut.u_dot.sel_q)))
+      fail($sformatf("activation write into half %0d while the dot core reads it", dut.u_dot.sel_q));
   end
 
   // ---------------- AXI-Lite driver (drive at negedge; ready signals depend on registers only) ----------------
@@ -454,6 +492,232 @@ module tb_fwe_axi #(
     if (ar_count != ar0 || aw_count != aw0) fail($sformatf("bad config '%s' made AXI traffic", what));
     seq++;
     $display("  refused: %s", what);
+  endtask
+
+
+  // ---------------- descriptor queue (docs/m3-pipelined-engine.md) ----------------
+  localparam logic [12:0] A_Q_BASE = 13'h080, A_Q_COUNT = 13'h084, A_Q_CTRL = 13'h088, A_Q_STATUS = 13'h08C,
+      A_Q_PARAMS = 13'h090, A_Q_ERRS = 13'h094, A_Q_REC = 13'h1000;
+  localparam int QDEPTH = 512;
+  localparam longint DESC_BASE = 64'h7E00_0020;   // descriptor arrays: 32-byte aligned, not 4 KiB aligned
+  localparam longint QRES_BASE = 64'h7F00_0000;   // queued result slots, 4 KiB each (512 slots = 2 MiB)
+
+  function automatic logic [255:0] mk_desc(input job_t jb, input bit load, input bit sel, input int k,
+                                           input int seq);
+    logic [255:0] d;
+    d = '0;
+    d[31:0]    = jb.w_base[31:0];
+    d[63:32]   = 32'(jb.beats * 32);
+    d[95:64]   = jb.act_base[31:0];
+    d[127:96]  = jb.res_base[31:0];
+    d[135:128] = 8'(jb.nb);
+    d[143:136] = 8'(jb.nb);
+    d[151:144] = 8'(k);
+    d[152]     = sel;
+    d[153]     = load;
+    d[175:160] = 16'(jb.groups);
+    d[223:192] = 32'(seq);
+    return d;
+  endfunction
+
+  // The batch being built or run, one entry per job in parallel queues (XSIM mishandles queues of structs).
+  int           q_ji[$];               // vector job index
+  longint       q_res[$], q_act[$];    // result slot and activation address of the entry
+  bit           q_load[$], q_sel[$], q_cmp[$], q_rawon[$];
+  int           q_k[$];                // columns (<= the vector's; compared against its leading columns)
+  logic [5:0]   q_err[$];              // expected record error bits (STATUS [7:2] order)
+  logic [255:0] q_raw[$];              // descriptor used as is when q_rawon (refused-configuration tests)
+
+  function automatic void qclear();
+    q_ji.delete(); q_res.delete(); q_act.delete(); q_load.delete(); q_sel.delete(); q_cmp.delete();
+    q_rawon.delete(); q_k.delete(); q_err.delete(); q_raw.delete();
+  endfunction
+
+  function automatic void qadd(input job_t jb, input bit load, input bit sel, input int k = 0,
+                               input logic [5:0] exp_err = 6'd0, input bit cmp = 1);
+    q_ji.push_back(job_idx(jb.name));
+    q_res.push_back(jb.res_base);
+    q_act.push_back(jb.act_base);
+    q_load.push_back(load);
+    q_sel.push_back(sel);
+    q_k.push_back((k > 0) ? k : jb.cols);
+    q_err.push_back(exp_err);
+    q_cmp.push_back(cmp);
+    q_rawon.push_back(0);
+    q_raw.push_back('0);
+  endfunction
+
+  function automatic job_t ent_job(input int i);
+    job_t j;
+    j = jobs[q_ji[i]];
+    j.res_base = q_res[i];
+    j.act_base = q_act[i];
+    return j;
+  endfunction
+
+  // Compare a job's results (row-major, k columns) with the expected file (row-major, jb.cols columns, so a
+  // job run with k < jb.cols compares its k leading columns) and check that nothing past them was written.
+  function automatic int check_res(input job_t jb, input int k, input string tag, input bit cmp);
+    int fd, r, bad, rows_p, floats_p, nbeats;
+    logic [31:0] e_cpu, e_gen;
+    logic [31:0] exp_rows[$];
+    logic [255:0] b;
+    rows_p = jb.groups * R;
+    floats_p = rows_p * k;
+    nbeats = (floats_p + 7) / 8;
+    bad = 0;
+    if (cmp) begin
+      fd = $fopen({vec, "/", jb.name, ".exp.hex"}, "r");
+      for (int i = 0; i < rows_p / jb.reps * jb.cols; i++) begin
+        r = $fscanf(fd, "%h %h\n", e_cpu, e_gen);
+        exp_rows.push_back(e_cpu);
+      end
+      $fclose(fd);
+      for (int i = 0; i < floats_p; i++) begin
+        logic [31:0] got;
+        int exp_i;
+        exp_i = ((i / k) % (rows_p / jb.reps)) * jb.cols + (i % k);
+        b = mem_rd(jb.res_base / 32 + i / 8);
+        got = b[32 * (i % 8) +: 32];
+        if (got !== exp_rows[exp_i]) begin
+          bad++;
+          if (bad <= 5) fail($sformatf("%s %s float %0d (row %0d col %0d): got %08x expected %08x", jb.name, tag,
+                                       i, i / k, i % k, got, exp_rows[exp_i]));
+        end
+      end
+    end
+    for (int i = floats_p; i < 8 * nbeats; i++) begin
+      b = mem_rd(jb.res_base / 32 + i / 8);
+      if (b[32 * (i % 8) +: 32] !== 32'h5a5a_5a5a) fail($sformatf("%s %s: bytes after the last row written", jb.name, tag));
+    end
+    b = mem_rd(jb.res_base / 32 + nbeats);
+    if (b !== {8{32'h5a5a_5a5a}}) fail($sformatf("%s %s: beat after the result area written", jb.name, tag));
+    return bad;
+  endfunction
+
+  function automatic void poison_res(input job_t jb, input int k);
+    int nbeats;
+    nbeats = (jb.groups * R * k + 7) / 8;
+    for (int b = 0; b <= nbeats; b++) mem[jb.res_base / 32 + b] = {8{32'h5a5a_5a5a}};
+    q_lo.push_back(jb.res_base);
+    q_hi.push_back(jb.res_base + 32 * nbeats);
+  endfunction
+
+  longint q_cycles_sum = 0, q_wbeats_sum = 0;
+
+  // Wait until the batch being started runs and has written n records (n_done still shows the previous batch
+  // until the START lands).
+  task automatic wait_records(input int n);
+    while (!dut.busy) @(posedge clk);
+    while (dut.n_done < n) @(posedge clk);
+  endtask
+
+  // Run a batch from the descriptor queue: descriptors at DESC_BASE, one record per job, results compared.
+  // Returns the batch's CYC_TOTAL.
+  longint q_wbeats;
+
+  task automatic run_queue(input string tag, output longint cycles);
+    queue_start();
+    queue_finish(tag, cycles);
+  endtask
+
+  task automatic queue_start();
+    longint wbeats;
+    q_lo.delete();
+    q_hi.delete();
+    wbeats = 0;
+    foreach (q_ji[i]) begin
+      if (!q_rawon[i]) begin
+        mem[DESC_BASE / 32 + i] = mk_desc(ent_job(i), q_load[i], q_sel[i], q_k[i], seq + i);
+        poison_res(ent_job(i), q_k[i]);
+        if (q_err[i][4] == 0) wbeats += jobs[q_ji[i]].beats;
+      end else begin
+        logic [255:0] d;
+        d = q_raw[i];
+        d[223:192] = 32'(seq + i);
+        mem[DESC_BASE / 32 + i] = d;
+      end
+    end
+    q_wbeats = wbeats;
+    axil_write(A_Q_BASE, DESC_BASE[31:0]);
+    axil_write(A_Q_COUNT, 32'(q_ji.size()));
+    axil_write(A_Q_CTRL, 32'h1);
+  endtask
+
+  // stray R/B beats expected during the batch (Q_STATUS.ERR, Q_ERRS [7]), and STATUS [7] (sticky ERR_STRAY)
+  bit q_stray_exp = 0, st_stray_exp = 0;
+
+  task automatic queue_finish(input string tag, output longint cycles);
+    logic [31:0] st, v, ctot, beats_w, cyc_w, sd, rows_wr;
+    logic [5:0] ee, got, or_err;
+    int bad, n_err;
+    do axil_read(A_Q_STATUS, st); while (!st[1]);
+    if (st[0]) fail($sformatf("queue %s: BUSY with DONE", tag));
+    if (st[3]) fail($sformatf("queue %s: FETCH_ERR", tag));
+    if (st[31:16] != 16'(q_ji.size())) fail($sformatf("queue %s: %0d records, expected %0d", tag, st[31:16], q_ji.size()));
+    n_err = 0;
+    or_err = 0;
+    foreach (q_ji[i]) begin
+      or_err |= q_err[i];
+      axil_read(A_Q_REC + 13'(4 * i), v);
+      if (v[31:16] != 16'(seq + i)) fail($sformatf("queue %s job %0d: record seq %0d, expected %0d", tag, i, v[31:16], seq + i));
+      if (!v[1]) fail($sformatf("queue %s job %0d: record without DONE (%08x)", tag, i, v));
+      ee = q_err[i];
+      got = v[7:2];
+      if (got != ee)
+        fail($sformatf("queue %s job %0d (%s): record %08x errors %06b, expected %06b", tag, i, jobs[q_ji[i]].name, v, got, ee));
+      if (ee != 0) n_err++;
+    end
+    if (st[2] != ((n_err != 0) || q_stray_exp))
+      fail($sformatf("queue %s: Q_STATUS.ERR %0d with %0d error records, stray %0d", tag, st[2], n_err, q_stray_exp));
+    axil_read(A_Q_ERRS, v);
+    if (v[7:2] != (or_err | {q_stray_exp, 5'd0}))
+      fail($sformatf("queue %s: Q_ERRS %08x, expected %06b", tag, v, or_err | {q_stray_exp, 5'd0}));
+    // STATUS shows the batch's last job (CSR view)
+    axil_read(A_STATUS, v);
+    if (!v[1] || v[0]) fail($sformatf("queue %s: STATUS %08x after the batch", tag, v));
+    if (v[31:16] != 16'(seq + q_ji.size() - 1)) fail($sformatf("queue %s: STATUS seq %0d", tag, v[31:16]));
+    ee = q_err[q_ji.size() - 1] | {st_stray_exp, 5'd0};
+    got = v[7:2];
+    if (got != ee) fail($sformatf("queue %s: STATUS errors %06b", tag, got));
+    bad = 0;
+    foreach (q_ji[i]) begin
+      if (q_rawon[i] || q_err[i][4]) continue;
+      bad += check_res(ent_job(i), q_k[i], $sformatf("%s[%0d]", tag, i), q_cmp[i]);
+      if (q_cmp[i]) begin
+        total_rows += jobs[q_ji[i]].groups * R * q_k[i];
+        jobs_run++;
+      end
+    end
+    total_bad += bad;
+    axil_read(A_CYC_TOTAL, ctot);
+    axil_read(A_BEATS_W, beats_w);
+    axil_read(A_CYC_W, cyc_w);
+    axil_read(A_STALL_DDR, sd);
+    axil_read(A_ROWS_WR, rows_wr);
+    if (beats_w != q_wbeats) fail($sformatf("queue %s: BEATS_W %0d expected %0d", tag, beats_w, q_wbeats));
+    cycles = ctot;
+    $display("  queue %-12s jobs=%3d bad=%0d err_records=%0d cycles=%0d weight_beats=%0d beats/cycle=%.3f stall_ddr=%0d floats=%0d",
+             tag, q_ji.size(), bad, n_err, ctot, beats_w, real'(beats_w) / real'(ctot), sd, rows_wr);
+    seq += q_ji.size();
+    q_lo.delete();
+    q_hi.delete();
+  endtask
+
+  // A refused queue configuration: FETCH_ERR and DONE at once, no AXI traffic, no records.
+  task automatic bad_queue(input longint base, input int count, input string what);
+    logic [31:0] st;
+    longint ar0, aw0;
+    ar0 = ar_count;
+    aw0 = aw_count;
+    axil_write(A_Q_BASE, base[31:0]);
+    axil_write(A_Q_COUNT, 32'(count));
+    axil_write(A_Q_CTRL, 32'h1);
+    do axil_read(A_Q_STATUS, st); while (!st[1]);
+    if (!st[3] || st[31:16] != 0) fail($sformatf("bad queue '%s': Q_STATUS %08x", what, st));
+    repeat (50) @(posedge clk);
+    if (ar_count != ar0 || aw_count != aw0) fail($sformatf("bad queue '%s' made AXI traffic", what));
+    $display("  refused queue: %s", what);
   endtask
 
   initial begin
@@ -731,20 +995,31 @@ module tb_fwe_axi #(
     begin
       job_t j;
       j = jobs[1];
+      // A failed activation copy poisons its half: the resident job after it reports ERR_AXI too, a weight
+      // SLVERR does not poison, a clean load clears the poison and so does an idle CLEAR.
       rresp_lo = j.act_base;
       rresp_hi = j.act_base + 32 * 8 * j.nb;
       inj_rresp = 1;
       run_job(j, 1, 0, "rresp-act", 6'b001000);
       if (inj_rresp) fail("activation SLVERR not injected");
-      run_job(j, 0, 0, "after-rresp");
+      run_job(j, 0, 0, "poisoned", 6'b001000);
+      run_job(j, 1, 0, "reload");
+      run_job(j, 0, 0, "after-reload");
       rresp_lo = j.w_base + 32 * (j.beats / 2);
       rresp_hi = j.w_base + 32 * j.beats;
       inj_rresp = 1;
       run_job(j, 0, 0, "rresp-w", 6'b001000);
       if (inj_rresp) fail("weight SLVERR not injected");
+      run_job(j, 0, 0, "after-rresp-w");
+      rresp_lo = j.act_base;
+      rresp_hi = j.act_base + 32 * 8 * j.nb;
+      inj_rresp = 1;
+      run_job(j, 1, 0, "rresp-act2", 6'b001000);
+      if (inj_rresp) fail("activation SLVERR not injected");
       axil_write(A_CTRL, 32'h4);
       axil_read(A_STATUS, st);
       if (st[7:1] != 0) fail($sformatf("CLEAR left STATUS %08x", st));
+      run_job(j, 0, 0, "after-clear");
       inj_bresp = 1;
       run_job(j, 0, 1, "bresp-last", 6'b001000);
       if (inj_bresp) fail("final BRESP SLVERR not injected");
@@ -817,6 +1092,567 @@ module tb_fwe_axi #(
               32'(64'h8000_0000 - 3 * blob_bytes(j2.nb) - 32), 32'h7F00_0000, 1, j2.nb, 4);
     end
 
+    // ================= descriptor queue (docs/m3-pipelined-engine.md) =================
+    begin
+      int vj[$];
+      int slot;
+      longint cyc_q, cyc_one, cyc_sum;
+      logic [31:0] v, st;
+      job_t a, b;
+      axil_read(A_Q_PARAMS, v);
+      $display("  Q_PARAMS %08x (QDEPTH=%0d, descriptor v%0d)", v, v[15:0], v[23:16]);
+      if (v[15:0] != 16'(QDEPTH) || v[23:16] != 8'd1) fail($sformatf("Q_PARAMS %08x", v));
+      axil_write(A_CTRL, 32'h4);
+      foreach (jobs[i]) if (jobs[i].name.substr(0, 2) != "ovf") vj.push_back(i);
+
+      // Q1: every vector shape and K back to back. Loads alternate the halves and each half's resident rerun
+      // follows the other half's load, so a copy into one half overlaps the dot core on the other, and a copy
+      // into the half the core still reads must wait.
+      slot = 0;
+      for (int i = 0; i < vj.size(); i += 2) begin
+        int i2;
+        i2 = (i + 1 < vj.size()) ? i + 1 : 0;
+        a = jobs[vj[i]];
+        b = jobs[vj[i2]];
+        a.res_base = QRES_BASE + 4096 * slot++;
+        qadd(a, 1, 0);
+        b.res_base = QRES_BASE + 4096 * slot++;
+        qadd(b, 1, 1);
+        a.res_base = QRES_BASE + 4096 * slot++;
+        qadd(a, 0, 0);
+        b.res_base = QRES_BASE + 4096 * slot++;
+        qadd(b, 0, 1);
+      end
+      // K below the loaded columns on a resident half (k5120x4 loaded with K = 4 into half 1)
+      a = jobs[job_idx("k5120x4")];
+      a.res_base = QRES_BASE + 4096 * slot++;
+      qadd(a, 1, 1);
+      for (int k = 1; k <= 4; k++) begin
+        a.res_base = QRES_BASE + 4096 * slot++;
+        qadd(a, 0, 1, k);
+      end
+      run_queue("mixed", cyc_q);
+
+      // Q2: errors mid-queue. A refused descriptor (NB = 0), a refused resident K, SLVERR on one job's
+      // weights and a NaN activation scale each mark only their own record; every other job is exact.
+      begin
+        job_t j1, j2, j3, jn;
+        logic [255:0] d;
+        longint nan_act;
+        j1 = jobs[job_idx("k4096")];
+        j2 = jobs[job_idx("k5120")];
+        j3 = jobs[job_idx("k16384")];
+        qclear();
+        slot = 0;
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 1, 0);
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 1, 0, 0, 6'b010000);
+        q_rawon[$] = 1;
+        d = mk_desc(j1, 1, 0, 1, 0);
+        d[135:128] = 8'd0;                     // NB = 0
+        q_raw[$] = d;
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 0, 0);
+        j2.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j2, 1, 1, 0, 6'b001000);
+        j2.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j2, 0, 1, 0, 6'b010000);
+        q_rawon[$] = 1;
+        q_raw[$] = mk_desc(j2, 0, 1, 4, 0);  // K = 4 on a half loaded with one column
+        j3.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j3, 1, 0);
+        // j1 with a NaN in a copy of its activation
+        nan_act = 64'h7E80_0000;
+        for (int w = 0; w < blob_bytes(j1.nb) / 32; w++) mem[nan_act / 32 + w] = mem_rd(j1.act_base / 32 + w);
+        begin
+          logic [255:0] sbeat;
+          sbeat = mem_rd(nan_act / 32 + 8 * j1.nb);
+          sbeat[31:0] = 32'h7fc0_0000;
+          mem[nan_act / 32 + 8 * j1.nb] = sbeat;
+        end
+        jn = j1;
+        jn.act_base = nan_act;
+        jn.res_base = QRES_BASE + 4096 * slot++;
+        qadd(jn, 1, 1, 0, 6'b000001, 0);
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 1, 0);
+        j2.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j2, 1, 1);
+        rresp_lo = j2.w_base + 32 * (j2.beats / 2);
+        rresp_hi = j2.w_base + 32 * j2.beats;
+        inj_rresp = 1;
+        run_queue("errors", cyc_q);
+        if (inj_rresp) fail("queue weight SLVERR not injected");
+        axil_read(A_Q_ERRS, v);
+        if (v[7:2] != 6'b011001) fail($sformatf("Q_ERRS %08x, expected cfg|axi|special", v));
+        // CLEAR (idle) clears the batch status
+        axil_write(A_CTRL, 32'h4);
+        axil_read(A_Q_STATUS, st);
+        if (st != 0) fail($sformatf("Q_STATUS %08x after CLEAR", st));
+      end
+
+      // Q3: many small resident jobs on one activation (the MoE gate/up pattern), with the write channel held
+      // for a while mid-batch: results back up into the result FIFO, the dot core and the weight stream stall,
+      // and the batch resumes exactly.
+      begin
+        job_t jr;
+        jr = jobs[job_idx("rand")];
+        qclear();
+        slot = 0;
+        jr.res_base = QRES_BASE + 4096 * slot++;
+        qadd(jr, 1, 0);
+        for (int i = 0; i < 40; i++) begin
+          jr.res_base = QRES_BASE + 4096 * slot++;
+          qadd(jr, 0, 0);
+        end
+        fork
+          run_queue("backpressure", cyc_q);
+          begin
+            repeat (6000) @(posedge clk);
+            hold_aw = 1;
+            repeat (5000) @(posedge clk);
+            hold_aw = 0;
+          end
+        join
+      end
+
+      // Q4: refused queue configurations and a failed descriptor fetch
+      bad_queue(DESC_BASE, 0, "Q_COUNT = 0");
+      bad_queue(DESC_BASE, QDEPTH + 1, "Q_COUNT above QDEPTH");
+      bad_queue(DESC_BASE + 16, 1, "Q_BASE not 32-byte aligned");
+      bad_queue(64'h8000_0000 - 32 * 4, 5, "descriptors beyond 2 GiB");
+      begin
+        longint ar0, aw0;
+        job_t j1;
+        j1 = jobs[job_idx("k4096")];
+        for (int i = 0; i < 3; i++) begin
+          j1.res_base = QRES_BASE + 4096 * i;
+          mem[DESC_BASE / 32 + i] = mk_desc(j1, 1, 0, 1, seq + i);
+        end
+        rresp_lo = DESC_BASE + 32;
+        rresp_hi = DESC_BASE + 64;
+        inj_rresp = 1;
+        ar0 = ar_count;
+        aw0 = aw_count;
+        axil_write(A_Q_BASE, DESC_BASE[31:0]);
+        axil_write(A_Q_COUNT, 32'd3);
+        axil_write(A_Q_CTRL, 32'h1);
+        do axil_read(A_Q_STATUS, st); while (!st[1]);
+        if (!st[3] || st[31:16] != 0) fail($sformatf("descriptor SLVERR: Q_STATUS %08x", st));
+        if (inj_rresp) fail("descriptor SLVERR not injected");
+        repeat (50) @(posedge clk);
+        if (ar_count != ar0 + 1 || aw_count != aw0)
+          fail($sformatf("descriptor SLVERR: %0d ARs %0d AWs (expected the fetch only)", ar_count - ar0, aw_count - aw0));
+        $display("  refused queue: SLVERR on a descriptor beat (no job ran)");
+      end
+
+      // Q5: the CSR path and the queue exclude each other while busy; the CSR path works after a queue
+      begin
+        job_t j3;
+        j3 = jobs[job_idx("k16384")];
+        qclear();
+        for (int i = 0; i < 4; i++) begin
+          j3.res_base = QRES_BASE + 4096 * i;
+          qadd(j3, i == 0, 0);
+        end
+        queue_start();
+        axil_write(A_JOB_SEQ, 32'd9999);
+        axil_write(A_CTRL, 32'h1);             // ignored: a queue runs
+        queue_finish("csr-excl", cyc_q);
+        run_job(jobs[1], 1, 0, "after-queue");
+        // Q_CTRL.START while a CSR job runs is ignored
+        axil_write(A_JOB_SEQ, 32'(seq));
+        axil_write(A_CTRL, 32'h3);
+        axil_write(A_Q_COUNT, 32'd2);
+        axil_write(A_Q_CTRL, 32'h1);
+        wait_done(st);
+        if (st[31:16] != 16'(seq)) fail($sformatf("CSR job seq %0d after Q_START while busy", st[31:16]));
+        axil_read(A_Q_STATUS, st);
+        if (st[31:16] != 16'd1 || st[3]) fail($sformatf("Q_START during a CSR job changed Q_STATUS %08x", st));
+        repeat (200) @(posedge clk);
+        axil_read(A_STATUS, st);
+        if (st[0]) fail("a queue started after Q_START while busy");
+        seq++;
+      end
+
+      // Q6: engine time, 16 jobs one at a time (CSR) against one queue of the same 16
+      begin
+        job_t j3;
+        logic [31:0] ct;
+        j3 = jobs[job_idx("k16384")];
+        cyc_sum = 0;
+        for (int i = 0; i < 16; i++) begin
+          run_job(j3, i == 0, 0, "single");
+          axil_read(A_CYC_TOTAL, ct);
+          cyc_sum += ct;
+        end
+        qclear();
+        for (int i = 0; i < 16; i++) begin
+          j3.res_base = QRES_BASE + 4096 * i;
+          qadd(j3, 0, 0);
+        end
+        run_queue("overlap", cyc_q);
+        $display("  queue overlap: 16 x k16384 engine cycles one at a time %0d, queued %0d (%.1f%%)", cyc_sum, cyc_q,
+                 100.0 * real'(cyc_q) / real'(cyc_sum));
+        if (cyc_q >= cyc_sum) fail("queued jobs not faster than one at a time");
+      end
+
+      // Q7: a full queue (QDEPTH jobs) of small jobs on one resident activation
+      begin
+        job_t je;
+        je = jobs[job_idx("edge")];
+        qclear();
+        for (int i = 0; i < QDEPTH; i++) begin
+          job_t j;
+          j = je;   // every job reads the one resident activation, so all share the vector job
+          j.res_base = QRES_BASE + 4096 * i;
+          qadd(j, i == 0, 1);
+        end
+        run_queue("full-depth", cyc_q);
+      end
+
+      // Q8: Q_CTRL.START while a queue runs is ignored. Batch A keeps running and its records are intact; the
+      // second batch (own descriptors, own result slots outside every allowed write region) never runs.
+      begin
+        job_t j3, jb;
+        longint d2, ar0;
+        logic [31:0] st2;
+        d2 = DESC_BASE + 64'h0001_0000;
+        qclear();
+        j3 = jobs[job_idx("k16384")];
+        for (int i = 0; i < 6; i++) begin
+          j3.res_base = QRES_BASE + 4096 * i;
+          qadd(j3, i == 0, 0);
+        end
+        jb = jobs[job_idx("k4096")];
+        for (int i = 0; i < 3; i++) begin
+          jb.res_base = QRES_BASE + 4096 * (64 + i);
+          mem[d2 / 32 + i] = mk_desc(jb, 1, 1, 1, 5000 + i);
+          for (int b = 0; b < 8; b++) mem[jb.res_base / 32 + b] = {8{32'h5a5a_5a5a}};
+        end
+        queue_start();
+        axil_write(A_Q_BASE, d2[31:0]);
+        axil_write(A_Q_COUNT, 32'd3);
+        axil_write(A_Q_CTRL, 32'h1);
+        axil_read(A_Q_STATUS, st2);
+        if (!st2[0] || st2[1]) fail($sformatf("Q8: batch A not running at the second START (Q_STATUS %08x)", st2));
+        queue_finish("start-busy", cyc_q);
+        ar0 = ar_count;
+        repeat (300) @(posedge clk);
+        axil_read(A_Q_STATUS, st2);
+        if (st2[0] || !st2[1] || st2[31:16] != 16'd6)
+          fail($sformatf("Q8: Q_STATUS %08x after batch A (a second batch ran?)", st2));
+        if (ar_count != ar0) fail("Q8: reads after batch A ended");
+        for (int i = 0; i < 3; i++)
+          for (int b = 0; b < 8; b++)
+            if (mem_rd((QRES_BASE + 4096 * (64 + i)) / 32 + b) !== {8{32'h5a5a_5a5a}})
+              fail($sformatf("Q8: the refused batch wrote result slot %0d", i));
+      end
+
+      // Q9: back-to-back batches without CLEAR, a shorter one after a longer one. The second START clears
+      // DONE and the record count at once; records past its count still hold the first batch's (stale) entries,
+      // which the host tells apart by Q_STATUS [31:16].
+      begin
+        job_t j1, j2;
+        int s_long;
+        logic [31:0] st2, rv;
+        j1 = jobs[job_idx("k4096")];
+        j2 = jobs[job_idx("k5120")];
+        qclear();
+        for (int i = 0; i < 8; i++) begin
+          j1.res_base = QRES_BASE + 4096 * i;
+          qadd(j1, i == 0, 0);
+        end
+        s_long = seq;
+        run_queue("long", cyc_q);
+        qclear();
+        for (int i = 0; i < 3; i++) begin
+          j2.res_base = QRES_BASE + 4096 * (16 + i);
+          qadd(j2, i == 0, 1);
+        end
+        queue_start();
+        axil_read(A_Q_STATUS, st2);
+        if (!st2[0] || st2[1] || st2[31:16] >= 16'd3)
+          fail($sformatf("Q9: Q_STATUS %08x right after the second START (stale DONE or count)", st2));
+        queue_finish("short", cyc_q);
+        for (int i = 3; i < 8; i++) begin
+          axil_read(A_Q_REC + 13'(4 * i), rv);
+          if (rv[31:16] != 16'(s_long + i)) fail($sformatf("Q9: stale record %0d changed (%08x)", i, rv));
+        end
+      end
+
+      // Q10: a stray R and a stray B in the middle of a batch: every record is clean (strays belong to no job),
+      // Q_STATUS.ERR and Q_ERRS [7] show them, and so does STATUS [7]. The next START clears the batch's stray
+      // bit but not STATUS [7]; CLEAR clears both.
+      begin
+        job_t j3;
+        j3 = jobs[job_idx("k16384")];
+        qclear();
+        for (int i = 0; i < 8; i++) begin
+          j3.res_base = QRES_BASE + 4096 * i;
+          qadd(j3, i == 0, 0);
+        end
+        q_stray_exp = 1;
+        st_stray_exp = 1;
+        fork
+          run_queue("stray", cyc_q);
+          begin
+            wait_records(1);
+            hold_ar = 1;
+            while (arq.size() != 0) @(posedge clk);
+            repeat (5) @(posedge clk);
+            if (!dut.busy) fail("Q10: batch ended before the stray R");
+            inj_r = 1;
+            wait (!inj_r && !stray_r_out);
+            repeat (5) @(posedge clk);
+            hold_ar = 0;
+            while (dut.n_done < 3) @(posedge clk);
+            hold_aw = 1;
+            while (bq.size() != 0 || awq.size() != 0) @(posedge clk);
+            repeat (5) @(posedge clk);
+            if (!dut.busy) fail("Q10: batch ended before the stray B");
+            inj_b = 1;
+            wait (!inj_b && !stray_b_out);
+            repeat (5) @(posedge clk);
+            hold_aw = 0;
+          end
+        join
+        // next batch without CLEAR: its own Q_STATUS has no stray, STATUS [7] stays
+        qclear();
+        for (int i = 0; i < 2; i++) begin
+          j3.res_base = QRES_BASE + 4096 * (8 + i);
+          qadd(j3, 0, 0);
+        end
+        q_stray_exp = 0;
+        run_queue("after-stray", cyc_q);
+        st_stray_exp = 0;
+        axil_write(A_CTRL, 32'h4);
+        axil_read(A_STATUS, st);
+        if (st[7:1] != 0) fail($sformatf("Q10: CLEAR left STATUS %08x", st));
+      end
+
+      // Q11: SLVERR on a LOAD's activation copy poisons that half: the LOAD's record and every later resident job
+      // on the half report ERR_AXI, the other half is unaffected, a clean LOAD clears the poison. The poison
+      // outlives the batch; an idle CLEAR clears it.
+      begin
+        job_t j1, j2;
+        j1 = jobs[job_idx("k4096")];
+        j2 = jobs[job_idx("k5120")];
+        qclear();
+        slot = 0;
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 1, 0, 0, 6'b001000);
+        for (int i = 0; i < 3; i++) begin
+          j1.res_base = QRES_BASE + 4096 * slot++;
+          qadd(j1, 0, 0, 0, 6'b001000);
+        end
+        j2.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j2, 1, 1);
+        j2.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j2, 0, 1);
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 1, 0);
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 0, 0);
+        rresp_lo = j1.act_base;
+        rresp_hi = j1.act_base + 32 * 8 * j1.nb;
+        inj_rresp = 1;
+        run_queue("act-poison", cyc_q);
+        if (inj_rresp) fail("Q11: activation SLVERR not injected");
+        // a failed load ends the batch; the next batch's resident jobs on that half are still flagged
+        qclear();
+        j1.res_base = QRES_BASE;
+        qadd(j1, 1, 0, 0, 6'b001000);
+        inj_rresp = 1;
+        run_queue("poison-last", cyc_q);
+        if (inj_rresp) fail("Q11: activation SLVERR not injected (2)");
+        qclear();
+        j1.res_base = QRES_BASE + 4096;
+        qadd(j1, 0, 0, 0, 6'b001000);
+        j2.res_base = QRES_BASE + 8192;
+        qadd(j2, 0, 1);
+        run_queue("poison-next", cyc_q);
+        axil_write(A_CTRL, 32'h4);
+        qclear();
+        j1.res_base = QRES_BASE;
+        qadd(j1, 0, 0);
+        run_queue("poison-cleared", cyc_q);
+      end
+
+      // Q12: per-record attribution of write and read-protocol errors. BRESP SLVERR on one entry's last burst,
+      // RLAST flipped on one entry's weights (ERR_INTERNAL, its half not poisoned) and on another entry's
+      // activation copy (ERR_INTERNAL, and the resident job after it gets ERR_AXI); every neighbour is clean.
+      begin
+        job_t j1, j2, j3, j4;
+        int nbe;
+        j1 = jobs[job_idx("k4096")];
+        j2 = jobs[job_idx("k5120")];
+        j3 = jobs[job_idx("k16384")];
+        j4 = jobs[job_idx("k256x4")];
+        qclear();
+        slot = 0;
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 1, 0);
+        j2.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j2, 1, 1);
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 0, 0, 0, 6'b001000);                      // 2: BRESP SLVERR
+        nbe = (j1.groups * R + 7) / 8;
+        bresp_at = j1.res_base + 32 * nbe;
+        j2.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j2, 0, 1);
+        j3.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j3, 1, 0, 0, 6'b000100);                      // 4: RLAST flipped on its weights
+        flip_lo[0] = j3.w_base + 32 * (j3.beats / 2);
+        flip_hi[0] = j3.w_base + 32 * j3.beats;
+        j3.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j3, 0, 0);                                    // 5: same half, clean
+        j4.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j4, 1, 1, 0, 6'b000100);                      // 6: RLAST flipped on its activation copy
+        flip_lo[1] = j4.act_base;
+        flip_hi[1] = j4.act_base + 32 * 8 * j4.nb;
+        j4.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j4, 0, 1, 0, 6'b001000);                      // 7: poisoned half
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 1, 0);
+        inj_bresp = 1;
+        inj_flip[0] = 1;
+        inj_flip[1] = 1;
+        run_queue("attribution", cyc_q);
+        if (inj_bresp || inj_flip[0] || inj_flip[1])
+          fail($sformatf("Q12: injection missing (bresp %0d flip %0d %0d)", inj_bresp, inj_flip[0], inj_flip[1]));
+        inj_bresp = 0;
+        bresp_at = -1;
+        // reload half 1 so the later tests start clean
+        qclear();
+        j2.res_base = QRES_BASE;
+        qadd(j2, 1, 1);
+        run_queue("unpoison", cyc_q);
+      end
+
+      // Q13: descriptors with reserved bits set (w4 [31:26], w5 [31:16]) are refused with ERR_CFG and no reads
+      begin
+        job_t j1;
+        logic [255:0] d;
+        int rb[4] = '{154, 159, 176, 191};
+        j1 = jobs[job_idx("k4096")];
+        qclear();
+        slot = 0;
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 1, 0);
+        foreach (rb[i]) begin
+          j1.res_base = QRES_BASE + 4096 * slot++;
+          qadd(j1, i == 0, 0, 0, 6'b010000);
+          q_rawon[$] = 1;
+          d = mk_desc(j1, i == 0, 0, 1, 0);
+          d[rb[i]] = 1'b1;
+          q_raw[$] = d;
+        end
+        j1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(j1, 0, 0);
+        run_queue("reserved", cyc_q);
+      end
+
+      // Q14: CTRL.CLEAR (0x4, and 0x5 = CLEAR with START) while a batch runs changes nothing: records, the record
+      // count, the batch errors and K survive, and no CSR job starts. CLEAR once idle then clears.
+      begin
+        job_t j3;
+        logic [31:0] st2, kv;
+        j3 = jobs[job_idx("k16384")];
+        axil_write(A_K, 32'd3);
+        qclear();
+        j3.res_base = QRES_BASE;
+        qadd(j3, 1, 0);
+        j3.res_base = QRES_BASE + 4096;
+        qadd(j3, 0, 0, 0, 6'b010000);
+        q_rawon[$] = 1;
+        q_raw[$] = mk_desc(j3, 0, 0, 0, 0);               // K = 0: refused
+        for (int i = 2; i < 8; i++) begin
+          j3.res_base = QRES_BASE + 4096 * i;
+          qadd(j3, 0, 0);
+        end
+        queue_start();
+        wait_records(2);
+        axil_write(A_CTRL, 32'h4);
+        axil_write(A_CTRL, 32'h5);
+        axil_read(A_Q_STATUS, st2);
+        if (!st2[0] || st2[1] || st2[31:16] < 16'd2 || !st2[2])
+          fail($sformatf("Q14: Q_STATUS %08x after CLEAR while busy", st2));
+        queue_finish("clear-busy", cyc_q);
+        axil_read(A_K, kv);
+        if (kv != 32'd3) fail($sformatf("Q14: K %0d after CLEAR while busy (expected 3)", kv));
+        axil_write(A_CTRL, 32'h4);
+        axil_read(A_Q_STATUS, st2);
+        if (st2 != 0) fail($sformatf("Q14: Q_STATUS %08x after an idle CLEAR", st2));
+        axil_read(A_K, kv);
+        if (kv != 32'd1) fail($sformatf("Q14: K %0d after an idle CLEAR", kv));
+      end
+
+      // Q15: the C_ACTWAIT interlock. A long resident job on a half, with the write channel held so its results
+      // back up and the dot core stalls, then a LOAD of a different activation into the same half: the copy must
+      // wait for the core (the bench assertion above checks every act_buf write), and both jobs are exact.
+      // Repeated for the largest region (K = 4, NB = 128) and the smallest (NB = 1), where the core's last reads
+      // are the copy's first addresses.
+      begin
+        job_t je, big, jt, a4, b4, s1, s4;
+        je = jobs[job_idx("edge")];
+        big = je;                                  // 'edge' repeated to 256 groups: 1,024 results, one 4 KiB slot
+        big.reps = 256 / je.groups;
+        big.groups = 256;
+        big.beats = je.beats * big.reps;
+        big.w_base = 64'h0200_0000;
+        for (int c = 0; c < big.reps; c++)
+          for (int i = 0; i < je.beats; i++) mem[big.w_base / 32 + c * je.beats + i] = mem_rd(je.w_base / 32 + i);
+        jobs.push_back(big);                       // named 'edge' for its vector files; addressed by index
+        jt = jobs[job_idx("tiny")];
+        if (jt.nb != je.nb) $fatal(1, "Q15 needs 'tiny' and 'edge' with the same NB");
+        a4 = jobs[job_idx("k32768x4")];
+        b4 = jobs[job_idx("k5120x4")];
+        s1 = jobs[job_idx("k256")];
+        s4 = jobs[job_idx("k256x4")];
+        qclear();
+        slot = 0;
+        je.res_base = QRES_BASE + 4096 * slot++;
+        qadd(je, 1, 1);
+        big.res_base = QRES_BASE + 4096 * slot;  // fills its slot: leave the next one free for the overrun check
+        slot += 2;
+        qadd(big, 0, 1);
+        q_ji[$] = jobs.size() - 1;
+        jt.res_base = QRES_BASE + 4096 * slot++;
+        qadd(jt, 1, 1);
+        jt.res_base = QRES_BASE + 4096 * slot++;
+        qadd(jt, 0, 1);
+        a4.res_base = QRES_BASE + 4096 * slot++;
+        qadd(a4, 1, 0);
+        a4.res_base = QRES_BASE + 4096 * slot++;
+        qadd(a4, 0, 0);
+        b4.res_base = QRES_BASE + 4096 * slot++;
+        qadd(b4, 1, 0);
+        b4.res_base = QRES_BASE + 4096 * slot++;
+        qadd(b4, 0, 0);
+        s1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(s1, 1, 1);
+        s1.res_base = QRES_BASE + 4096 * slot++;
+        qadd(s1, 0, 1);
+        s4.res_base = QRES_BASE + 4096 * slot++;
+        qadd(s4, 1, 1);
+        s4.res_base = QRES_BASE + 4096 * slot++;
+        qadd(s4, 0, 1);
+        fork
+          run_queue("actwait", cyc_q);
+          begin
+            wait_records(1);
+            hold_aw = 1;
+            repeat (9000) @(posedge clk);
+            if (!dut.d_busy || dut.u_dot.sel_q != 1'b1) fail("Q15: the long job was not running under the AW hold");
+            hold_aw = 0;
+          end
+        join
+        jobs.delete(jobs.size() - 1);
+      end
+    end
+
     begin
       logic [31:0] lo, hi, lo2, hi2;
       axil_read(A_FREE_LO, lo);
@@ -839,7 +1675,7 @@ module tb_fwe_axi #(
   end
 
   initial begin
-    #20_000_000;
+    #60_000_000;
     $display("FAIL: timeout");
     $finish;
   end

@@ -116,6 +116,14 @@ Two differences limit the comparison:
 show that an UltraScale+ DDR4 system can stream at 85% or more. Where our loss sits, in the engine's credit loop or
 below it in the SmartConnect and MIG, is still open (see the credit section above).
 
+## Found (2026-12-18): the MIG AXI shim's read FIFO
+
+The generated `ddr4_v2_2_axi_r_channel.sv` holds at most 29 read commands in flight (`P_DEPTH = 30`), and the
+controller's read buffer caps reads at about 31 with `Ordering = Normal`. Over a read loop of about 40 cycles that
+is 29 / 40 = 0.72 beats per cycle, the measured 0.719. The build now sets `Ordering = Strict` and patches the shim to
+62 / 64 entries (`build_fwe.tcl` `migfix`). Details and measurements: [../m3-pipelined-engine.md](../m3-pipelined-engine.md).
+The candidates below were written before this was found; candidate 1 was half of it.
+
 ## Open: where the 20 points go
 
 Candidates (each needs a rebuild):
