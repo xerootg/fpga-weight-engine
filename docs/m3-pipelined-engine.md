@@ -41,7 +41,14 @@ so deepening the shim alone would only move the cap from 29 to 31.
 Expected ceiling after the fix [assumption: from the DRAM timing table in mig-ddr4.md]: refresh, row changes and
 DQS tracking leave about 0.90 to 0.93 beats per cycle.
 
-**Measured:** pending (board busy with a benchmark run when this was written; the numbers land in this PR).
+**Measured (2026-12-18, `fwe_test bw 1024 20`, 1 GiB stream):** the fix moved the stream from 0.719 to
+**0.731 beats per cycle (7.66 to 7.80 GB/s)**, on both the MIG-fix-only build (M2 RTL) and the M3 build, with
+`stall_ddr` still 27% of cycles. So the shim FIFO was a small part of the loss, not the main cap, and the 29/40
+model above is wrong or incomplete: with room for 62 reads, the stream should have gone well past 0.72. The
+patch is real (the build checks the MIG synthesis read the patched file). The remaining loss is below the shim:
+the controller's per-group command queues (`TXN_FIFO_DEPTH = 4` per group FSM) are the next suspect, then
+command issue itself. An ILA on the MIG native `app_en`/`app_rdy`/`app_rd_data_valid` would settle it.
+Target 9.5 GB/s not reached.
 
 ## 2. Pipelined engine and descriptor queue
 
@@ -106,7 +113,32 @@ the dot core across jobs is the next step if small jobs matter more than large o
 
 ## 4. Board
 
-Pending (see section 1). Plan: H0, H1, H2, H4 and H5 on the M3 bitstream, H4 on the MIG-fix-only build.
+M3 build: timing met at 333 MHz (WNS +0.054 ns, WHS +0.010 ns). Whole design 105,398 CLB LUTs (48.6%), 138 BRAM
+tiles; `fwe_0` 65,818 LUTs (M2: 62,495). MIG-fix-only build: WNS +0.009 ns.
+
+On the board (2026-12-18, logs `~/fwe-run/migonly-h.log`, `~/fwe-run/m3-h.log`), all bit-exact:
+
+| Test | Result |
+|---|---|
+| H0 id, H1 refgen (32 jobs), H2 stress (1,000 jobs) | PASS, 0 mismatches |
+| H4 1 GiB stream | 7.80 GB/s, 0.731 beats/cycle (M2 bitstream: 7.66, 0.719) |
+| H5a 200 random batches, 6,408 jobs, 12.9 GB of weights | PASS, 0 mismatches |
+
+H5b, expert-shaped batches (median of 20; one at a time = the CSR path with per-job registers, start, polling and
+result read):
+
+| Batch | One at a time | Queued | Engine alone | Speedup |
+|---|---|---|---|---|
+| 16 x 512x8, shared activation | 10,508 jobs/s, 5.85 GB/s | 13,509 jobs/s, 7.53 GB/s | 7.79 GB/s | 1.29x |
+| 64 x 512x8, shared | 10,542 jobs/s, 5.87 GB/s | 13,489 jobs/s, 7.51 GB/s | 7.79 GB/s | 1.28x |
+| 16 x 512x8, own activations | 9,694 jobs/s, 5.40 GB/s | 13,351 jobs/s, 7.44 GB/s | 7.76 GB/s | 1.38x |
+| 16 x 1024x8, shared | 5,936 jobs/s, 6.61 GB/s | 6,871 jobs/s, 7.66 GB/s | 7.79 GB/s | 1.16x |
+| 16 x 2048x8, shared | 3,151 jobs/s, 7.02 GB/s | 3,411 jobs/s, 7.60 GB/s | 7.79 GB/s | 1.08x |
+| 8 x 2048x8, own | 3,047 jobs/s, 6.79 GB/s | 3,426 jobs/s, 7.63 GB/s | 7.79 GB/s | 1.12x |
+
+Queued batches run within 2-4% of the engine's own streaming rate; the gain is the per-job host round trip,
+largest for small jobs. On the board the small-job floor seen in simulation does not show: memory, not the dot
+core, sets the rate at 0.73 beats per cycle.
 
 ## 5. Host
 
