@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# ExecStart wrapper for fwe-serve: runs the given `fwe serve ...` command and appends the
+# FPGA flags only when the engine is present and answers, so the service starts GPU-only
+# (and says why) when the card is not programmed, the driver is not loaded, or the nodes
+# are not accessible.
+#
+# Usage: fwe-serve-launch /usr/local/bin/fwe serve <model> [flags...]
+# Environment (set in the drop-in):
+#   FWE_FPGA        on (default) or off; off forces GPU-only
+#   FWE_FPGA_DEV    xdma device prefix (default /dev/xdma0)
+#   FWE_FPGA_CPU    --fpga-cpu (default 16)
+#   FWE_FPGA_MAX_K  --fpga-max-k upper bound (default 4); lowered to the engine's K_MAX
+#   FWE_FPGA_SHARE  --fpga-share (default 0.10)
+set -uo pipefail
+
+log() { echo "fwe-serve-launch: $*" >&2; }
+[ $# -ge 2 ] || { log "usage: fwe-serve-launch <fwe> serve <model> [flags...]"; exit 2; }
+
+dev=${FWE_FPGA_DEV:-/dev/xdma0}
+cpu=${FWE_FPGA_CPU:-16}
+max_k=${FWE_FPGA_MAX_K:-4}
+share=${FWE_FPGA_SHARE:-0.10}
+
+fpga_flags=()
+reason=
+if [ "${FWE_FPGA:-on}" = off ]; then
+  reason="FWE_FPGA=off"
+else
+  # Reads the engine's ID (0x6000) and PARAMS2 (0x603C) from BAR0 with aligned 32-bit
+  # loads. Prints K_MAX on stdout on success, or a reason on stderr and exits non-zero.
+  # timeout: a wedged BAR read must not hang service start.
+  errf=$(mktemp 2>/dev/null) || errf=/dev/null
+  if out=$(timeout 5 python3 -I - "${dev}_user" 2>"$errf" <<'PY'
+import mmap, os, sys
+path = sys.argv[1]
+ENG, ID, PARAMS2 = 0x6000, 0x000, 0x03C
+try:
+    fd = os.open(path, os.O_RDWR | os.O_SYNC)
+except OSError as e:
+    sys.exit(f"cannot open {path}: {e.strerror}")
+try:
+    mm = mmap.mmap(fd, 0x7000, mmap.MAP_SHARED, mmap.PROT_READ)
+except OSError as e:
+    sys.exit(f"cannot mmap {path}: {e.strerror}")
+regs = memoryview(mm).cast("I")
+ident, params2 = regs[(ENG + ID) // 4], regs[(ENG + PARAMS2) // 4]
+regs.release(); mm.close(); os.close(fd)
+if ident != 0x46574531:
+    sys.exit(f"engine ID {ident:08x} is not FWE1 (46574531); wrong or no bitstream")
+k_max = params2 & 0xFF
+if k_max < 1:
+    sys.exit(f"PARAMS2 {params2:08x}: K_MAX {k_max} < 1")
+print(k_max)
+PY
+  ); then
+    k=$out
+    if [[ "$k" =~ ^[0-9]+$ ]] && [ "$k" -ge 1 ]; then
+      [ "$k" -lt "$max_k" ] && max_k=$k
+      fpga_flags=(--fpga-dev "$dev" --fpga-cpu "$cpu" --fpga-max-k "$max_k" --fpga-share "$share")
+    else
+      reason="BAR0 probe printed a non-numeric K_MAX: '${k:0:80}'"
+    fi
+  else
+    rc=$?
+    reason=$(head -c 300 "$errf")
+    [ "$rc" -eq 124 ] && reason="BAR0 probe timed out after 5 s"
+    [ -n "$reason" ] || reason="BAR0 probe failed (exit $rc)"
+  fi
+  [ "$errf" = /dev/null ] || rm -f "$errf"
+fi
+
+if [ ${#fpga_flags[@]} -gt 0 ]; then
+  log "FPGA on: engine FWE1 K_MAX=$k at ${dev}_user; adding ${fpga_flags[*]}"
+else
+  log "FPGA off, starting GPU-only: $reason"
+fi
+exec "$@" "${fpga_flags[@]}"

@@ -1,0 +1,6 @@
+# Temporary GPU-only switch, for an A/B against the same server:
+#   sudo cp zz-fpga-off.conf.example /etc/systemd/system/fwe-serve.service.d/zz-fpga-off.conf
+#   sudo systemctl daemon-reload && sudo systemctl restart fwe-serve
+# Remove it and restart to go back to FPGA-on.
+[Service]
+Environment=FWE_FPGA=off
