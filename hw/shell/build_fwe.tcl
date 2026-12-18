@@ -126,6 +126,21 @@ if {[get_property PROGRESS [get_runs impl_1]] ne "100%" || ![string match "*writ
   puts "BUILDNOTE IMPL_FAIL"
   error "implementation did not complete: $status"
 }
+# Did synthesis see the patched shim? Synth logs print each module's parameters after "synthesizing module".
+if {$migfix eq "on"} {
+  set seen "none"
+  foreach lg [glob -nocomplain [get_property DIRECTORY [current_project]]/*.runs/*/runme.log] {
+    set f [open $lg r]
+    set txt [read $f]
+    close $f
+    set i [string first "synthesizing module 'ddr4_v2_2_axi_r_channel" $txt]
+    if {$i >= 0} {
+      set win [string range $txt $i [expr {$i + 4000}]]
+      if {[regexp {P_DEPTH bound to: (\d+)} $win -> d]} { set seen "$d ([file tail [file dirname $lg]])" }
+    }
+  }
+  puts "BUILDNOTE MIG r_channel synthesized P_DEPTH=$seen"
+}
 open_run impl_1
 report_timing_summary -file timing.rpt
 report_utilization -hierarchical -file util_hier.rpt
