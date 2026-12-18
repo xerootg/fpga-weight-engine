@@ -16,6 +16,10 @@
 //   refgen [seed]           H1: the simulation job set, with and without LOAD_ACT.
 //   stress [jobs] [seed]    H2: random jobs (NB 1..128, shapes, bases, act half, LOAD_ACT on/off).
 //   bw     [MiB] [calls]    H4: one large job for bandwidth, then repeated FFN slice shapes for per-call cost.
+//   queue  [batches] [seed] [reps]
+//                           H5: descriptor queue (docs/m3-pipelined-engine.md). Random batches of expert-sized
+//                           jobs (shared or own activations, mixed NB and K, refused descriptors mid-queue),
+//                           then queued against one-at-a-time timings for expert-shaped batches.
 // Options before the mode: -d <device prefix> (default /dev/xdma0).
 
 #include <fcntl.h>
@@ -50,6 +54,9 @@ enum Reg : uint32_t {
     CYC_TOTAL = 0x040, CYC_ACT = 0x044, CYC_W = 0x048, BEATS_W = 0x04C, STALL_DDR = 0x050,
     STALL_OUT = 0x054, RD_LAT_FIRST = 0x058, OUTST_MAX = 0x05C, ROWS_WR = 0x060, CYC_DRAIN = 0x064,
     FREE_LO = 0x070, FREE_HI = 0x074,
+    // descriptor queue (docs/m3-pipelined-engine.md)
+    Q_BASE = 0x080, Q_COUNT = 0x084, Q_CTRL = 0x088, Q_STATUS = 0x08C, Q_PARAMS = 0x090, Q_ERRS = 0x094,
+    Q_REC = 0x1000,
 };
 
 constexpr uint32_t ID_VALUE = 0x46574531;  // "FWE1"
@@ -553,9 +560,311 @@ int mode_bw(const Dev & d, int mib, int calls) {
     return bad ? 1 : 0;
 }
 
+// ---------------------------------------------------------------- H5
+// DDR4 map for the queue test: weights from 0, the batch staging area (descriptors, then activation blobs,
+// written with one H2C) and the result arena (one 4 KiB-aligned region per job, read back with one C2H).
+constexpr uint64_t QW_END = 0x7E000000;
+constexpr uint64_t QSTAGE = 0x7E000000;   // descriptors + activations, up to 16 MiB
+constexpr uint64_t QSTAGE_END = 0x7F000000;
+constexpr uint64_t QRES = 0x7F000000;     // results, up to 15 MiB (the H0-H4 slots above stay free)
+constexpr uint64_t QRES_END = 0x7FF00000;
+
+struct QJob {
+    Job jb;          // rows, K (= the job's NB), cols, weights, activation (the job's own view)
+    HwJob h;
+    int bad_desc = 0;  // 1: refused descriptor (NB = 0), expect ERR_CFG and no results
+    std::vector<uint32_t> exp;
+};
+
+void put_desc(uint8_t * p, const HwJob & h, uint32_t seq, bool refuse) {
+    uint32_t w[8] = {};
+    w[0] = (uint32_t)h.w_base;
+    w[1] = h.w_len;
+    w[2] = (uint32_t)h.act_base;
+    w[3] = (uint32_t)h.res_base;
+    w[4] = (refuse ? 0u : h.nb) | (h.act_nb << 8) | ((uint32_t)h.cols << 16) | ((uint32_t)h.sel << 24) |
+           ((uint32_t)(h.load ? 1 : 0) << 25);
+    w[5] = h.groups;
+    w[6] = seq;
+    memcpy(p, w, sizeof w);
+}
+
+size_t res_bytes(const Job & jb) { return ((size_t)jb.rows_padded() * jb.cols * 4 + 31) & ~(size_t)31; }
+
+// A staged batch: the descriptors and activations in one buffer, the results arena range, and per-job data.
+struct QBatch {
+    std::vector<QJob> jobs;
+    std::vector<uint8_t> stage;   // descriptors (n * 32 bytes) then the activation blobs
+    uint64_t res_end = QRES;
+    uint64_t w_bytes = 0;         // weight bytes streamed by the batch's accepted jobs
+    uint32_t first_seq = 0;
+};
+
+// Lay out a batch: weights (H2C now, untimed), activation blobs after the descriptors, result regions. Shared
+// mode: job 0 loads `shared` into half `sel0` and every other job runs resident on it (its own NB and K view).
+void layout(const Dev & d, QBatch & b, uint64_t & w_base, int sel0) {
+    const size_t n = b.jobs.size();
+    size_t off = ((n * 32) + 31) & ~(size_t)31;
+    uint64_t res = QRES;
+    b.w_bytes = 0;
+    for (size_t i = 0; i < n; ++i) {
+        QJob & q = b.jobs[i];
+        const std::vector<uint8_t> stream = refgen::weight_stream(q.jb);
+        w_base = (w_base + 4095) & ~(uint64_t)4095;
+        if (w_base + stream.size() > QW_END) w_base = 0;   // wrap: older weights are no longer needed
+        d.h2c(w_base, stream.data(), stream.size());
+        q.h.w_base = w_base;
+        q.h.w_len = (uint32_t)stream.size();
+        q.h.nb = (uint32_t)q.jb.nb();
+        q.h.groups = (uint32_t)q.jb.groups();
+        q.h.cols = q.jb.cols;
+        w_base += stream.size();
+        if (q.h.load) {
+            const std::vector<uint8_t> region = refgen::act_region(q.jb);
+            q.h.act_base = QSTAGE + off;
+            q.h.act_nb = q.h.nb;
+            b.stage.resize(off + region.size());
+            memcpy(b.stage.data() + off, region.data(), region.size());
+            off += (region.size() + 31) & ~(size_t)31;
+        }
+        q.h.res_base = res;
+        res += (res_bytes(q.jb) + 4095) & ~(uint64_t)4095;
+        if (!q.bad_desc) b.w_bytes += q.h.w_len;
+    }
+    (void)sel0;
+    b.stage.resize(std::max(b.stage.size(), off));
+    if (QSTAGE + b.stage.size() > QSTAGE_END || res > QRES_END) {
+        fprintf(stderr, "queue batch does not fit: stage %zu bytes, results %" PRIu64 " bytes\n", b.stage.size(),
+                res - QRES);
+        exit(1);
+    }
+    b.res_end = res;
+    b.first_seq = g_seq;
+    for (size_t i = 0; i < n; ++i) put_desc(b.stage.data() + 32 * i, b.jobs[i].h, g_seq + (uint32_t)i, b.jobs[i].bad_desc);
+    g_seq += (uint32_t)n;
+    for (auto & q : b.jobs) {
+        if (q.bad_desc) continue;
+        q.exp.resize((size_t)q.jb.rows_padded() * q.jb.cols);
+        for (int r = 0; r < q.jb.rows_padded(); ++r)
+            for (int c = 0; c < q.jb.cols; ++c) q.exp[(size_t)r * q.jb.cols + c] = refgen::dot_cpu(q.jb, r, c);
+    }
+}
+
+// Start a staged batch (one H2C, three register writes) and wait for it: STATUS shows DONE with the batch's
+// last sequence number once every record is written. Returns Q_STATUS.
+uint32_t q_run(const Dev & d, const QBatch & b, bool stage_h2c = true) {
+    const uint32_t n = (uint32_t)b.jobs.size();
+    const uint32_t last = b.first_seq + n - 1;
+    if (stage_h2c) d.h2c(QSTAGE, b.stage.data(), b.stage.size());
+    d.ew(Q_BASE, (uint32_t)QSTAGE);
+    d.ew(Q_COUNT, n);
+    const double t0 = now_us();
+    d.ew(Q_CTRL, 1u);
+    for (;;) {
+        const uint32_t st = d.er(STATUS);
+        if ((st & 2) && !(st & 1) && (st >> 16) == (last & 0xffff)) break;
+        if (now_us() - t0 > 5e6) {
+            fprintf(stderr, "queue timeout: STATUS %08x Q_STATUS %08x (expected seq %u)\n", st, d.er(Q_STATUS),
+                    last & 0xffff);
+            exit(1);
+        }
+    }
+    return d.er(Q_STATUS);
+}
+
+// Compare every job's results and record; returns mismatches (results plus record errors).
+long q_check(const Dev & d, const QBatch & b, uint32_t qst, const char * tag) {
+    long bad = 0;
+    const uint32_t n = (uint32_t)b.jobs.size();
+    if ((qst >> 16) != n || (qst & 8)) {
+        fprintf(stderr, "  %s: Q_STATUS %08x, expected %u records and no fetch error\n", tag, qst, n);
+        ++bad;
+    }
+    AlignedBuf out(b.res_end - QRES);
+    d.c2h(QRES, out.p, out.n);
+    bool any_err = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        const QJob & q = b.jobs[i];
+        const uint32_t rec = d.er(Q_REC + 4 * i);
+        const uint32_t want_err = q.bad_desc ? 0x10u : 0u;   // ERR_CFG in the [7:2] field
+        any_err |= want_err != 0;
+        if ((rec >> 16) != ((b.first_seq + i) & 0xffff) || !(rec & 2) || ((rec >> 2) & 0x3f) != want_err) {
+            fprintf(stderr, "  %s job %u: record %08x (seq %u, errors %02x expected)\n", tag, i, rec,
+                    (b.first_seq + i) & 0xffff, want_err);
+            ++bad;
+        }
+        const uint8_t * r = out.p + (q.h.res_base - QRES);
+        if (q.bad_desc) {
+            for (size_t k = 0; k < res_bytes(q.jb); ++k) if (r[k] != 0xff) { ++bad; fprintf(stderr, "  %s job %u: refused job wrote results\n", tag, i); break; }
+            continue;
+        }
+        long jb_bad = 0;
+        for (size_t k = 0; k < q.exp.size(); ++k) {
+            uint32_t got;
+            memcpy(&got, r + 4 * k, 4);
+            if (got != q.exp[k]) {
+                if (jb_bad < 3)
+                    fprintf(stderr, "  %s job %u (rows %d nb %d K %d): float %zu got %08x expected %08x\n", tag, i,
+                            q.jb.rows, q.jb.nb(), q.jb.cols, k, got, q.exp[k]);
+                ++jb_bad;
+            }
+        }
+        bad += jb_bad;
+    }
+    if (((qst >> 2) & 1) != (any_err ? 1u : 0u)) { fprintf(stderr, "  %s: Q_STATUS.ERR %u\n", tag, (qst >> 2) & 1); ++bad; }
+    return bad;
+}
+
+void poison_arena(const Dev & d, uint64_t end) {
+    std::vector<uint8_t> poison(end - QRES, 0xff);
+    d.h2c(QRES, poison.data(), poison.size());
+}
+
+// An expert-shaped job viewing `act` (cols columns of nb_a super-blocks): its own NB <= nb_a and K <= cols.
+Job expert_job(const std::string & name, int rows, int nb, int cols, const Job * act_src) {
+    Job jb;
+    jb.name = name;
+    jb.K = nb * refgen::QK;
+    jb.rows = rows;
+    if (act_src) {
+        jb.cols = cols;
+        const int nb_a = act_src->nb();
+        jb.act.resize((size_t)cols * nb * refgen::Q8K_BYTES);
+        for (int c = 0; c < cols; ++c)
+            memcpy(jb.act.data() + (size_t)c * nb * refgen::Q8K_BYTES,
+                   act_src->act.data() + (size_t)c * nb_a * refgen::Q8K_BYTES, (size_t)nb * refgen::Q8K_BYTES);
+    } else {
+        refgen::quant_acts_multi(jb, cols);
+    }
+    refgen::raw_weights(jb, 1, 18);
+    refgen::pad_rows(jb);
+    return jb;
+}
+
+int mode_queue(const Dev & d, int batches, uint64_t seed, int reps) {
+    const uint32_t qp = d.er(Q_PARAMS);
+    printf("Q_PARAMS %08x (QDEPTH %u, descriptor v%u)\n", qp, qp & 0xffff, (qp >> 16) & 0xff);
+    if ((qp & 0xffff) == 0) { printf("H5 FAIL: bitstream without the descriptor queue\n"); return 1; }
+    const int qdepth = (int)(qp & 0xffff);
+    refgen::init(seed);
+    auto & rng = refgen::rng();
+    long bad = 0, results = 0, njobs = 0;
+    uint64_t w_base = 0, wbytes = 0;
+    int sel = 0;
+    // ---- H5a: random batches
+    for (int bi = 0; bi < batches; ++bi) {
+        QBatch b;
+        const int n = 1 + (int)(rng() % (uint64_t)std::min(qdepth, 64));
+        const bool shared = rng() % 2;
+        Job act;   // shared activation: NB 8..20, 1..4 columns
+        act.K = refgen::QK * (8 + (int)(rng() % 13));
+        refgen::quant_acts_multi(act, 1 + (int)(rng() % 4));
+        for (int i = 0; i < n; ++i) {
+            QJob q;
+            const int rows = 512 + (int)(rng() % 1537);
+            if (shared) {
+                const int nb = (i == 0) ? act.nb() : 8 + (int)(rng() % (uint64_t)(act.nb() - 7));
+                const int cols = (i == 0) ? act.cols : 1 + (int)(rng() % (uint64_t)act.cols);
+                q.jb = expert_job("s" + std::to_string(i), rows, nb, cols, &act);
+                q.h.load = (i == 0);
+                q.h.sel = sel;
+            } else {
+                q.jb = expert_job("o" + std::to_string(i), rows, 8 + (int)(rng() % 13), 1 + (int)(rng() % 4), nullptr);
+                q.h.load = true;
+                q.h.sel = (sel + i) & 1;
+            }
+            // a refused descriptor mid-queue (never the shared load every later job depends on)
+            q.bad_desc = (i > 0 && rng() % 16 == 0) ? 1 : 0;
+            b.jobs.push_back(std::move(q));
+        }
+        layout(d, b, w_base, sel);
+        poison_arena(d, b.res_end);
+        const uint32_t qst = q_run(d, b);
+        const long bb = q_check(d, b, qst, ("batch" + std::to_string(bi)).c_str());
+        bad += bb;
+        for (auto & q : b.jobs) if (!q.bad_desc) results += (long)q.exp.size();
+        njobs += n;
+        wbytes += b.w_bytes;
+        printf("  batch %3d: %2d jobs %s, %.1f MB of weights, mismatches %ld\n", bi, n, shared ? "shared" : "own   ",
+               b.w_bytes / 1e6, bb);
+        sel ^= 1;
+    }
+    printf("H5a batches=%d jobs=%ld results=%ld weight_bytes=%" PRIu64 " mismatches=%ld %s\n", batches, njobs,
+           results, wbytes, bad, bad ? "FAIL" : "PASS");
+
+    // ---- H5b: queued against one at a time, expert-shaped batches. One-at-a-time is the CSR path as the hook
+    // uses it: per job its register writes, START, STATUS polling and a C2H of its results (shared: the
+    // activation is uploaded once; own: per job). Queued: one H2C (descriptors + activations), Q_CTRL.START,
+    // STATUS polling, one C2H of the result arena. Results are compared after the timed part.
+    const struct { const char * name; int rows, nb, n; bool shared; } shapes[] = {
+        {"512x8 shared", 512, 8, 16, true},    {"512x8 shared", 512, 8, 64, true},
+        {"1024x8 shared", 1024, 8, 16, true},  {"2048x8 shared", 2048, 8, 16, true},
+        {"2048x16 shared", 2048, 16, 16, true}, {"768x20 shared", 768, 20, 16, true},
+        {"512x8 own", 512, 8, 16, false},      {"2048x8 own", 2048, 8, 8, false},
+    };
+    printf("H5b %d reps each (median); GB/s = weight bytes / wall time\n", reps);
+    long bad_b = 0;
+    for (auto & s : shapes) {
+        QBatch b;
+        Job act;
+        act.K = s.nb * refgen::QK;
+        refgen::quant_acts_multi(act, 1);
+        for (int i = 0; i < s.n; ++i) {
+            QJob q;
+            q.jb = expert_job(s.name, s.rows, s.nb, 1, s.shared ? &act : nullptr);
+            q.h.load = s.shared ? (i == 0) : true;
+            q.h.sel = s.shared ? 0 : (i & 1);
+            b.jobs.push_back(std::move(q));
+        }
+        layout(d, b, w_base, 0);
+        Stats one, que, eng;
+        AlignedBuf out(b.res_end - QRES);
+        for (int rep = 0; rep < reps; ++rep) {
+            // one at a time
+            poison_arena(d, b.res_end);
+            double t0 = now_us();
+            for (int i = 0; i < s.n; ++i) {
+                const QJob & q = b.jobs[i];
+                if (q.h.load) d.h2c(q.h.act_base, b.stage.data() + (q.h.act_base - QSTAGE), refgen::act_region(q.jb).size());
+                (void)run_job(d, q.h);
+                d.c2h(q.h.res_base, out.p + (q.h.res_base - QRES), res_bytes(q.jb));
+            }
+            one.add(now_us() - t0);
+            for (int i = 0; i < s.n; ++i) {
+                const QJob & q = b.jobs[i];
+                for (size_t k = 0; k < q.exp.size(); ++k) {
+                    uint32_t got;
+                    memcpy(&got, out.p + (q.h.res_base - QRES) + 4 * k, 4);
+                    if (got != q.exp[k]) { ++bad_b; break; }
+                }
+            }
+            // queued
+            poison_arena(d, b.res_end);
+            b.first_seq = g_seq;
+            for (int i = 0; i < s.n; ++i) put_desc(b.stage.data() + 32 * i, b.jobs[i].h, g_seq + (uint32_t)i, false);
+            g_seq += (uint32_t)s.n;
+            t0 = now_us();
+            const uint32_t qst = q_run(d, b);
+            d.c2h(QRES, out.p, out.n);
+            que.add(now_us() - t0);
+            eng.add(d.er(CYC_TOTAL) / CLK_HZ * 1e6);
+            bad_b += q_check(d, b, qst, s.name);
+        }
+        const double gb = (double)b.w_bytes;
+        printf("  %-15s n=%2d  one-at-a-time %8.1f us (%6.0f jobs/s, %5.2f GB/s) | queued %8.1f us (%6.0f jobs/s,"
+               " %5.2f GB/s) | engine %8.1f us (%5.2f GB/s) | speedup %.2fx\n",
+               s.name, s.n, one.pct(0.5), s.n / one.pct(0.5) * 1e6, gb / one.pct(0.5) / 1e3, que.pct(0.5),
+               s.n / que.pct(0.5) * 1e6, gb / que.pct(0.5) / 1e3, eng.pct(0.5), gb / eng.pct(0.5) / 1e3,
+               one.pct(0.5) / que.pct(0.5));
+    }
+    printf("H5b mismatches=%ld %s\n", bad_b, bad_b ? "FAIL" : "PASS");
+    return (bad || bad_b) ? 1 : 0;
+}
+
 void usage(const char * p) {
     fprintf(stderr,
-            "usage: %s [-d /dev/xdma0] probe [iters] | id | refgen [seed] | stress [jobs] [seed] | bw [MiB] [calls]\n",
+            "usage: %s [-d /dev/xdma0] probe [iters] | id | refgen [seed] | stress [jobs] [seed] | bw [MiB] [calls] |"
+            " queue [batches] [seed] [reps]\n",
             p);
     exit(2);
 }
@@ -582,6 +891,7 @@ int main(int argc, char ** argv) {
     if (mode == "refgen") rc = mode_refgen(d, (uint64_t)arg(0, 12345));
     else if (mode == "stress") rc = mode_stress(d, (int)arg(0, 1000), (uint64_t)arg(1, 1));
     else if (mode == "bw") rc = mode_bw(d, (int)arg(0, 1024), (int)arg(1, 100));
+    else if (mode == "queue") rc = mode_queue(d, (int)arg(0, 50), (uint64_t)arg(1, 7), (int)arg(2, 20));
     else usage(argv[0]);
     return rc;  // restore_k (atexit) leaves K at 1
 }
