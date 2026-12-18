@@ -956,7 +956,7 @@ module fwe_axi_top #(
         s_axil_rvalid <= 1'b1;
         if (ar_word[10]) begin
           // 0x1000 + 4 * i: completion record i (only the first QDEPTH words are records)
-          s_axil_rdata <= (ar_word[9:0] < 10'(QDEPTH)) ? rec_rdata : 32'd0;
+          s_axil_rdata <= (11'(ar_word[9:0]) < 11'(QDEPTH)) ? rec_rdata : 32'd0;
         end else begin
           case (ar_word)
             11'h000: s_axil_rdata <= ID_VALUE;

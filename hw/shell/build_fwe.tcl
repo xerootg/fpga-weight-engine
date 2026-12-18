@@ -99,6 +99,8 @@ if {$migfix eq "on"} {
     "localparam P_D_DEPTH  = (C_MC_BURST_LEN == 2)? 64 : 32;" "localparam P_D_DEPTH  = (C_MC_BURST_LEN == 2)? 64 : 64;"
     "localparam P_D_AWIDTH = (C_MC_BURST_LEN == 2)? 6: 5;" "localparam P_D_AWIDTH = (C_MC_BURST_LEN == 2)? 6: 6;"
   }
+  # The data FIFO edit sizes the 4:1 case (C_MC_BURST_LEN 1, what UltraScale DDR4 uses). A 2:1 MIG would need
+  # 128 entries for 62 commands in flight; this board never builds one.
   foreach {from to} $edits {
     set i [string first $from $txt]
     if {$i < 0 || [string first $from $txt [expr {$i + 1}]] >= 0} {
@@ -141,6 +143,10 @@ if {$migfix eq "on"} {
     if {[string first [lindex $gen 0] $vds] >= 0} { set read_by [file tail $lg] }
   }
   puts "BUILDNOTE MIG r_channel after synthesis: patch kept=$kept, read by [expr {$read_by eq "" ? "(not found)" : $read_by}]"
+  if {!$kept || $read_by eq ""} {
+    puts "BUILDNOTE MIGFIX_LOST"
+    error "migfix=on but the patched MIG r_channel did not reach synthesis: this bitstream has the stock shim"
+  }
 }
 open_run impl_1
 report_timing_summary -file timing.rpt

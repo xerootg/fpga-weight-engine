@@ -35,8 +35,8 @@ so deepening the shim alone would only move the cap from 29 to 31.
   `C0.DDR4_AxiSelection` is forced on inside the block design, so the native interface is not an option.
 - After `generate_target`, the generated `ddr4_v2_2_axi_r_channel.sv` is patched: `P_DEPTH` 30 to 62,
   `P_AWIDTH` 5 to 6, `P_D_DEPTH` 32 to 64, `P_D_AWIDTH` 5 to 6. Each edit must match exactly once or the build
-  stops; the IP cache is off so a cached netlist of the stock shim cannot be reused. The build log reports the
-  `P_DEPTH` synthesis actually saw (`BUILDNOTE MIG r_channel synthesized P_DEPTH=...`).
+  stops; the IP cache is off so a cached netlist of the stock shim cannot be reused. After implementation the build checks that the
+  patched file is still in place and that the MIG synthesis log read it, and fails otherwise.
 
 Expected ceiling after the fix [assumption: from the DRAM timing table in mig-ddr4.md]: refresh, row changes and
 DQS tracking leave about 0.90 to 0.93 beats per cycle.
