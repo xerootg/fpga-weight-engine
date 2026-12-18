@@ -4,17 +4,24 @@
 # (docs/m1-hw-integration.md section 6).
 # Usage, from an empty build directory:
 #   vivado -mode batch -nojournal -source <repo>/hw/shell/build_fwe.tcl \
-#          -tclargs <fpga_sio checkout> <repo> [jobs] [full|validate] [burst]
+#          -tclargs <fpga_sio checkout> <repo> [jobs] [full|validate] [burst] [migfix]
 # validate: create the project, edit and validate the block design, print the address map, stop (no synthesis).
 # full:     the same, then synthesis, implementation and bitstream. The default 1 job stays under a 27 GB cap;
 #           with 2 the DDR4 and XDMA IP syntheses can run together (up to 7 processes each) and exceed it.
 # burst:    the engine's read burst in beats (fwe_axi_wrap BURST, 1..128), default 64.
+# migfix:   on (default) or off. On lifts the MIG's read-outstanding caps (docs/m3-pipelined-engine.md):
+#           ordering Strict (the UI read buffer no longer caps reads at 32) and a 62-entry read transaction
+#           FIFO in the MIG's AXI shim (generated with 30, which caps reads in flight at 29 beats and the
+#           stream at 29 / loop latency = 0.72 beats per cycle). The shim file is patched after generation;
+#           the patch checks the exact generated text and stops the build if it changed.
 set sio  [file normalize [lindex $argv 0]]
 set repo [file normalize [lindex $argv 1]]
 set jobs [expr {[llength $argv] > 2 ? [lindex $argv 2] : 1}]
 set mode [expr {[llength $argv] > 3 ? [lindex $argv 3] : "full"}]
 set burst [expr {[llength $argv] > 4 ? [lindex $argv 4] : 64}]
+set migfix [expr {[llength $argv] > 5 ? [lindex $argv 5] : "on"}]
 if {$mode ni {full validate}} { error "mode must be full or validate" }
+if {$migfix ni {on off}} { error "migfix must be on or off" }
 if {![string is integer -strict $burst] || $burst < 1 || $burst > 128} { error "burst must be 1..128" }
 
 set origin_dir $sio/fpga_tests/XCKU5P_SINGLE_QSFP_dma_ddr4
@@ -37,6 +44,10 @@ puts "BUILDNOTE TimePeriod=$tp InputClockPeriod=$icp"
 if {$tp != 750 || $icp != 10000} {
   error "MIG settings did not stick (TimePeriod=$tp InputClockPeriod=$icp, want 750 and 10000): stop before a build that cannot calibrate"
 }
+if {$migfix eq "on"} {
+  set_property CONFIG.C0.DDR4_Ordering Strict [get_bd_cells ddr4_0]
+}
+puts "BUILDNOTE MIG Ordering=[get_property CONFIG.C0.DDR4_Ordering [get_bd_cells ddr4_0]] migfix=$migfix"
 
 # Second master port on the DDR SmartConnect; sixth AXI-Lite slave on a third clock (ui_clk).
 set_property CONFIG.NUM_SI 2 [get_bd_cells axi_smc]
@@ -70,6 +81,37 @@ foreach p {NUM_READ_OUTSTANDING NUM_WRITE_OUTSTANDING MAX_BURST_LENGTH FREQ_HZ C
 }
 save_bd_design
 puts "BUILDNOTE VALIDATE_OK"
+
+# MIG AXI shim: deepen the read transaction FIFO (P_DEPTH 30 -> 62) and the read data FIFO (32 -> 64) so up to
+# 61 reads can be in flight between the shim and the controller. Generate the block design's output products
+# first, then patch the generated file; the IP cache is off so no cached netlist of the stock shim is reused.
+if {$migfix eq "on"} {
+  config_ip_cache -disable_cache
+  generate_target all [get_files XCKU5P_SINGLE_QSFP_dma_ddr4.bd]
+  set gen [glob -nocomplain [get_property DIRECTORY [current_project]]/*.gen/sources_1/bd/*/ip/*_ddr4_0_0/rtl/axi/ddr4_v2_2_axi_r_channel.sv]
+  if {[llength $gen] != 1} { error "MIG r_channel source not found exactly once: $gen" }
+  set f [open [lindex $gen 0] r]
+  set txt [read $f]
+  close $f
+  set edits {
+    "localparam P_DEPTH = 30;" "localparam P_DEPTH = 62;"
+    "localparam P_AWIDTH = 5;" "localparam P_AWIDTH = 6;"
+    "localparam P_D_DEPTH  = (C_MC_BURST_LEN == 2)? 64 : 32;" "localparam P_D_DEPTH  = (C_MC_BURST_LEN == 2)? 64 : 64;"
+    "localparam P_D_AWIDTH = (C_MC_BURST_LEN == 2)? 6: 5;" "localparam P_D_AWIDTH = (C_MC_BURST_LEN == 2)? 6: 6;"
+  }
+  foreach {from to} $edits {
+    set i [string first $from $txt]
+    if {$i < 0 || [string first $from $txt [expr {$i + 1}]] >= 0} {
+      error "MIG r_channel patch: '$from' not found exactly once: generated IP changed, stop"
+    }
+    set txt [string replace $txt $i [expr {$i + [string length $from] - 1}] $to]
+  }
+  set f [open [lindex $gen 0] w]
+  puts -nonewline $f $txt
+  close $f
+  puts "BUILDNOTE MIG r_channel patched: [lindex $gen 0]"
+}
+
 if {$mode eq "validate"} {
   puts "BUILDNOTE DONE (validate only)"
   return
