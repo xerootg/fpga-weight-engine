@@ -90,6 +90,8 @@ Environment variables are listed in `host/llama-hook/fwe_hook.h`:
 **xdma `poll_mode=1` is required.** In interrupt mode (the default) every H2C/C2H costs about 60 µs and has
 millisecond tails under load (section 6), and the gain disappears (section 5). The hook warns at start-up if
 `/sys/module/xdma/parameters/poll_mode` is not 1.
+With fwe-engine's CPU pool on CPUs 0-15, also move the poll threads off those CPUs: see
+[xdma-poll-cpus.md](xdma-poll-cpus.md) (`host/scripts/xdma/load-xdma.sh`).
 
 ## 3. Correctness
 
