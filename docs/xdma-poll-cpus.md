@@ -33,6 +33,15 @@ POLL_CPUS=18,19 host/scripts/xdma/load-xdma.sh
 
 It does not program the FPGA or rescan PCIe; stop anything holding `/dev/xdma0_*` first.
 
+Device access goes through a udev rule the script installs (`/etc/udev/rules.d/60-xdma.rules`):
+the `/dev/xdma*` nodes get group `fpga` (created if missing; the invoking user and the
+`fwe-serve` service user are added) and mode 0660, never world access, since the user BAR
+plus DMA reaches host memory. The script refuses a `BUILD_DIR` it did not create, rebuilds
+when the driver sources change even without a commit, and refuses a `POLL_CPUS` that
+includes `FPGA_CPU`. If the nodes are missing after `insmod` (probe failure, for example
+an unusable `poll_cpus`), it prints the last xdma kernel messages. With `poll_mode=0` a
+set `poll_cpus` is ignored and the driver logs a warning.
+
 **Not persistent.** Nothing loads xdma at boot on the board host, and the FPGA is
 programmed over JTAG after boot. After a reboot: program the bitstream, rescan, then run
 `load-xdma.sh` (in place of the plain `insmod ... poll_mode=1` in the reload script).
@@ -81,7 +90,8 @@ same 314-token prompt, CPUs 0-15 for the process plus CPU 16 for the FPGA worker
 | share 0.15 | 5.30 5.30 5.31 | 5.30 (-12.3%) | 11.3 | 107.0 | 34.8 | - |
 
 `fpga_split` covers all IQ4_XS FFN rows (CPU and FPGA parts), so compare it with
-`cpu_iq4xs` of the GPU-only run. Share 0.10 was faster than GPU-only in all six pairs.
+`cpu_iq4xs` of the GPU-only run. Share 0.10 was faster than GPU-only in five of the six pairs; the exception is
+the first pair (GPU-only 6.43 vs 6.19), where GPU-only ran above its other five reps.
 Before the fix the same settings measured 5.00-5.04 tok/s at 0.05, 4.64-4.71 at 0.11 and
 4.47 at 0.15. Generated token ids identical in all 18 runs (sha256 of the 256 `gen[i] = id`
 pairs).
