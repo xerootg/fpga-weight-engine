@@ -29,7 +29,12 @@
 // Recovery: there is no abort. The DDR4 software reset (GPIO 1) also resets this block, but not the SmartConnects
 // it talks through; it is safe only while the engine is idle. After a real hang, reprogram the FPGA and rescan
 // PCIe (docs/m1-hw-integration.md section 4). R or B beats that arrive with nothing outstanding (left over from
-// a reset) are dropped and set the sticky ERR_STRAY bit (cleared only by CLEAR).
+// a reset) are dropped and set the sticky ERR_STRAY bit (cleared only by CLEAR); one that arrives while a batch
+// runs also sets the batch's stray bit (Q_STATUS.ERR, Q_ERRS [7]), which the next START clears.
+//
+// Poisoned halves: a LOAD whose activation copy sees an error response or an RLAST error marks its half
+// poisoned. Every later job that reads the half without loading it gets ERR_AXI in its record, in this batch and
+// in later ones, until a clean LOAD into the half, CTRL.CLEAR while idle, or reset.
 module fwe_axi_top #(
     parameter int BURST  = 64,    // read burst, beats
     parameter int RDEPTH = 512,   // read FIFO, beats
@@ -134,8 +139,9 @@ module fwe_axi_top #(
   logic [QAW:0] n_jobs;          // jobs in the batch, 1..QDEPTH
   logic [QAW:0] n_done;          // completion records written
   logic         q_fetch_err;     // Q_BASE/Q_COUNT refused, or SLVERR on the descriptor fetch: no job ran
-  logic [5:0]   q_errs;          // OR of the records' error bits, STATUS [7:2] order: {stray (0), cfg, axi,
-                                 // internal, align, special}
+  logic [5:0]   q_errs;          // OR of the records' error bits, STATUS [7:2] order: {stray, cfg, axi,
+                                 // internal, align, special}; stray: an R/B beat with nothing outstanding
+                                 // arrived while the batch ran (global, not in any record)
   logic         q_mode;          // the batch came from Q_CTRL.START
   // last completed job, shown in STATUS (CSR protocol)
   logic         e_special, e_align, e_internal, e_axi, e_cfg, e_stray;
@@ -342,6 +348,7 @@ module fwe_axi_top #(
   logic          i_cmd_w;           // next command: 0 activation, 1 weights
   logic [7:0]    h_nb [2];          // super-blocks last loaded into each activation half (0: none since reset)
   logic [KW-1:0] h_k [2];           // columns last loaded into each activation half
+  logic          h_poison [2];      // the half's last load copy saw an error: jobs reading it get ERR_AXI
   logic          fetch_go, fetch_done;  // I asks C to fetch; C reports the fetch finished
   logic          fetch_bad;         // SLVERR/RLAST error on a descriptor beat
   logic          i_done;            // every job of the batch issued (or refused)
@@ -398,6 +405,8 @@ module fwe_axi_top #(
       h_nb[1] <= '0;
       h_k[0] <= '0;
       h_k[1] <= '0;
+      h_poison[0] <= 1'b0;
+      h_poison[1] <= 1'b0;
       icq_wp <= '0;
       icq_rp <= '0;
       wq_wp <= '0;
@@ -433,6 +442,9 @@ module fwe_axi_top #(
         q_fetch_err <= 1'b0;
         q_errs <= '0;
         n_done <= '0;
+        // the host clears after reading the errors; it must reload a half whose load failed before reusing it
+        h_poison[0] <= 1'b0;
+        h_poison[1] <= 1'b0;
       end
       if (rd_err_stray || wr_err_stray) e_stray <= 1'b1;   // not cleared by START
 
@@ -700,7 +712,11 @@ module fwe_axi_top #(
           end
           if (!a_more && !sc_busy) cst <= C_ACT_END;
         end
-        C_ACT_END: cst <= C_DSTART;   // last act_buf write lands
+        C_ACT_END: begin
+          // last act_buf write lands; c_err_acc holds every activation beat's flags by now
+          h_poison[cj.sel] <= (c_err_acc != '0);
+          cst <= C_DSTART;
+        end
         C_DSTART: begin
           if (!dot_running && !wq_full) begin
             d_start  <= 1'b1;
@@ -711,7 +727,8 @@ module fwe_axi_top #(
             wq_din.skip = 1'b0;
             wq_din.seq = cj.seq;
             wq_din.res_base = cj.res_base;
-            if (!cj.load) c_err_acc <= '0;
+            // a job on a resident half starts with that half's poison as its read error
+            if (!cj.load) c_err_acc <= {1'b0, h_poison[cj.sel]};
             w_cnt  <= '0;
             w_more <= 1'b1;                      // w_total >= 17 for any accepted job
             w_last <= (cj.w_total == 32'd1);
@@ -796,6 +813,9 @@ module fwe_axi_top #(
         end
         d_done_cnt <= d_done_cnt + (dd_inc ? 1'b1 : 1'b0) - (dd_dec ? 1'b1 : 1'b0);
       end
+      // a stray beat while the batch runs is a batch error (Q_STATUS.ERR, Q_ERRS [7]); after this assignment so
+      // a record written in the same cycle cannot drop it
+      if (busy && (rd_err_stray || wr_err_stray)) q_errs[5] <= 1'b1;
 
       if (icq_push) begin
         icq[icq_wp[JAW-1:0]] <= icq_din;
@@ -993,12 +1013,12 @@ module fwe_axi_top #(
             11'h01D: s_axil_rdata <= free_hi_latch;
             11'h020: s_axil_rdata <= r_q_base;
             11'h021: s_axil_rdata <= r_q_count;
-            // Q_STATUS: [31:16] records written, [3] FETCH_ERR, [2] ERR (some record has error bits),
-            // [1] DONE (batch finished), [0] BUSY
+            // Q_STATUS: [31:16] records written, [3] FETCH_ERR, [2] ERR (some record has error bits, or a stray
+            // beat arrived during the batch), [1] DONE (batch finished), [0] BUSY
             11'h023: s_axil_rdata <= {16'(n_done), 12'd0, q_fetch_err, (q_errs != 0), st_done, busy};
             // Q_PARAMS: [15:0] QDEPTH, [23:16] descriptor format version
             11'h024: s_axil_rdata <= {8'd0, DESC_VERSION, 16'(QDEPTH)};
-            // Q_ERRS: OR of the records' error bits, in the STATUS positions [7:2]
+            // Q_ERRS: OR of the records' error bits, in the STATUS positions [7:2]; [7] stray during the batch
             11'h025: s_axil_rdata <= {24'd0, q_errs, 2'b00};
             default: s_axil_rdata <= 32'd0;
           endcase

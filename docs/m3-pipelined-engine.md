@@ -73,10 +73,10 @@ Small FIFOs (4 jobs deep) pass jobs between the stages.
 | 0x080 | `Q_BASE` | DDR4 address of the descriptor array (32-byte aligned) |
 | 0x084 | `Q_COUNT` | jobs, 1..`QDEPTH` |
 | 0x088 | `Q_CTRL` | bit 0 `START` |
-| 0x08C | `Q_STATUS` | [31:16] records written, [3] `FETCH_ERR`, [2] `ERR` (a record has error bits), [1] `DONE`, [0] `BUSY` |
+| 0x08C | `Q_STATUS` | [31:16] records written, [3] `FETCH_ERR`, [2] `ERR` (a record has error bits, or a stray beat arrived during the batch), [1] `DONE`, [0] `BUSY` |
 | 0x090 | `Q_PARAMS` | [23:16] descriptor version (1), [15:0] `QDEPTH` (512); reads 0 on older bitstreams |
-| 0x094 | `Q_ERRS` | OR of all records' error bits, in `STATUS` [7:2] positions |
-| 0x1000 + 4i | record i | [31:16] job sequence, [6] cfg, [5] axi, [4] internal, [3] align, [2] special, [1] done |
+| 0x094 | `Q_ERRS` | OR of all records' error bits, in `STATUS` [7:2] positions, plus [7] `STRAY` (a stray R or B beat arrived while the batch ran) |
+| 0x1000 + 4i | record i | [31:16] job sequence, [6] cfg, [5] axi, [4] internal, [3] align, [2] special, [1] done; [7] is always 0 |
 
 Descriptor (8 little-endian words): `W_BASE`, `W_LEN`, `ACT_BASE`, `RES_BASE`, then `NB` [7:0] | `ACT_NB` [15:8] |
 `K` [23:16] | `ACT_SEL` [24] | `LOAD` [25] (bits 31:26 must be 0), then `GROUPS` [15:0] (bits 31:16 must be 0),
@@ -89,12 +89,43 @@ Descriptor (8 little-endian words): `W_BASE`, `W_LEN`, `ACT_BASE`, `RES_BASE`, t
 - The CSR path is unchanged for the host: `CTRL.START` turns the job registers into descriptor slot 0 and runs a
   batch of one. CSR start is ignored while a queue runs, and `Q_CTRL.START` while a CSR job runs.
 - Host contract the engine does not check: no job may read a region an earlier job of the same batch writes.
+- `Q_CTRL.START` and `CTRL.START` are ignored while a batch runs (nothing records the refused start). A new
+  START clears `DONE`, the record count and the batch errors at once; it does not clear the records, so
+  records at or past the count are stale and the host reads only the first `Q_STATUS` [31:16].
+- `CTRL.CLEAR` is ignored while a batch runs, also when written together with `START` (0x5): records, the
+  record count, the batch errors and `K` stay as they are.
+
+**Errors.**
+
+- Per record: the M2 bits of that job. `ERR_AXI` is an error response on the job's activation copy, weight
+  reads or result writes; `ERR_INTERNAL` includes an RLAST mismatch on the job's reads.
+- **Poisoned halves.** A LOAD whose activation copy sees an error response or an RLAST mismatch marks its
+  half poisoned (the LOAD's own record has `ERR_AXI` or `ERR_INTERNAL`). Every later job that uses the half
+  without loading it gets `ERR_AXI` in its record, in the same batch and in later ones, also on the CSR
+  path, until a clean LOAD into the half, `CTRL.CLEAR` while idle, or reset. CLEAR clears the poison because
+  the host that clears has read the errors and must reload a half whose load failed before reusing it
+  (fwe-engine only trusts its activation cache after a clean job). A weight-read error does not poison.
+- **Stray beats.** An R or B beat with nothing outstanding (left over from a DDR4 reset with traffic in flight)
+  is dropped. It sets the sticky `STATUS` [7] `ERR_STRAY` as before (cleared only by an idle CLEAR), and if a
+  batch runs, also `Q_ERRS` [7] and so `Q_STATUS.ERR`; the next START clears those two. Strays belong to no
+  job, so no record shows them. A host that checks only `Q_STATUS` sees a stray during its batch.
 
 ## 3. Simulation
 
 `hw/sim/tb_fwe_axi.sv` gained queue tests Q1 to Q7 (mixed shapes and K, refused and failing jobs mid-queue,
 write backpressure, refused queue configurations and a failed descriptor fetch, CSR/queue exclusion, one at a
-time versus queued, a full 512-job queue). The full bench (BURST=64, seed 12345) passes bit-exact against refgen:
+time versus queued, a full 512-job queue).
+
+After the 2026-12-18 review, Q8 to Q15 cover: `Q_CTRL.START` during a running batch (the batch is intact, the
+second never runs); back-to-back batches without CLEAR, a shorter after a longer one (DONE and the count clear
+at START, stale records past the count stay); a stray R and a stray B mid-batch (clean records, `Q_STATUS.ERR`
+and `Q_ERRS` [7], cleared by the next START, `STATUS` [7] until CLEAR); an activation SLVERR on a LOAD with
+resident jobs after it (poisoned half, across batches, cleared by a clean LOAD or CLEAR); BRESP SLVERR and
+flipped RLAST on chosen entries with per-record bits checked; descriptors with reserved bits set; CTRL.CLEAR
+(0x4 and 0x5) during a batch; and the copy interlock (a long resident job stalled by a held write channel,
+then a LOAD of another activation into the same half, for NB = 2, 128 and 1). A bench assertion fails any
+activation write into the half the dot core reads while it is busy. The CSR tests now expect `ERR_AXI` on
+a resident job after a failed load. The full bench (BURST=64, seed 12345) passes bit-exact against refgen:
 686 jobs, 15,468 rows, 0 mismatches, 0 errors. Sixteen K = 16384 jobs take 47,731 cycles one at a time and
 43,807 queued; 512 small jobs run at about 84 cycles of overhead each. `hw/sim/run_all.sh` (refgen vectors, FMA
 and dot benches, three AXI timing profiles) is green.
