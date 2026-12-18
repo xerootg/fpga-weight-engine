@@ -126,20 +126,21 @@ if {[get_property PROGRESS [get_runs impl_1]] ne "100%" || ![string match "*writ
   puts "BUILDNOTE IMPL_FAIL"
   error "implementation did not complete: $status"
 }
-# Did synthesis see the patched shim? Synth logs print each module's parameters after "synthesizing module".
+# Did synthesis see the patched shim? The MIG's synthesis log names the r_channel source it read (its warnings
+# cite the file), and that file must still hold the patch (a regenerate during launch would have reverted it).
 if {$migfix eq "on"} {
-  set seen "none"
-  foreach lg [glob -nocomplain [get_property DIRECTORY [current_project]]/*.runs/*/runme.log] {
-    set f [open $lg r]
-    set txt [read $f]
-    close $f
-    set i [string first "synthesizing module 'ddr4_v2_2_axi_r_channel" $txt]
-    if {$i >= 0} {
-      set win [string range $txt $i [expr {$i + 4000}]]
-      if {[regexp {P_DEPTH bound to: (\d+)} $win -> d]} { set seen "$d ([file tail [file dirname $lg]])" }
-    }
+  set f [open [lindex $gen 0] r]
+  set txt [read $f]
+  close $f
+  set kept [expr {[string first "localparam P_DEPTH = 62;" $txt] >= 0}]
+  set read_by ""
+  foreach lg [glob -nocomplain [get_property DIRECTORY [current_project]]/*.runs/*ddr4_0_0_synth_1/*.vds] {
+    set fh [open $lg r]
+    set vds [read $fh]
+    close $fh
+    if {[string first [lindex $gen 0] $vds] >= 0} { set read_by [file tail $lg] }
   }
-  puts "BUILDNOTE MIG r_channel synthesized P_DEPTH=$seen"
+  puts "BUILDNOTE MIG r_channel after synthesis: patch kept=$kept, read by [expr {$read_by eq "" ? "(not found)" : $read_by}]"
 }
 open_run impl_1
 report_timing_summary -file timing.rpt
