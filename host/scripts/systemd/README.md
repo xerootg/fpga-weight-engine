@@ -64,12 +64,19 @@ sudo journalctl -u fwe-serve | grep fwe-serve-launch   # "FPGA on: engine FWE1 K
 sudo journalctl -u fwe-serve | grep fpga_ddr4          # "fpga_ddr4=794.8 MiB [176 matrices, cpu=Some(16), poll=Some(true)]"
 ```
 
-Measured on the target host with fwe-engine 9998565, through the HTTP API (chat
-completion, temperature 0, 200 tokens, `timings.predicted_per_second`):
+Measured on the target host with fwe-engine 9998565 and this drop-in (workers on 0-15, FPGA
+worker on 16), through the HTTP API (chat completion, temperature 0, 200 tokens,
+`timings.predicted_per_second`). Each round restarted the server in that mode, sent one
+warm-up request, then the measured one:
 
-| | decode tok/s |
-|---|---|
-| FPGA on, share 0.10 | 6.46, 6.33; after reprogramming via the unit: 5.64 (first request), 6.16, 6.15, 6.13 |
-| GPU-only (`FWE_FPGA=off`) | 5.44, 5.43 |
+| round | FPGA on, share 0.10 | GPU-only (`FWE_FPGA=off`) |
+|---|---|---|
+| 1 | 5.92 | 5.57 |
+| 2 | 5.63 | 5.42 |
+| 3 | 5.62 | 5.45 |
+| mean | 5.72 | 5.48 |
 
-The generated text was identical in both modes.
+FPGA on was about 4% faster, in line with the standalone A/B in docs/xdma-poll-cpus.md
+(+3.7%). The generated text was identical in all six runs (all 200 tokens were reasoning
+text). An earlier run with `CPUAffinity=0-16` measured 6.1-6.5 tok/s with the FPGA on, but
+that mask let CPU workers share the FPGA worker's E-core and is not used.
