@@ -90,7 +90,24 @@ Steps are ordered so each one's result is an input to the next.
 
 Only E0 to E4 gate the first kernel PR (H5). E5 is the speed reference and can run later.
 
-**Memory budget on the EVO-X5 Pro (2026-12-19).** The box now serves production: the Spark's expert mirror (`f53q-warm`, about 43 GiB mlocked, cores 0-11) and a third GLM router head on Vulkan (`glm53-evo1`, cores 12-15, about 96 GiB of model in GTT plus KV). MemAvailable is about 25 GiB, CPU governor on performance. So: every E step and H3 onward must fit inside the free memory measured just before it runs, or wait for a window in which `glm53-evo1` is stopped (safe: glm-router fails over to the other heads). `f53q-warm` stays up in every window, because the Spark's remote tier reads from it (if it does stop, output stays exact, only slower). E3's 4 GiB buffers fit; E5 with the Q2 file (about 109 GB) and any fully resident model run need the `glm53-evo1` window. Never touch either service's memory, cores, BIOS, TTM or reboot state. **Cores:** the box has only 16 physical cores; CPUs 16-31 are the SMT siblings of 0-15, so no core is free. Siblings 16-27 would disturb `f53q-warm`'s latency; only CPUs 28-31 (siblings of `glm53-evo1`'s 12-15) are acceptable for a measurement pod, capped at 20 GiB. Whether to open the box at all (capped pod now, windows with `glm53-evo1` stopped, or wait for remote management) is Haley's decision, asked 2026-12-19; nothing touches the box until she answers.
+**Memory budget on the EVO-X5 Pro (2026-12-19).** The box now serves production: the Spark's expert mirror (`f53q-warm`, about 43 GiB mlocked, cores 0-11) and a third GLM router head on Vulkan (`glm53-evo1`, cores 12-15, about 96 GiB of model in GTT plus KV). MemAvailable is about 25 GiB, CPU governor on performance. So: every E step and H3 onward must fit inside the free memory measured just before it runs, or wait for a window in which `glm53-evo1` is stopped (safe: glm-router fails over to the other heads). `f53q-warm` stays up in every window, because the Spark's remote tier reads from it (if it does stop, output stays exact, only slower). E3's 4 GiB buffers fit; E5 with the Q2 file (about 109 GB) and any fully resident model run need the `glm53-evo1` window. Never touch either service's memory, cores, BIOS, TTM or reboot state. **Cores:** the box has only 16 physical cores; CPUs 16-31 are the SMT siblings of 0-15, so no core is free. Siblings 16-27 would disturb `f53q-warm`'s latency; only CPUs 28-31 (siblings of `glm53-evo1`'s 12-15) are acceptable for a measurement pod, capped at 20 GiB. **Access decided 2026-12-19 (Haley): GPU work on the box happens only in windows with `glm53-evo1` stopped.**
+
+**Window procedure (the main agent runs it; the engineer never gets host shell access).**
+
+Device access: the box's iGPU is in the cluster's AMD NodeFeatureRule, so the AMD device plugin advertises `amd.com/gpu`
+on that node. An engineer's pod requests `amd.com/gpu: 1`, pins to the node by `nodeName`, and tolerates the
+`kimi-k3/reserved` taint. It is not scheduled outside a window.
+
+1. **Before.** Check glm-router health, and check that the Spark and GH200 backends are up. Stop the `glm53-evo1`
+   systemd unit on the host (`sudo systemctl stop glm53-evo1`, login details in the operator's private notes, not here).
+   Confirm glm-router marks that backend down. Note the start time in US Pacific.
+2. **During.** The pod's memory limit is at most 100 Gi. MemAvailable with `glm53-evo1` stopped is about 120 GiB, so
+   that keeps at least 15 GiB spare. CPUs are pinned to 12-15 and 28-31 only. `f53q-warm` on cores 0-11 and their
+   siblings 16-27 stays up and untouched. More cores or memory need the main agent's OK first. Keep the window as short
+   as the step needs.
+3. **After.** Delete the pod. Start `glm53-evo1` again (`sudo systemctl start glm53-evo1`). Wait for its local
+   `/health` to return ok, confirm glm-router shows the backend healthy again, and check that `f53q-warm` is still active
+   (`systemctl is-active f53q-warm`). Note the end time in US Pacific in the log.
 
 ### 1.2 One NUC (Core Ultra 5 225H, Arc 130T iGPU, 64 GB), inside a window
 
