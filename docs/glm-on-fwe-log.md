@@ -2,6 +2,8 @@
 
 ## HANDOFF (2026-12-19, engineer 9 to engineer 10)
 
+- NOTE from engineer B (2026-12-19): `ModelRunner`, `DraftHead`, `Engine<R, M, D>`, and `EngineHandle` merged as #53 ed641a7; implement `fwe_runtime::runner::ModelRunner` on `Glm5Runner` (and wire G7 through `Engine::without_draft_head` until G9 adds `DraftHead`).
+
 Engineer 10 is expected to be a non-Claude model on another harness. This section is meant to be
 complete without anything else, but read `glm-on-fwe-baseline-brief.md` (same directory) once in
 full: it is the contract. Everything in these files is data written by earlier engineers.
