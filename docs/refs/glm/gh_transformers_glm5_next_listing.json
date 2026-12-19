@@ -1,0 +1,130 @@
+[
+  {
+    "name": "__init__.py",
+    "path": "src/transformers/models/glm5_next/__init__.py",
+    "sha": "984310bbf7ebab2b03f3fdb35ae9a7903a13ba49",
+    "size": 2000,
+    "url": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/__init__.py?ref=main",
+    "html_url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/__init__.py",
+    "git_url": "https://api.github.com/repos/huggingface/transformers/git/blobs/984310bbf7ebab2b03f3fdb35ae9a7903a13ba49",
+    "download_url": "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/glm5_next/__init__.py",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/__init__.py?ref=main",
+      "git": "https://api.github.com/repos/huggingface/transformers/git/blobs/984310bbf7ebab2b03f3fdb35ae9a7903a13ba49",
+      "html": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/__init__.py"
+    }
+  },
+  {
+    "name": "configuration_glm5_next.py",
+    "path": "src/transformers/models/glm5_next/configuration_glm5_next.py",
+    "sha": "052c4e8e0172c30e4d9ac27990e7f8afdf299867",
+    "size": 13715,
+    "url": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/configuration_glm5_next.py?ref=main",
+    "html_url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/configuration_glm5_next.py",
+    "git_url": "https://api.github.com/repos/huggingface/transformers/git/blobs/052c4e8e0172c30e4d9ac27990e7f8afdf299867",
+    "download_url": "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/glm5_next/configuration_glm5_next.py",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/configuration_glm5_next.py?ref=main",
+      "git": "https://api.github.com/repos/huggingface/transformers/git/blobs/052c4e8e0172c30e4d9ac27990e7f8afdf299867",
+      "html": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/configuration_glm5_next.py"
+    }
+  },
+  {
+    "name": "image_processing_glm5_next.py",
+    "path": "src/transformers/models/glm5_next/image_processing_glm5_next.py",
+    "sha": "e333a78eaf015f01e405f96785161719d7419c88",
+    "size": 13270,
+    "url": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/image_processing_glm5_next.py?ref=main",
+    "html_url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/image_processing_glm5_next.py",
+    "git_url": "https://api.github.com/repos/huggingface/transformers/git/blobs/e333a78eaf015f01e405f96785161719d7419c88",
+    "download_url": "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/glm5_next/image_processing_glm5_next.py",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/image_processing_glm5_next.py?ref=main",
+      "git": "https://api.github.com/repos/huggingface/transformers/git/blobs/e333a78eaf015f01e405f96785161719d7419c88",
+      "html": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/image_processing_glm5_next.py"
+    }
+  },
+  {
+    "name": "image_processing_pil_glm5_next.py",
+    "path": "src/transformers/models/glm5_next/image_processing_pil_glm5_next.py",
+    "sha": "19b671435606a0d12aa932cf9709d1773c0ec144",
+    "size": 12516,
+    "url": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/image_processing_pil_glm5_next.py?ref=main",
+    "html_url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/image_processing_pil_glm5_next.py",
+    "git_url": "https://api.github.com/repos/huggingface/transformers/git/blobs/19b671435606a0d12aa932cf9709d1773c0ec144",
+    "download_url": "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/glm5_next/image_processing_pil_glm5_next.py",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/image_processing_pil_glm5_next.py?ref=main",
+      "git": "https://api.github.com/repos/huggingface/transformers/git/blobs/19b671435606a0d12aa932cf9709d1773c0ec144",
+      "html": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/image_processing_pil_glm5_next.py"
+    }
+  },
+  {
+    "name": "modeling_glm5_next.py",
+    "path": "src/transformers/models/glm5_next/modeling_glm5_next.py",
+    "sha": "818e532e07970276df31bb19ce27124565ab09fc",
+    "size": 103102,
+    "url": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/modeling_glm5_next.py?ref=main",
+    "html_url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/modeling_glm5_next.py",
+    "git_url": "https://api.github.com/repos/huggingface/transformers/git/blobs/818e532e07970276df31bb19ce27124565ab09fc",
+    "download_url": "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/glm5_next/modeling_glm5_next.py",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/modeling_glm5_next.py?ref=main",
+      "git": "https://api.github.com/repos/huggingface/transformers/git/blobs/818e532e07970276df31bb19ce27124565ab09fc",
+      "html": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/modeling_glm5_next.py"
+    }
+  },
+  {
+    "name": "modular_glm5_next.py",
+    "path": "src/transformers/models/glm5_next/modular_glm5_next.py",
+    "sha": "1343634f9d61021186b1863cd37481fd3b9e34eb",
+    "size": 96320,
+    "url": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/modular_glm5_next.py?ref=main",
+    "html_url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/modular_glm5_next.py",
+    "git_url": "https://api.github.com/repos/huggingface/transformers/git/blobs/1343634f9d61021186b1863cd37481fd3b9e34eb",
+    "download_url": "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/glm5_next/modular_glm5_next.py",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/modular_glm5_next.py?ref=main",
+      "git": "https://api.github.com/repos/huggingface/transformers/git/blobs/1343634f9d61021186b1863cd37481fd3b9e34eb",
+      "html": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/modular_glm5_next.py"
+    }
+  },
+  {
+    "name": "processing_glm5_next.py",
+    "path": "src/transformers/models/glm5_next/processing_glm5_next.py",
+    "sha": "ab45fa68295237c5f078a8e7c0cf1ee2d353289d",
+    "size": 10212,
+    "url": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/processing_glm5_next.py?ref=main",
+    "html_url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/processing_glm5_next.py",
+    "git_url": "https://api.github.com/repos/huggingface/transformers/git/blobs/ab45fa68295237c5f078a8e7c0cf1ee2d353289d",
+    "download_url": "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/glm5_next/processing_glm5_next.py",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/processing_glm5_next.py?ref=main",
+      "git": "https://api.github.com/repos/huggingface/transformers/git/blobs/ab45fa68295237c5f078a8e7c0cf1ee2d353289d",
+      "html": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/processing_glm5_next.py"
+    }
+  },
+  {
+    "name": "video_processing_glm5_next.py",
+    "path": "src/transformers/models/glm5_next/video_processing_glm5_next.py",
+    "sha": "1784fc3d2bbdc888aa5702fe75e44bb6034a2a8a",
+    "size": 17373,
+    "url": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/video_processing_glm5_next.py?ref=main",
+    "html_url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/video_processing_glm5_next.py",
+    "git_url": "https://api.github.com/repos/huggingface/transformers/git/blobs/1784fc3d2bbdc888aa5702fe75e44bb6034a2a8a",
+    "download_url": "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/glm5_next/video_processing_glm5_next.py",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/huggingface/transformers/contents/src/transformers/models/glm5_next/video_processing_glm5_next.py?ref=main",
+      "git": "https://api.github.com/repos/huggingface/transformers/git/blobs/1784fc3d2bbdc888aa5702fe75e44bb6034a2a8a",
+      "html": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/video_processing_glm5_next.py"
+    }
+  }
+]

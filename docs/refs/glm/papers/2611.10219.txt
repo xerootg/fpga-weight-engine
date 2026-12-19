@@ -1,0 +1,1036 @@
+                                            M ULTI -GPU M O E I NFERENCE WITH A DAPTIVE E XPERT O FFLOADING
+
+
+                                               William X. Zheng 1 Zhongjie Chen 2 Shuo Yang 1 Ziming Mao 1 Xiaoze Fan 3 Yi Pan 1 Kunjun Li 1
+                                                              Hanfei Yu 1 Chenfeng Xu 4 Yang Zhou 5 Rishabh Iyer 1 Ion Stoica 1
+
+
+                                                                                              A BSTRACT
+                                             Modern Mixture-of-Experts (MoE) inference is constrained by GPU memory. This constraint is mitigated by
+                                             expert offloading, which stores part of the model’s weight in host memory and executes on demand. Though
+                                             MoE architecture has computation sparsity, more GPUs are needed for serving increasingly larger frontier models.
+
+
+
+
+arXiv:2611.10219v1 [cs.AI] 6 Nov 2026
+                                             However, existing expert offloading systems overlook this need and fail to scale performance with additional
+                                             GPUs. We present A DAO FFLOAD, a general and efficient multi-GPU hybrid expert execution framework that
+                                             effectively handles heterogeneous hardware and workloads. We co-design GPU–CPU parallelism and GPU–CPU
+                                             co-execution for decode and prefill with online workload observation that adapts to different hardware, workload,
+                                             and batch size heterogeneity. We evaluated A DAO FFLOAD on five different platforms with varying GPU capability
+                                             (L4, Pro6000, B200), number of GPUs, CPU capability, and NUMA topology on three different frontier open-
+                                             weight models (284B to 753B). A DAO FFLOAD achieves 1.9× to 15.5× throughput speedups across different
+                                             models over state-of-the-art systems.
+
+                                        1    I NTRODUCTION                                                     inference APIs.
+                                        Increasingly capable open-weight models make self-hosted               The sparsity of MoE models makes expert offloading a
+                                        inference attractive to organizations seeking greater control          promising way to reduce their GPU memory requirements.
+                                        over their data and infrastructure. Frontier open-weight               Since each token activates only a small subset of experts,
+                                        Mixture-of-Experts (MoE) models offer strong capabilities              systems can retain expert weights in host memory and cache
+                                        across a range of tasks (Moonshot AI, 2026; Z.ai, 2026;                a subset on GPUs, prefetching or fetching missing experts
+                                        DeepSeek-AI, 2026) and can be deployed on local hardware               on demand. These transfers, however, can incur substantial
+                                        or rented cloud GPUs. For small organizations handling                 overhead over bandwidth-constrained PCIe links. To reduce
+                                        sensitive or regulated data, self-hosting offers greater control       this overhead, recent systems employ hybrid expert execu-
+                                        over data processing while avoiding the service quotas and             tion (Kamahori et al., 2025), executing selected experts on
+                                        recurring costs of external providers (Anthropic, 2026b;               the CPU and transferring smaller activations and outputs
+                                        thsottiaux, 2026).                                                     instead of their weights.
+                                        Limited GPU memory, however, remains a key barrier to                  Unfortunately, existing MoE offloading systems provide
+                                        practical self-hosting. Large models commonly require                  limited support for interactive serving at modest concur-
+                                        multiple GPUs for their combined compute and memory                    rency across multiple GPUs. Specifically, prior work has
+                                        capacity, and growing models and rising memory prices                  primarily focused on hybrid expert execution in single-GPU
+                                        make fully GPU-resident deployment increasingly costly.                settings and for single-request inference (Kamahori et al.,
+                                        For example, DeepSeek-V4-Flash’s weights occupy approx-                2025; Chen et al., 2025; Yang et al., 2026; Yu et al., 2026b)
+                                        imately 145 GiB, while its successor, DeepSeek-V4.1-Flash-             or in exclusively throughput-oriented settings suited for
+                                        1017, requires 475 GiB—more than three times as much.                  large-batch offline processing (Xu et al., 2026; Cao et al.,
+                                        KV caches and runtime buffers add to this footprint, causing           2025).
+                                        memory requirements to grow further as context lengths                 Our goal is to build a general and efficient hybrid expert
+                                        and concurrency increase. These demands lead many users                execution engine for MoE inference across diverse hard-
+                                        to access open-weight models only through commercial                   ware configurations, models, and batch sizes. We target
+                                           1
+                                             University of California, Berkeley 2 Microsoft 3 Shanghai Jiao-   interactive services within small organizations that must
+                                        tong University 4 University of Texas at Austin, Department of         meet service-level objectives (SLOs) for time to first token
+                                        Computer Science 5 University of California, Davis.                    (TTFT) and time per output token (TPOT), typically at mod-
+                                                                                                               est concurrency. The system should adapt to the available
+                                        Preprint. Copyright 2026 by the authors. Licensed under CC BY
+                                        4.0.
+                                                                                                               CPU and GPU resources and the requests being served to
+                                 Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+make effective use of each deployment’s hardware.                dently based on NUMA topology and kernel efficiency. To
+                                                                 account for hardware capabilities, it profiles expert compu-
+Building a general MoE offloading engine that remains ef-
+                                                                 tation and fetching under concurrent CPU–GPU execution,
+ficient across hardware configurations, models, and batch
+                                                                 capturing contention for shared resources. To adapt to work-
+sizes requires addressing three forms of heterogeneity. The
+                                                                 load changes, it combines these profiles with lightweight
+first is in how CPU and GPU resources are organized. Dis-
+                                                                 runtime observations of expert loads and cache residency
+tributing expert computation across multiple GPUs requires
+                                                                 to select execution policies for both decode and prefill. Put
+balancing both the computation and the weight transfers so
+                                                                 together, these mechanisms enable A DAO FFLOAD to make
+that each GPU and its PCIe link can contribute effectively.
+                                                                 effective use of available CPU and GPU resources across
+On the CPU, efficient execution depends on NUMA topol-
+                                                                 diverse deployments and changing workloads.
+ogy, memory locality, and how expert tensors are partitioned
+among workers. A partitioning strategy that works well for       We evaluate A DAO FFLOAD across three MoE models and
+GPUs may therefore be poorly suited to CPUs, and simply          five hardware platforms. The models range from 284B to
+assigning equal amounts of work does not ensure efficient        753B parameters, and the platforms span L4, PRO 6000,
+execution. The engine must accommodate the partitioning          and B200 GPUs with varying GPU counts, CPU capabilities,
+requirements of each resource while coordinating their work      and interconnect topologies. On decode-heavy reasoning
+to avoid transfer bottlenecks and stragglers.                    workloads, A DAO FFLOAD achieves an average of 1.9×–
+                                                                 15.5× decode throughput and 54.6%–85.1% lower TTFT
+The second form of heterogeneity is in the compute and
+                                                                 than the strongest evaluated baseline across DeepSeek-V4-
+transfer capabilities of different hardware platforms. The
+                                                                 Flash, GLM-5.3-Flash, and GLM-5.2. On agentic cod-
+relative benefit of executing an expert on the CPU or fetch-
+                                                                 ing tasks, it improves decode throughput by an average
+ing its weights for GPU execution depends on the CPU and
+                                                                 of 4.82× at modest concurrency. For DeepSeek-V4-Flash,
+GPU capabilities, the available PCIe bandwidth, and the
+                                                                 its adaptive decode policy achieves 94.8% and 99.2% of the
+amount of work assigned to that expert. These costs also
+                                                                 throughput of the best measured fixed policy at concurrency
+interact: CPU computation and expert transfers share host
+                                                                 1 and 8, respectively, approaching the performance of poli-
+memory bandwidth, while multiple GPUs may contend for
+                                                                 cies selected through an exhaustive sweep without requiring
+the same PCIe links. Consequently, execution times mea-
+                                                                 that search at runtime.
+sured in isolation can misrepresent the costs of concurrent
+CPU–GPU execution. Choosing an effective division of             In summary, this paper makes the following contributions:
+work requires a model that accounts for expert loads, the
+                                                                     1. A cost model for multi-GPU hybrid expert execution
+number of distinct experts, and contention among computa-
+                                                                        that accounts for expert loads, distinct experts, and
+tion and transfers.
+                                                                        contention between computation and transfers.
+The third form of heterogeneity is in workload demands,              2. An inference engine, A DAO FFLOAD, combining het-
+which vary across models, batches, and inference phases.                erogeneous tensor parallelism with workload-adaptive
+During decode, routing patterns and batch size determine                CPU–GPU execution.
+how many experts are activated and how much work each                3. Extensive evaluation across five platforms and three
+receives, while cache residency determines which experts re-            MoE models, demonstrating average of 1.9×–15.5×
+quire fetching or CPU execution. A fixed placement or exe-              decode throughput and a 54.6%–85.1% reduction in
+cution policy cannot accommodate these changes: executing               TTFT on reasoning workloads.
+all cache-missed experts on the CPU can leave GPU capacity
+idle, while fetching too many can make transfers the bottle-     2     BACKGROUND AND M OTIVATION
+neck. Prefill introduces another tradeoff. Longer prefills can
+benefit from overlapping next-layer expert prefetching with      2.1    Self-hosted Inference
+GPU computation, whereas shorter prefills can benefit from
+                                                                 Privacy concerns and stronger open-weight models mo-
+hybrid expert execution. A general engine must therefore
+                                                                 tivate self-hosted inference. Accessing proprietary LLMs
+observe the workload at runtime and adapt its execution
+                                                                 through external APIs may expose sensitive data and in-
+policy as these demands change.
+                                                                 teraction traces to service providers, creating privacy and
+We present A DAO FFLOAD, an expert-offloading engine for         compliance risks. Changes in API quotas, pricing, or avail-
+multi-GPU MoE inference that adapts to differences in re-        ability also introduce operational uncertainty. Meanwhile,
+source organization, hardware capability, and workload de-       open-weight models such as Kimi-K3, GLM-5.3-Flash, and
+mands. To accommodate CPU and GPU resource organiza-             DeepSeek-V4.1-Flash are narrowing the capability gap with
+tion, A DAO FFLOAD uses heterogeneous tensor parallelism:        frontier proprietary models (Moonshot AI, 2026; Z.ai, 2026;
+it shards experts across GPUs to balance computation and         DeepSeek-AI, 2026). Self-hosting offers access to these
+weight transfers, while choosing CPU partitions indepen-         capabilities while retaining control over data and infrastruc-
+                                                     Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+                                                                                                                                 Full KV (GPU)                  Offload cold KV + keys
+
+
+
+        Mean TTFT (s)                              Decode (tok/s)
+                                                                    200                                                          Offload cold KV                Expert offload
+                        50                                                                                                                                                                                  OOM
+
+
+
+                                                                                                 Decode (tok/s)
+                        25                                          100                                           200
+                                                                                                                  150                                     OOM
+                        0                                            0
+                             1   2   4   8 8-fit                          1   2   4   8 8-fit                     100
+                                     Number of L4 GPUs                                                             50
+                                                                                                                    0
+Figure 1. Mean TTFT and decode throughput when serving                                                                    4K                8K             16K                                32K           64K
+16 concurrent requests with L4 GPUs with expert offloading                                                                                       Input tokens per request
+(A DAO FFLOAD). 8-fit indicates fitting all experts in VRAM.
+                                                                                                  Figure 2. Decode throughput of DeepSeek-V4-Flash on eight L4
+                                                                                                  GPUs with 16 concurrent requests. Cold-KV offloading keeps all
+                                                                                                  experts on GPU, with indexer keys on GPU or CPU as indicated.
+ture.                                                                                             Expert offloading instead uses a half-VRAM expert cache while
+Limited GPU memory remains a key barrier to self-                                                 keeping KV and indexer keys on GPU.
+hosted inference. Capable open-weight models often have                                                                        DSV4         AIME        Chemistry                         ShareGPT
+substantial memory requirements. For example, the weights
+
+
+
+                                                                                                                                                           P50 load per expert
+of GLM-5.3-Flash and DeepSeek-V4.1-Flash require 176
+
+
+                                                                                                Unique experts
+                                                                                                                 40                                                              10
+and 475 GiB of memory under FP4 quantization, respec-                                                            30
+tively, excluding runtime buffers and KV caches. For agen-                                                       20                                                              5
+tic and long-context workloads, KV caches can require sub-                                                       10
+                                                                                                                  0                                                              0
+stantial additional memory (Wang et al., 2026; Kwon et al.,                                                           1   5       10    15         20                                 1   5       10   15       20
+2023). An organization-wide inference service must handle                                                                      Batch size                                                     Batch size
+concurrent requests while maintaining acceptable response                                         Figure 3. Decode expert footprint across batch sizes for DSV4-
+latency and throughput. Thus, practical self-hosted infer-                                        Flash on AIME, Chemistry (Hendrycks et al., 2021), and
+ence requires fitting models within limited GPU memory                                            ShareGPT (anon8231489123, 2023) workloads. Left: number
+while serving concurrent requests efficiently.                                                    of unique experts; right: median token load per expert.
+
+2.2           MoE Inference and Expert Offloading                                                     Table 1. Comparison of A DAO FFLOAD with prior works.
+MoE sparsity makes expert offloading practical. Mixture-                                                                Hardware Batch-size Multi Supported
+of-Experts (MoE) models activate only a few experts per                                           System                 aware       aware   GPU parallelism
+token, a design widely adopted by recent open-weight mod-                                         KTransformers                                    –                             –            ✓            TP
+els. This sparsity makes MoE models particularly well                                             Ollama                                           –                             –            ✓            PP
+suited to expert offloading: expert weights can reside in host                                    llama.cpp                                        –                             –            ✓            PP
+                                                                                                  FreeToken                                        ✓                             –            –             –
+memory, with only a subset cached on GPUs. Fetch-based
+approaches transfer the weights of missing experts to GPUs                                         A DAO FFLOAD (ours)                             ✓                             ✓            ✓        HTP
+for execution, incurring PCIe overhead when transfers can-
+not be overlapped with computation. Prior work uses expert
+prediction and prefetching to reduce cache misses (Xue                                            keeping them resident may not be the best use of scarce
+et al., 2024; Song et al., 2024). Alternatively, hybrid ex-                                       VRAM. In the example with eight L4 GPUs in Figure 1, full
+pert execution systems execute missing experts on CPUs by                                         expert residency leaves just 5.5 GiB for KV caches, enough
+transferring activations instead of expert weights (Kamahori                                      for 124K tokens, whereas expert offloading leaves 49 GiB,
+et al., 2025). Recent work combines expert caching with                                           enough for 1.1M tokens. As Figure 2 shows, this tradeoff
+bandwidth-aware scheduling to partition missing-expert ex-                                        becomes increasingly favorable for longer contexts: VRAM
+ecution between CPUs and GPUs (Yang et al., 2026). As                                             is better spent on repeatedly accessed KV entries than on
+Figure 1 shows, a carefully designed expert offloading sys-                                       sparsely accessed experts, as avoiding KV offloading can
+tem can retain a large fraction of full-residency performance                                     outweigh the overhead of fetching experts. The same trade-
+as GPU resources increase.                                                                        off also arises under higher concurrency, as more concurrent
+                                                                                                  requests further increase KV demand.
+Expert offloading beyond model fitting. As models con-
+tinue to scale, experts increasingly dominate the memory
+                                                                                                  2.3                 Limitations of Existing Systems
+footprint of MoE models, accounting for over 90% of the
+parameters in many recent open-source models. Expert                                              Given the demonstrated advantages of hybrid expert exe-
+offloading is therefore essential when the model exceeds ag-                                      cution over pure expert offloading, we focus hereafter on
+gregate GPU memory. Yet its value extends beyond making                                           hybrid expert execution systems. Existing systems, such as
+the model fit. Even when all experts can reside on GPUs,                                          KTransformers (Chen et al., 2025) and Ollama (Ollama Con-
+                                 Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+tributors, 2026), statically partition experts between CPUs      to varying batch sizes in both the prefill and decode phases
+and GPUs during decode. This partitioning makes CPU ex-          (§3.4). Figure 4 summarizes the system design.
+ecution the bottleneck while leaving H2D PCIe bandwidth
+underutilized, missing opportunities to fetch CPU-resident       3.2   Heterogeneous Tensor Parallelism
+experts for GPU execution. These limitations worsen as
+the number of GPUs increases: static placement underuti-         Extending hybrid expert execution to multiple GPUs is not
+lizes aggregate PCIe bandwidth and exacerbates CPU–GPU           straightforward. It requires carefully balancing CPU and
+imbalance, degrading performance.                                GPU parallelism while reconciling their differing partition-
+                                                                 ing requirements.
+FreeToken (Yang et al., 2026) and Fiddler (Kamahori et al.,
+2025) orchestrate expert execution across CPUs and GPUs          Observation 1: TP better matches hybrid expert exe-
+to balance execution times in single-GPU settings. Extend-       cution than PP and EP. We consider pipeline parallelism
+ing this approach to multiple GPUs, however, is nontrivial:      (PP), expert parallelism (EP), and tensor parallelism (TP).
+execution time depends on the parallelization strategy and       PP splits layers across workers, but requires sufficient micro-
+the resulting contention for shared resources, including PCIe    batches to keep pipeline stages busy (Huang et al., 2019),
+switch and NUMA-node bandwidth. These interactions               making it inefficient for interactive workloads with modest
+complicate both execution-time modeling and the search for       concurrency. Moreover, increasing heterogeneity across
+an optimal hybrid expert execution policy.                       model layers makes it harder to balance workloads across
+                                                                 PP stages. EP assigns complete experts to workers and
+Finally, prior systems primarily target single-request infer-    uses two all-to-all operations to dispatch and combine to-
+ence and overlook emerging agentic workloads. Larger             kens. It is prone to load imbalance, especially with few
+batches and changing workload characteristics substantially      tokens (Lepikhin et al., 2021), and hybrid execution further
+alter expert load patterns during decode, as shown in Fig-       translates routing skew into imbalanced weight transfers
+ure 3. Agentic workloads also exhibit variable prefill lengths   and CPU memory accesses: some PCIe links and NUMA
+that prior systems fail to accommodate. For example, some        nodes become overloaded while others remain underutilized.
+systems always favor prefetching, missing opportunities to       Rebalancing experts requires additional weight transfers,
+reduce TTFT for short prefills with hybrid expert execution.     further stressing the bandwidth-constrained path. In con-
+Table 1 compares A DAO FFLOAD with prior work.                   trast, TP shards each expert across all workers in a group,
+Therefore, to build an efficient multi-GPU hybrid expert         distributing computation and weight transfers evenly across
+execution system, we must jointly consider parallelism de-       PCIe links and NUMA nodes. In addition, the allreduce
+sign (§3.2), hardware heterogeneity (§3.3), and dynamic          introduced by TP has a much more regular communication
+workload patterns (§3.4) to select the most efficient hybrid     pattern and is more amenable to optimization over PCIe
+expert execution plan.                                           than EP’s alltoall (Kim et al., 2024).
+                                                                 Observation 2: CPU and GPU tensor-parallelism do-
+3     A DAO FFLOAD : D ESIGN                                     mains should be decoupled. A naive design does not
+                                                                 partition CPU experts and therefore suffers substantial per-
+3.1   Overview                                                   formance degradation from NUMA memory access (Chen
+We now introduce A DAO FFLOAD, an inference framework            et al., 2025). Applying the GPU TP degree to CPUs, or
+for hybrid expert execution that adaptively dispatches expert    merely partitioning CPU experts by NUMA node, is also
+computation across CPUs and multiple GPUs. A DAO F -             suboptimal. As shown in Figure 5, CPU kernel efficiency
+FLOAD adopts heterogeneous tensor parallelism (HTP) to
+                                                                 within a NUMA node depends significantly on both the
+efficiently coordinate CPU and GPU resources (§3.2). HTP         hardware and the intra-NUMA sharding degree. Based on
+balances GPU workloads through tensor parallelism. For           these observations, A DAO FFLOAD adopts heterogeneous
+CPU execution, it selects the degree of parallelism based        tensor parallelism, as illustrated in Figure 4. HTP partitions
+on NUMA topology and kernel efficiency to reduce host-           CPU experts independently of GPU experts: it first shards
+memory contention and mitigate stragglers. To account for        host-expert tensors across NUMA nodes, then profiles CPU
+differences in hardware performance, A DAO FFLOAD then           kernels using the model’s tensor shapes to determine the
+profiles the hardware offline to accurately estimate CPU         optimal intra-NUMA sharding degree. The CPU TP de-
+and GPU worker execution times under different expert            gree, T Pc , is the product of the NUMA-node count and the
+workloads and contention conditions (§3.3). Variations in        intra-NUMA degree. In HTP, a GPU associated with each
+workload and batch size, however, must be observed during        NUMA node accumulates the partial results produced by
+inference. Thus, A DAO FFLOAD combines these profiles            that NUMA node’s CPUs, followed by a single GPU-wide
+with lightweight runtime observations of expert loads and        allreduce.
+cache residency to adapt the CPU–GPU execution policy            Mitigating CPU worker stragglers. HTP distributes com-
+                                                                                 Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+                                      Heterogeneous Tensor Parallelism (§3.2)
+                                                                                                                                        Online Instrumentation (§3.4)
+                                                                                                                            CPU-TP4
+                                   NUMA-0                                                                NUMA-1                         Layer0       Layer1                Layer2                  Layer3
+                              CPU-0         CPU-1                                     ……             CPU-2       CPU-3
+                                                                                                                                                                 Async Policy
+                                                                                                                                      Step1: sum                Dispatch (§3.4)
+                       PCIe Root Complex/Switch                                                  PCIe Root Complex/Switch
+                                                                                                                                        outputs
+                                                                                                                                                      Policy: q = 1/3
+                                                                                                                                                                                                    GPU
+                                                                                                                                                                CPU                       E1
+                           GPU-0                  GPU-3                                          GPU-4              GPU-7                                 E3
+                                                                                                                                                                                          E2
+                                      …                                               ……                     …                                            E4                      PCIe    E5
+                                                                                                                                                          E6
+                                                                                                                                                                                          E3
+
+                                                          Step2: allreduce                                                  GPU-TP8
+                                                          Expert Execution Tables                                                                  CPU                E4                      E6
+                                          CPU                       GPU                                       Fetch Overhead                       PCIe              E3                                 AR
+                                                                                                                                                   GPU          E2           E1          E5        E3
+                                                                                                                                                                                                        Timeline
+                                                          Offline Profiling (§3.3)
+Figure 4. Overview of A DAO FFLOAD. HTP employs distinct TP domains for CPUs and GPUs. The CPU is split by NUMA node;
+hardware profiling selects intra-NUMA sharding, resulting in TP4. Offline profiling provides hardware- and model-specific cost tables.
+Online expert-residency and token-load samples guide asynchronous policy updates. In this example, q = 1/3, Expert 3 is fetched to the
+GPU for minimum completion time.
+
+
+
+
+                                                            At or above latency (%)
+                                                                                                                               A DAO FFLOAD must also account for the capabilities of in-
+                                                                                       102
+
+
+
+
+CPU efficiency (%)
+                     120                                                                                     Spin off          dividual components and contention among them. To char-
+                                                                                                             Spin on
+                     100                                                               101                                     acterize these capabilities and interactions, A DAO FFLOAD
+                                                                                                                               performs comprehensive offline system profiling.
+                      80                                                               100
+                                   NVIDIA
+                                   AWS
+                                                                                                                               Observation 3: Expert loads and the number of unique
+                      60                                                              10−1                                     experts significantly affect execution time. For an expert
+                           2048    1024     512     256                                      0       2       4          6      e, matrix multiplication requires Fe = 6ne HHE FLOPs,
+                           (a) Intermediate width                                            (b) CPU wall time (ms)
+                                                                                                                               and its weights occupy Se = 3HHE se bytes, where ne is
+Figure 5. CPU execution efficiency and task latency. (a) CPU                                                                   the number of tokens routed to the expert, se is the number
+kernel efficiency on two different single-NUMA-node configura-                                                                 of bytes per expert parameter, and H and HE are the acti-
+tions at different expert intermediate widths. Intermediate widths                                                             vation and expert hidden dimensions, respectively. We use
+2048/1024/512/256 correspond to NUMA-local sharding factors                                                                    Ed , d ∈ {c, g, f }, to denote the sets of experts executed on
+of 1/2/4/8. (b) CPU task wall-time distributions with spin waiting
+                                                                                                                               CPUs, executed on GPUs,    P and fetched from host memory,
+off/on.
+                                                                                                                               respectively. Let Ld = e∈Ed ne denote the expert com-
+                                                                                                                               pute load (expert-token assignments) and Ud = |Ed | denote
+                                                                                                                               the number of unique experts. Then Texec,d , the time re-
+putation evenly across CPU workers, but does not guarantee                                                                     quired to execute the experts assigned to device d ∈ {c, g},
+equal completion times. Since the HTP reduction depends                                                                        is approximated by
+on every rank’s contribution, CPU scheduling delays can
+expose a straggler even when ranks process equal-sized                                                                                                         6HHE Ld 3HHE Ud se
+                                                                                                                                         Texec,d ≈ max(               ,           )                           (1)
+shards. We observe a long tail in CPU task completion time                                                                                                      Compd M emBWd
+when CPU workers are preempted by the OS scheduler. We
+therefore enable spin polling for worker task queues and                                                                       Similarly, the MoE execution time is approximated by
+completion waits to reduce blocking and wake-up overhead,                                                                                                                                3HHE Uf se
+at the cost of additional CPU usage. Figure 5(b) shows the                                                                       TM oE,hybrid ≈ max(Texec,c , Texec,g +                             ) (2)
+                                                                                                                                                                                          HtoDBW
+reduction in CPU task tail latency.
+                                                                                                                               On GPUs, Compd and M emBWd remain stable, leaving
+                                                                                                                               Ld and Ud as the workload-dependent factors. On CPUs,
+3.3                    Profiling Compute and Transfer Costs
+                                                                                                                               M emBWd may also vary due to memory-bandwidth con-
+Hardware platforms exhibit substantially different character-                                                                  tention between expert computation and concurrent expert
+istics, as shown in Table 2. While HTP balances computa-                                                                       transfers to GPUs. Under a fixed HTP configuration, how-
+tion across GPUs and CPUs and reduces NUMA contention,                                                                         ever, this contention is determined by the workload charac-
+                                  Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+                                                                                                                   Fit    Anchors
+terized by Ld and Ud . We therefore profile expert execution                                                                    6
+
+
+
+                                                                  GPU time (ms)                                             CPU time (ms)
+                                                                                  0.2
+as a function of these two dimensions.                                                                                                      4
+Expert execution. For each supported decode batch size                            0.1
+                                                                                                                                            2
+B, we enumerate feasible (L, U ) pairs, where L denotes
+                                                                                  0.0                                                       0
+the expert-token load and U the number of distinct experts.                             8         24          40     48                         8         24      40      48
+We replay a single MoE layer using the actual model shape                                   Expert-token load L                                     Expert-token load L
+and inference kernels, with all CPU and GPU workers run-            Figure 6. Four-point latency prediction on L4×8 for DSV4-Flash
+ning concurrently under the configured HTP setup. The               at U = 8. Held-out WAPE is 2.6% and 4.0%, respectively.
+resulting measurements form lookup tables T̂CPU (L, U )
+and T̂GPU (L, U ) for estimating expert execution time.
+                                                                    layer unique experts, expert load, cache-missed experts, and
+Fetching and resource interference. Expert fetching and             the fetching order determined by the fetching policy (e.g.,
+CPU execution share host-memory resources. Consequently,            most recently used first or highest load first). Experiments
+their costs cannot be estimated independently from isolated         on DSV4 show that instrumentation slows instrumented for-
+bandwidth measurements alone. We profile each CPU work-             ward passes by 1.3–6.6%. These statistics provide the expert
+load both without expert fetching and under sustained con-          load L and unique expert count U for the current workload.
+current fetching from all GPUs. We measure fetching la-             The sampling interval and the number of historical samples
+tency as T̂fetch (F | Lc , Uc ), where F is the number of           retained for policy selection are configurable. A shorter
+fetched experts and (Lc , Uc ) describes the concurrent CPU         sampling interval allows the policy to adapt more quickly
+workload. Measurements are collected with all participating         to workload changes, at the cost of greater instrumentation
+GPUs fetching concurrently to capture the actual contention         overhead. Retaining fewer historical samples makes policy
+under HTP. These measurements provide CPU execution                 selection more responsive to recent changes, but potentially
+costs with and without concurrent fetching, as well as fetch-       less stable and more sensitive to noise.
+ing costs conditioned on the CPU workload.
+                                                                    Asynchronous Policy Selection and Execution. The hy-
+Heuristics to reduce profiling space. A batch of b tokens           brid execution policy is determined by the fraction of cache-
+with top-k expert routing contains bk expert-token routes.          missed experts fetched to GPUs, with the objective of mini-
+The expert-tokenload  L and unique expert count U satisfy         mizing TM oE,hybrid . We denote this fraction by q ∈ [0, 1].
+1 ≤ L ≤ bk and Lb ≤ U ≤ min(|E|, L), where |E| is the               Let Q denote the candidate set of q values considered by the
+number of routed experts per layer. For DSV4-Flash with             policy selection algorithm. In our implementation, A DAO F -
+b = 32, k = 6, and |E| = 256, this yields 18,048 feasible           FLOAD uses Q = {0, 1/64, 2/64, . . . , 62/64, 63/64, 1}.
+(L, U ) pairs. This space is prohibitively expensive to profile     Policy selection runs asynchronously without blocking the
+exhaustively. When the number of unique experts is fixed,           main inference path. The main inference path adopts up-
+computation time scales linearly with the expert-token load         dated policies at forward-pass boundaries.
+L. For batch sizes greater than 8, we use linear regression
+for extrapolation. As shown in Figure 6, four-point linear re-      Decode The policy selector uses the recorded forward-
+gression captures the relationship between execution latency        pass statistics to evaluate candidate q values. Formally,
+and expert-token load L. Across the configurations that we
+                                                                                                       Nlayers
+exhaustively profiled, the average WAPE of the four-point                         ∗
+                                                                                                        X
+linear regression is 1.99%.                                              a = arg min                             T̂ℓ (S|a), A = {hybrid(q) : q ∈ Q}
+                                                                                               a∈A
+                                                                                                        ℓ=1
+                                                                                                                                                                       (3)
+3.4   Online Adaptation to Workload Changes
+                                                                    Here T̂ℓ (S|a) represents the estimated execution time of
+Figure 3 shows how expert footprints vary across decode             layer ℓ given the sampled workload S and the execution
+batch sizes and workloads. For instance, at a batch size of 20,     policy a. It is obtained by reconstructing the expert as-
+the ShareGPT workload activates 3.6 times as many unique            signment induced by a from the sampled statistics. For a
+experts as AIME, while its median token load per expert             candidate q, we determine the number of experts to fetch
+is significantly lower. However, workloads and batch sizes          and select them according to the fetching priority order.
+change during inference and cannot be fully characterized           This yields the expert sets Eg and Ec assigned to each de-
+offline. Therefore, A DAO FFLOAD uses low-overhead online           vice, and the instrumentation provides their expert loads and
+instrumentation to capture the expert footprint at runtime. In-     unique expert counts. These quantities index the offline pro-
+strumented forward passes write statistics into preallocated        files T̂CPU (Lc , Uc ), T̂GPU (Lg , Ug ), and T̂fetch (F | Lc , Uc ).
+device buffers, which are copied asynchronously to host             The CPU estimate accounts for contention during concur-
+buffers for policy optimization. For each sampled forward           rent fetching. We substitute these component estimates into
+pass, we record expert and cache statistics, including per-         Eq. (2) to obtain T̂ℓ (S|a). When multiple historical samples
+                                  Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+are available, we choose the policy a that minimizes the           with NVFP4 quantization and leave the result figures in
+average estimated execution time across the samples.               Appendix to show the generalizability of our results across
+                                                                   different model architectures.
+Prefill. An alternative to on-demand hybrid execution is to
+                                                                   Workloads. We evaluate the end-to-end performance of all
+prefetch all expert weights for the next layer, so weight trans-
+                                                                   systems on two representative LLM workloads: (1) mathe-
+fer overlaps with computation for the current layer. This
+                                                                   matical reasoning and (2) agentic coding. For reasoning, we
+suits prefill, where the many routed tokens activate nearly
+                                                                   use AIME24 (HuggingFaceH4, n.d.) and AIME25 (Zhang
+all experts. Prior work instead prefetches only the experts
+                                                                   & Math-AI Team, 2025), two challenging mathematical
+predicted to be activated (Zhong et al., 2025). However, the
+                                                                   reasoning benchmarks. For agentic coding, we use SWE-
+performance of these approaches varies substantially with
+                                                                   bench Verified (Jimenez et al., 2024; SWE-bench Team,
+prediction accuracy, and prediction complicates integration
+                                                                   n.d.) with Claude Code (Anthropic, 2026a) as the agent har-
+with CUDA Graphs. Thus, we consider prefetching all ex-
+                                                                   ness. AIME is a single-turn, decode-heavy workload with
+perts in the next layer. The execution time of an MoE layer
+                                                                   206 (495) median (p99) input sequence length (ISL) and
+is then
+                                           P                       4032 (23902) median (p99) output sequence length (OSL).
+                                              e∈E Se               In contrast, agentic coding is a multi-turn workload with
+        TM oE,pref etch = max(Texec,g ,                )     (4)
+                                           HtoDBW                  long initial input to describe the task and multiple rounds
+The prefill phase uses the same policy-selection formulation,      of tool call and response. For example, for our evaluation
+with A = {prefetch} ∪ {hybrid(q) : q ∈ Q}.                         of A DAO FFLOAD at concurrency of 8, the initial task de-
+                                                                   scription has median of 9339 tokens. The subsequent tool
+                                                                   call results have median of 332 tokens and median OSL per
+4     E VALUATION                                                  turn is 155. We randomly sample a set of problems from
+4.1   Experimental Setup                                           each benchmark and issue them in the same order to all
+                                                                   systems to ensure a consistent workload. We use 1, 4, and 8
+Testbed. We conduct experiments on four different ma-              as concurrency levels.
+chines as listed in Table 2. The GCP and AWS ma-
+chines are rented from the corresponding cloud service             Metrics. We primarily focus on decode throughput (per-
+providers. Other machines are workstations that are ac-            request average token per second) and time-to-first-token
+cessed through research partnerships. We conduct exper-            (TTFT) (per-request average time to receive the first token).
+iments on them without modifying any of their hardware
+configurations. These machines exhibit substantial hetero-         4.2   End-to-end Result on Realistic Workloads
+geneity in PCIe bandwidth and CPU compute capacity. For            Mathematical reasoning. As shown in Figure 7, A DAO F -
+example, NVIDIA Pro6000 has GPUs in different PCIe                 FLOAD achieves an average improvement across four dif-
+switch resulting in higher PCIe aggregate bandwidth while          ferent platforms in decode throughput (TTFT reduction)
+AWS Pro6000 has both GPUs sharing the same PCIe switch.            of 1.30× (41%), 1.88× (57%), and 2.47× (67%) over
+This allows us to evaluate how effectively A DAO FFLOAD            the strongest baseline at three different concurrency lev-
+accommodates diverse hardware characteristics.                     els. A DAO FFLOAD outperforms the baselines at small batch
+Baselines.       We compare A DAO FFLOAD against                   size due to hybrid execution. At larger batch sizes, A DAO F -
+llama.cpp (llama.cpp Contributors, 2026) (b76b133),                FLOAD outperforms the baselines more because it adaptively
+KTransformers (Chen et al., 2025) (5632f71), and Ol-               selects the hybrid execution policy.
+lama (Ollama Contributors, 2026) (d919272), three SOTA             Agentic coding. Figure 8 shows the end-to-end perfor-
+hybrid expert execution systems that support multi-GPUs.           mance of A DAO FFLOAD and baselines on coding tasks. As
+KTransformers integrates the SGLang (Zheng et al., 2024)           concurrency increases, all baseline systems suffer from pre-
+backend to support TP, while llama.cpp and Ollama both             fix cache misses and poor prefill efficiency, leading to low
+use PP. We use their default multi-GPU supports and keep           session decode throughput overall. For almost all cases,
+the model checkpoints and quantization identical. For a fair       other frameworks reach the 30-minute session timeout limit.
+comparison, all systems use the same VRAM expert cache             In contrast, A DAO FFLOAD consistently performs efficient
+size.                                                              prefill via adapting between hybrid execution and full-layer
+Model. All systems serve DeepSeek-V4-Flash with MXFP4              prefetching. This leads to the substantial gap in overall
+quantization, with half of the available GPU memory                decode throughput for the baseline systems.
+reserved for the expert cache. We primarily focus on
+DeepSeek-V4-Flash because it’s the largest model that can
+fit into all machines’ DRAM while all baseline systems
+have native support on. We also evaluate GLM-5.3-Flash
+                                              Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+
+ Table 2. Hardware specifications across different multi-GPU nodes. Effective compute is measured under one representative workload.
+                                Eff. compute                            Eff. compute                  PCIe/link Aggregate H2D
+    Provider       GPUs          (TFLOP/s) CPU (cores)                   (TFLOP/s) DRAM (GiB)          (GB/s)         (GB/s)
+                 Mibura   L4 ×4               3.390          Xeon 4410Y (24)             0.428                256       Gen4 (32)       98.0
+                 GCP      L4 ×8               6.317          Xeon (48)                   0.510                402       Gen3 (16)       33.3
+                 NVIDIA PRO 6000 ×2           6.829          TR PRO 7955WX (16)          0.314                480       Gen5 (64)      103.2
+                 AWS    PRO 6000 ×2           8.751          Xeon 8559C (24)             0.463                500       Gen5 (64)       50.8
+
+
+                                                     AdaOffload          KTransformers            llama.cpp          Ollama
+                                        Higher is better ↑                               Higher is better ↑                            Higher is better ↑
+                 60                                           120
+
+
+
+Decode (tok/s)
+                                                                                                               150
+                 40                                            80
+                                                                                                               100
+                 20                                            40                                              50
+
+                  0                                             0                                               0
+                                         Lower is better ↓                               Lower is better ↓                              Lower is better ↓
+                 20
+
+
+
+
+Mean TTFT (s)
+                 10                                            20
+                                                                                                               20
+                                                               10
+                  5                                                                                            10
+                                                                5                                               5
+                  2                                             2                                               2
+                                                                1                                               1
+                      Mibura   GCP   NVIDIA     AWS                 Mibura   GCP    NVIDIA       AWS                 Mibura   GCP   NVIDIA     AWS
+
+ Figure 7. End-to-end performance of A DAO FFLOAD and baselines on AIME reasoning tasks. Columns show concurrency 1, 4, and 8;
+ rows show streaming decode throughput and mean TTFT.
+
+
+ 4.3              Effectiveness of Adaptive Hybrid Execution                       FLOAD accurately adapts its policy to different hardware
+                                                                                   configurations and runtime conditions.
+ We next examine whether A DAO FFLOAD adjusts hybrid
+ expert execution policy efficiently under varying workloads                       Prefill. For prefill, A DAO FFLOAD dynamically switches
+ and hardware configurations. We study its policy decisions                        between CPU co-execution and next-layer prefetch based
+ separately for decode and prefill, respectively.                                  on the prefill length. Figure 10 compares its prefill forward
+                                                                                   latency with KTransformers on the coding workload from
+ Decode. We first evaluate the accuracy of A DAO FFLOAD’s
+                                                                                   our end-to-end evaluation. We omit Ollama and llama.cpp,
+ adaptive policy in selecting the fraction q of experts to fetch
+                                                                                   as frequent prefix cache misses force them to repeatedly pre-
+ to GPUs. Figure 9 compares A DAO FFLOAD’s selection
+                                                                                   fill long contexts, resulting in poor performance. On the two
+ with the best and worst fixed-q policies identified through
+                                                                                   platforms, A DAO FFLOAD switches to next-layer prefetch at
+ brute-force search. Averaged across the four platforms,
+                                                                                   300 and 400 tokens, respectively, based on the runtime ob-
+ A DAO FFLOAD attains 94.8% and 99.2% of the throughput
+                                                                                   servation and estimated computation and PCIe transfer costs.
+ achieved by the best fixed-q policy at C = 1 and C =
+                                                                                   On Mibura, the hybrid execution policy chooses q-value of
+ 8, respectively, demonstrating that it accurately identifies
+                                                                                   around 0.6 to leverage the CPU compute capacity when
+ near-optimal execution policies without exhaustive search.
+                                                                                   prefill length is between 128 and 300. On NVIDIA, given
+ Meanwhile, A DAO FFLOAD outperforms the worst fixed-q
+                                                                                   its powerful PCIe bandwidth, the hybrid execution policy
+ policy by 49.1% and 33.9%.
+                                                                                   chooses q-value of 1 to fully utilize the GPU resources. This
+ The optimal q varies substantially across hardware configu-                       adaptive switching keeps prefill latency low across varying
+ rations and concurrency levels, making a fixed policy inef-                       prefill lengths.
+ fective. In most cases, q = 0.1 performs the worst because
+ it fetches too few experts, underutilizing PCIe bandwidth                         4.4   Scalability of Hybrid Expert Execution
+ and GPU compute. By contrast, the Mibura testbed (L4×4)
+ favors a smaller q under high concurrency. Its smaller expert                     We next evaluate how A DAO FFLOAD scales hybrid expert
+ cache incurs 2–3× more expert cache misses per forward                            execution across multiple GPUs with HTP (§3.2). We vary
+ pass, making expert fetching more expensive than CPU exe-                         the number of GPUs and compare A DAO FFLOAD against
+ cution. These contrasting cases demonstrate that A DAO F -                        KTransformers and an offload-only variant of A DAO F -
+                                                                                       Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+                                                                                               AdaOffload                       KTransformers                                                        llama.cpp                       Ollama
+                                                                                  Higher is better ↑                                                                                       Higher is better ↑                                                          Higher is better ↑
+                                       60
+
+
+
+
+Mean visible TTFT (s) Decode (tok/s)
+                                                                                                                 60
+                                                                                                                                                                                                                         75
+                                       40                                                                        40
+                                                                                                                                                                                                                         50
+                                       20                                                                        20                                                                                                      25
+                                                           ×          ×           ×            ×                               ×                                                           ×              ×                               ×                            ×               ×
+                                           0                                                                      0                                                                                                       0
+                                                                                  Lower is better ↓                                                                                        Lower is better ↓                                                           Lower is better ↓
+
+
+                                       200                                                                     200                                                                                                      500
+                                       100                                                                     100                                                                                                      200
+                                        50                                                                      50                                                                                                      100
+                                        20                                                                      20                                                                                                       50
+                                        10                                                                      10                                                                                                       20
+                                         5                                                                       5                                                                                                       10
+                                         2                                                                                                                                                                                5
+                                                                                                                 2                                                                                                        2
+                                                     Mibura        GCP      NVIDIA        AWS                           Mibura        GCP                      NVIDIA                              AWS                            Mibura           GCP         NVIDIA          AWS
+
+  Figure 8. End-to-end performance of A DAO FFLOAD and baselines on coding tasks. Columns show concurrency 1, 4, and 8; rows show
+  streaming decode throughput and mean visible TTFT. Ollama timeouts all session except for concurrency 1.
+
+
+                                                 Worst fixed q             AdaOffload (ours)                 Best fixed q                                                                       AdaOffload hybrid               AdaOffload prefetch                 KTransformers
+                                                                                       180                                                                                                                    Mibura                                           NVIDIA
+                             45
+
+
+
+
+                                                                                                                                            Prefill-forward time (s)
+ Decode (tok/s)
+                                                                                                                                                                              10
+                             30                                                        120
+
+
+                             15                                                          60                                                                                            1
+                                               q=0.1      q=0.1   q=0.1   q=0.1                 q=0.9        q=0.1    q=0.1   q=0.1
+                                               q=0.6      q=0.8   q=0.9   q=0.9                 q=0.3        q=0.4    q=0.5   q=0.5
+                                       0                                                  0                                                                               0.1
+                                                     ra      P   IA WS                                  ra      P   IA WS                                                                  64                    256             1,024        64                     256              1,024
+                                               ibu        G C ID    A                             ibu        G C ID    A                                                                                                 Forwarded prefill tokens
+                                           M                 NV                               M                 NV
+  Figure 9. Decode throughput of A DAO FFLOAD versus the best and                                                                           Figure 10. Prefill forward latency of A DAO FFLOAD and KTrans-
+  worst measured fixed-q policies at concurrency C = 1 (left) and                                                                           formers for coding tasks at concurrency C = 8.
+  C = 8 (right).
+                                                                                                                                                                                            KTransformers              AdaOffload (offload-only)              AdaOffload (adaptive)
+
+
+
+
+                                                                                                                                             Mean TTFT (s) Decode throughput (tok/s)
+                                                                                                                                                                                                                                                                                     90.8
+                                                                                                                                                                                100              Higher is better ↑
+                                                                                                                                                                                                                                                                              86.2
+                                                                                                                                                                                       80                                                                    67.3
+    FLOAD that disables hybrid expert execution. We run eight
+                                                                                                                                                                                       60                                              50.1
+   concurrent reasoning tasks from the AIME dataset and mea-
+                                                                                                                                                                                       40                       28.5                                  25.6
+   sure decode throughput and mean TTFT. For all configura-                                                                                                                                                                     13.9
+                                                                                                                                                                                       20         15.5                   12.3                  11.2
+                                                                                                                                                                                                         4.0                                                            9.4
+   tions, both KTransformers and A DAO FFLOAD are allowed                                                                                                                                  0
+   to utilize all available CPU resources.
+                                                                                                                                                                                       50                45.4                                                       Lower is better ↓
+   Decode. As shown in Figure 11(top), KTransformers fails
+                                                                                                                                                                                       40
+   to translate additional GPUs into higher decode throughput,                                                                                                                                                                  18.9
+                                                                                                                                                                                       30         24.1                   23.0
+   which even decreases as the GPU count increases. This is                                                                                                                                                     21.2                                  19.8
+                                                                                                                                                                                       20
+   because its fixed CPU–GPU expert placement during de-                                                                                                                                                                               10.3    11.2
+                                                                                                                                                                                       10                                                                    7.0        6.8
+                                                                                                                                                                                                                                                                              3.6 1.9
+   coding cannot adapt to additional GPU capacity, leaving the                                                                                                                             0
+   added GPU resources underutilized. In contrast, A DAO F -                                                                                                                                              1                      2                     4                       8
+   FLOAD’s offload-only variant executes all experts on GPUs                                                                                                                                                                    Number of GPUs
+   by fetching miss expert on demand and scales from 4 tok/s                                                                                Figure 11. Decode throughput and mean TTFT for different num-
+   with one GPU to 86.2 tok/s with eight GPUs, but leaves                                                                                   bers of GCP L4 GPUs. Framework can use all CPUs.
+   CPU compute resources underutilized. With HTP, A DAO F -
+   FLOAD jointly exploits CPUs and GPUs while optimizing
+   their parallelism independently, scaling from 28.5 to 90.8                                                                                Prefill. As shown in Figure 11(bottom), KTransformers
+   tok/s. In summary, A DAO FFLOAD achieves 1.84×–9.61×                                                                                      scales with additional GPUs, reducing TTFT from 24.1 s to
+   higher decode throughput than KTransformers across 1–8                                                                                    6.8 s during prefill. However, its fixed hybrid CPU–GPU
+   GPUs.                                                                                                                                     execution is suboptimal for most cases, where GPU prefetch
+                                 Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+is more efficient. A DAO FFLOAD instead adapts to the prefill   dicts subsequent expert use from intermediate results (Song
+length, using GPU prefetch in most cases and hybrid expert      et al., 2024); FineMoE additionally exploits fine-grained
+execution only when beneficial. For the latter, HTP and         expert-selection patterns and prompt semantics (Yu et al.,
+the adaptive execution policy efficiently distribute expert     2026b). LayerScope coordinates prediction and cross-layer
+execution across CPUs and GPUs. With 1, 2, 4, and 8             scheduling to account for prefetch cost and PCIe bandwidth
+GPUs, A DAO FFLOAD achieves 1.14×, 2.24×, 1.61×, and            competition (Yu et al., 2026a). These techniques reduce
+3.67× TTFT speedup over KTransformers, respectively.            demand misses or move transfers off the critical path, but
+The adaptive configurations use 32 CPU expert workers: one      prefetched weights still consume device memory and link
+cross-NUMA pool with interleaved expert weights at one          bandwidth. A separate direction reduces the work or bytes
+GPU, and two NUMA-local 16-worker pools at 2–8 GPUs.            required for a miss: HOBBIT loads less critical experts at
+KTransformers uses 48 CPU expert workers throughout.            lower precision (Tang et al., 2024), and SPICE combines
+                                                                speculative prefetching with approximate expert surrogates
+4.5   System Overhead                                           and exact CPU recovery (Lyu et al., 2026). These approxi-
+                                                                mation choices are distinct from deciding where to execute
+When performing instrumentation, A DAO FFLOAD shows             a given expert computation.
+an average of 4.04% extra latency on sampled forwards.
+A DAO FFLOAD captures CUDA graph for supported decode
+batch size. On average, the CUDA graph consumes 0.47
+GiB of GPU memory when support 4 different batch sizes
+                                                                CPU–GPU collaborative execution. Host-resident ex-
+(1, 2, 4, 8) in our evaluation. The asynchronous decode pol-
+                                                                perts need not always be transferred to a GPU. Fiddler exe-
+icy solver takes an average of 4.1 ms to decide the policy
+                                                                cutes selected expert work on the CPU to avoid expensive
+for a batch size.
+                                                                weight movement (Kamahori et al., 2025). KTransformers
+                                                                develops optimized CPU expert kernels and heterogeneous
+4.6   Performance on Other MoE Models and GPUs
+                                                                CPU/GPU execution (Chen et al., 2025), while HybriMoE
+We further evaluate A DAO FFLOAD on GLM-5.3-Flash               combines dynamic intra-layer scheduling with inter-layer
+across the same four platforms and GLM-5.2 on B200 to           prefetching and cache management (Zhong et al., 2025).
+test if A DAO FFLOAD could generalize to other models and       CoX-MoE coalesces expert computation across a batch and
+newer platforms. (See appendix for detailed results.) GLM-      coordinates AMX-enabled CPU execution, GPU-resident
+5.3-Flash and GLM-5.2 have 320B and 753B parameters             experts, and attention offloading (Son et al., 2026). We build
+respectively and each token is routed to top-8 experts while    on FreeToken, which combines an elastic expert cache with
+DeepSeek-V4-Flash routes to top-6 experts.                      a measured-bandwidth model that divides residual expert
+                                                                work between CPU execution and GPU loading, within a
+For GLM-5.3-Flash, Averaged across the four platforms,          graph-compatible serving runtime (Yang et al., 2026). Its
+A DAO FFLOAD achieves 3.86×, 7.64×, and 9.78× decode            evaluation focuses on single-GPU deployments. We extend
+throughput over the strongest baseline at concurrency 1, 4,     this execution setting to a node in which multiple GPUs
+and 8, respectively, while reducing mean TTFT by 79.6%,         share host resources and also communicate with one an-
+70.0%, and 83.9%. Comparing with the best fixed-q policy,       other. The CPU/GPU split must therefore be considered
+A DAO FFLOAD attains 94.7% and 99% of the best measured         together with expert placement and the selected parallelism.
+throughput. GLM-5.2 is tested with two NVIDIA B200
+GPUs with half of the HBM reserved for expert cache (Re-
+sult figure in Appendix). On this two-GPU configuration,
+A DAO FFLOAD achieves 6.42×, 17.98×, and 22.17× de-
+                                                                Multi-GPU offloading and pipelining. Batching can
+code throughput over the strongest baseline at concurrency
+                                                                amortize weight movement across more tokens. Flex-
+1, 4, and 8, respectively, while reducing mean TTFT by
+                                                                Gen optimizes tensor placement and execution for latency-
+84.8%, 84.4%, and 86.0%.
+                                                                insensitive batched inference (Sheng et al., 2023). MoE-
+                                                                Lightning pipelines CPU, GPU, and I/O work using paged
+5     R ELATED W ORK                                            weights and a hierarchical roofline model; it also serves
+                                                                large MoE models on multiple low-cost T4 GPUs (Cao et al.,
+Expert caching and prefetching. Expert offloading
+                                                                2025). Klotski schedules multiple batches around expert
+uses GPU memory as a cache for a larger expert pool.
+                                                                activation and loading requirements to reduce pipeline idle
+Mixtral-offloading combines expert caching with specu-
+                                                                time (Fang et al., 2025). These systems focus on large batch
+lative prefetching (Eliseev & Mazur, 2023), while MoE-
+                                                                offline processing, while we primarily focus on interactive
+Infinity uses request-level activation traces to guide cache
+                                                                serving with medium batch sizes. In our case, batch size
+replacement and prefetching (Xue et al., 2024). ProMoE pre-
+                                                                will not be large enough to cover the overhead of pipelining.
+                                 Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+6   C ONCLUSION                                                    i/DeepSeek-V4.1-Flash. Accessed September
+                                                                   29, 2026.
+We present A DAO FFLOAD, an expert-offloading engine for
+multi-GPU MoE inference that adapts to differences in re-        Eliseev, A. and Mazur, D. Fast inference of mixture-of-
+source organization, hardware capability, and workload de-         experts language models with offloading. arXiv preprint
+mands. We co-design GPU–CPU parallelism and GPU–                   arXiv:2312.17238, 2023. URL https://arxiv.or
+CPU co-execution for decode and prefill with online work-          g/abs/2312.17238.
+load observation that adapts to different hardware, workload,
+and batch size heterogeneity. Across a range of heteroge-        Fang, Z., Huang, Y., Hong, Z., Lyu, Y., Chen, W., Yu,
+neous GPU platforms ranging from low-power GPU to high-            Y., Yu, F., and Zheng, Z. Klotski: Efficient mixture-of-
+end GPU, A DAO FFLOAD achieves 1.9×–15.5× throughput               expert inference via expert-aware multi-batch pipeline. In
+speedup over state-of-the-art systems across three different       Proceedings of the 30th ACM International Conference
+frontier MoE models, DeepSeek-V4-Flash, GLM-5.3-Flash,             on Architectural Support for Programming Languages
+and GLM-5.2.                                                       and Operating Systems, Volume 2 (ASPLOS ’25), pp. 574–
+                                                                   588. Association for Computing Machinery, 2025. doi:
+                                                                   10.1145/3676641.3716261. URL https://doi.or
+R EFERENCES                                                        g/10.1145/3676641.3716261.
+anon8231489123. ShareGPT Vicuna Unfiltered. Hugging
+                                                                 Hendrycks, D., Burns, C., Basart, S., Zou, A., Mazeika, M.,
+  Face dataset repository, 2023. URL https://huggin
+                                                                   Song, D., and Steinhardt, J. Measuring massive multitask
+  gface.co/datasets/anon8231489123/Sha
+                                                                   language understanding. In International Conference on
+  reGPT_Vicuna_unfiltered/tree/192ab21
+                                                                   Learning Representations, 2021. URL https://arxi
+  85289094fc556ec8ce5ce1e8e587154ca. V3
+                                                                   v.org/abs/2009.03300.
+  unfiltered cleaned split; accessed October 30, 2026.
+Anthropic. Claude Code overview. Claude Code documen-            Huang, Y., Cheng, Y., Bapna, A., Firat, O., Chen, D., Chen,
+  tation, 2026a. URL https://code.claude.com/                      M., Lee, H., Ngiam, J., Le, Q. V., Wu, Y., and Chen, Z.
+  docs/en/overview. Accessed October 30, 2026.                     GPipe: Efficient training of giant neural networks using
+                                                                   pipeline parallelism. In Advances in Neural Information
+Anthropic. Detecting and countering misuse of AI: Septem-          Processing Systems, volume 32. Curran Associates, Inc.,
+  ber 2026, September 2026b. URL https://www.an                    2019. URL https://proceedings.neurips.
+  thropic.com/threat-intelligence-repor                            cc/paper/2019/hash/093f65e080a295f80
+  t-september-2026.                                                76b1c5722a46aa2-Abstract.html.
+Cao, S., Liu, S., Griggs, T., Schafhalter, P., Liu, X., Sheng,   HuggingFaceH4. AIME 2024 dataset. Hugging Face dataset
+  Y., Gonzalez, J. E., Zaharia, M., and Stoica, I. MoE-            repository, n.d. URL https://huggingface.co
+  Lightning: High-throughput MoE inference on memory-             /datasets/HuggingFaceH4/aime_2024. 2024
+  constrained GPUs. In Proceedings of the 30th ACM                 AIME I and II problems, sourced from AI-MO/aimo-
+  International Conference on Architectural Support for            validation-aime; accessed October 30, 2026.
+  Programming Languages and Operating Systems, Volume
+  1 (ASPLOS ’25), pp. 715–730. Association for Computing         Jimenez, C. E., Yang, J., Wettig, A., Yao, S., Pei, K., Press,
+  Machinery, 2025. doi: 10.1145/3669940.3707267. URL               O., and Narasimhan, K. SWE-bench: Can language mod-
+  https://doi.org/10.1145/3669940.3707                             els resolve real-world GitHub issues? In International
+  267.                                                             Conference on Learning Representations, 2024. URL
+                                                                   https://proceedings.iclr.cc/paper_fi
+Chen, H., Xie, W., Zhang, B., Tang, J., Wang, J., Dong, J.,        les/paper/2024/hash/edac78c3e300629a
+  Chen, S., Yuan, Z., Lin, C., Qiu, C., Zhu, Y., Ou, Q., Liao,     cfe6cbe9ca88fb84-Abstract-Conference.
+  J., Chen, X., Ai, Z., Wu, Y., and Zhang, M. KTransform-          html.
+  ers: Unleashing the full potential of CPU/GPU hybrid
+  inference for MoE models. In Proceedings of the ACM            Kamahori, K., Tang, T., Gu, Y., Zhu, K., and Kasikci, B.
+  SIGOPS 31st Symposium on Operating Systems Princi-               Fiddler: CPU-GPU orchestration for fast inference of
+  ples (SOSP ’25), pp. 1014–1029. Association for Com-             mixture-of-experts models. In International Conference
+  puting Machinery, 2025. doi: 10.1145/3731569.3764843.            on Learning Representations (ICLR), 2025. URL http
+  URL https://doi.org/10.1145/3731569.                             s://arxiv.org/abs/2402.07033.
+  3764843.
+                                                                 Kim, H., Ryu, J., and Lee, J. TCCL: Discovering bet-
+DeepSeek-AI. DeepSeek-V4.1-Flash model card, 2026.                 ter communication paths for PCIe GPU clusters. In
+  URL https://huggingface.co/deepseek-a                            Proceedings of the 29th ACM International Conference
+                                 Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+  on Architectural Support for Programming Languages             Song, X., Zhong, Z., Chen, R., and Chen, H. ProMoE:
+  and Operating Systems, Volume 3, ASPLOS ’24, pp.                 Fast MoE-based LLM serving using proactive caching.
+  999–1015. Association for Computing Machinery, 2024.             arXiv preprint arXiv:2410.22134, 2024. URL https:
+  doi: 10.1145/3620666.3651362. URL https:                         //arxiv.org/abs/2410.22134.
+  //doi.org/10.1145/3620666.3651362.
+                                                                 SWE-bench Team. SWE-bench Verified. Hugging Face
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,           dataset repository, n.d. URL https://huggingf
+  C. H., Gonzalez, J. E., Zhang, H., and Stoica, I. Ef-           ace.co/datasets/princeton-nlp/SWE-ben
+  ficient memory management for large language model              ch_Verified. Human-validated subset of the SWE-
+  serving with PagedAttention. In Proceedings of the              bench test set; accessed October 30, 2026.
+  29th Symposium on Operating Systems Principles (SOSP
+ ’23). Association for Computing Machinery, 2023. URL            Tang, P., Liu, J., Hou, X., Pu, Y., Wang, J., Heng, P.-A.,
+  https://arxiv.org/abs/2309.06180.                                Li, C., and Guo, M. HOBBIT: A mixed precision expert
+                                                                   offloading system for fast MoE inference. arXiv preprint
+Lepikhin, D., Lee, H., Xu, Y., Chen, D., Firat, O., Huang, Y.,     arXiv:2411.01433, 2024. URL https://arxiv.or
+  Krikun, M., Shazeer, N., and Chen, Z. GShard: Scaling            g/abs/2411.01433.
+  giant models with conditional computation and automatic
+                                                                 thsottiaux. Post on X. X, 2026. URL https://x.com/
+  sharding. In International Conference on Learning Rep-
+                                                                    thsottiaux/status/2104951965184925941.
+  resentations, 2021. URL https://openreview.n
+  et/forum?id=qrwe7XHTmYb.                                       Wang, Z., Tang, C., Gong, L., Wang, C., Lou, W., Wang,
+                                                                  T., and Zhou, X. ActKV: Efficient LLM agents through
+llama.cpp Contributors. llama.cpp server documentation,
+                                                                  action-guided KV cache management. arXiv preprint
+   2026. URL https://github.com/ggml-org
+                                                                  arXiv:2609.31395, 2026. URL https://arxiv.or
+   /llama.cpp/tree/master/tools/server.
+                                                                  g/abs/2609.31395.
+   Accessed October 19, 2026; see also docs/multi-gpu.md.
+                                                                 Xu, T., Xue, L., Lu, Z., Deng, J., Xiao, H., Jiang, Y., He,
+Lyu, Y., Li, N., and Jia, B. SPICE: Speculative prefetch-          C., Sandor, M., Xu, L., and Mai, L. BatchGen: An
+  ing with low-rank expert surrogates and heterogeneous            architecture for scalable and efficient batch inference. In
+  orchestration for MoE inference acceleration. arXiv             20th USENIX Symposium on Operating Systems Design
+  preprint arXiv:2608.21240, 2026. URL https://                    and Implementation (OSDI 26), pp. 1125–1141, 2026.
+  arxiv.org/abs/2608.21240. Accepted to ASP-
+  DAC 2027.                                                      Xue, L., Fu, Y., Lu, Z., Mai, L., and Marina, M.
+                                                                   MoE-Infinity: Efficient MoE inference on personal ma-
+Moonshot AI. Kimi-K3 model card, 2026. URL https:                  chines with sparsity-aware expert cache. arXiv preprint
+ //huggingface.co/moonshotai/Kimi-K3.                              arXiv:2401.14361, 2024. URL https://arxiv.or
+ Accessed September 30, 2026.                                      g/abs/2401.14361.
+Ollama Contributors. Ollama frequently asked questions,          Yang, S., Fan, X., Pan, M., Xi, H., Wang, Z., Sun, S.,
+  2026. URL https://docs.ollama.com/faq.                           Keutzer, K., Han, S., Zaharia, M., Xu, C., and Sto-
+  Accessed October 19, 2026.                                       ica, I. FreeToken: Efficient edge-native MoE serv-
+                                                                   ing with bandwidth-adaptive execution. arXiv preprint
+Sheng, Y., Zheng, L., Yuan, B., Li, Z., Ryabinin, M., Chen,        arXiv:2608.16157, 2026. URL https://arxiv.or
+  B., Liang, P., Ré, C., Stoica, I., and Zhang, C. FlexGen:        g/abs/2608.16157.
+  High-throughput generative inference of large language
+  models with a single GPU. In Proceedings of the 40th           Yu, E., Dong, D., Zhang, Z., Bai, Z., Yang, W., Wang, H.,
+  International Conference on Machine Learning, volume             Li, D., Wu, Y., and Liao, X. LayerScope: Predictive
+  202 of Proceedings of Machine Learning Research, pp.             cross-layer scheduling for efficient multi-batch MoE in-
+  31094–31116. PMLR, 2023. URL https://procee                      ference on legacy servers. In Proceedings of the 40th
+  dings.mlr.press/v202/sheng23a.html.                              ACM International Conference on Supercomputing (ICS
+                                                                  ’26), pp. 881–892. Association for Computing Machinery,
+Son, M., Chen, Y., Yoo, S., Choi, S., and Kim, J.-                 2026a. doi: 10.1145/3797905.3807834. URL https:
+  Y. CoX-MoE: Coalesced expert execution for high-                 //doi.org/10.1145/3797905.3807834.
+  throughput MoE inference with AMX-enabled CPU-GPU
+  co-execution. In Proceedings of the 63rd ACM/IEEE              Yu, H., Cui, X., Zhang, H., Wang, H., and Wang, H. Taming
+  Design Automation Conference (DAC), 2026. URL                    latency-memory trade-off in MoE-based LLM serving via
+  https://arxiv.org/abs/2605.17889.                                fine-grained expert offloading. In Proceedings of the 21st
+                                  Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+   European Conference on Computer Systems (EuroSys
+  ’26), pp. 176–191. Association for Computing Machinery,
+   2026b. doi: 10.1145/3767295.3769319. URL https:
+   //doi.org/10.1145/3767295.3769319.
+Z.ai. GLM-5.3-Flash model card, 2026. URL https://
+  huggingface.co/zai-org/GLM-5.3-Flash.
+  Accessed September 28, 2026.
+
+Zhang, Y. and Math-AI Team. American invitational mathe-
+  matics examination (AIME) 2025. Hugging Face dataset
+  repository, 2025. URL https://huggingface.co
+  /datasets/math-ai/aime25. Accessed October
+  30, 2026.
+
+Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H.,
+  Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Barrett,
+  C., and Sheng, Y. SGLang: Efficient execution of struc-
+  tured language model programs. In Advances in Neural
+  Information Processing Systems, volume 37, pp. 62557–
+  62583, 2024. URL https://arxiv.org/abs/23
+  12.07104.
+Zhong, S., Sun, Y., Liang, L., Wang, R., Huang, R., and Li,
+  M. HybriMoE: Hybrid CPU-GPU scheduling and cache
+  management for efficient MoE inference. In Proceedings
+  of the 62nd ACM/IEEE Design Automation Conference
+  (DAC), 2025. URL https://arxiv.org/abs/25
+  04.05897.
+
+
+AI U SAGE D ISCLOSURE
+We used OpenAI Codex as the generative-AI assistant across
+several stages of this work. It assisted with the implementa-
+tion and debugging guided by human design and review. For
+manuscript, it assisted generating experiment result figures,
+proofreading, and formatting.
+                 M ULTI -GPU M O E I NFERENCE WITH A DAPTIVE E XPERT O FFLOADING
+                                            (A PPENDIX )
+
+
+
+                                                                       Table 3. Model specification.
+                                 Expert             Total params           Active params        Expert weights               Non-expert          Total weights
+ Model                           format                  (B)                    (B)                  (GiB)                  weights (GiB)           (GiB)
+ DSV4-Flash                      MXFP4                     284                   13                    137.06                     8.24                145.30
+ GLM-5.3-Flash                   NVFP4                     320                   18                    159.47                    16.62                176.09
+ GLM-5.2                         NVFP4                     753                   40                    379.69                    34.65                414.34
+
+
+
+                                                                   AdaOffload             llama.cpp                Ollama
+                                           Higher is better ↑                                 Higher is better ↑                                 Higher is better ↑
+
+
+
+
+Decode (tok/s)
+                 60                                                                                                 150
+                                                                 120
+                 40                                              80                                                 100
+
+                 20                                              40                                                  50
+
+                 0                                                 0                                                 0
+                                           Lower is better ↓                                  Lower is better ↓                                  Lower is better ↓
+
+
+
+
+Mean TTFT (s)
+                 50                                              100                                                200
+                 20                                               50                                                100
+                 10                                                                                                  50
+                  5                                              20                                                  20
+                                                                 10                                                  10
+                  2                                                                                                   5
+                  1                                               5
+                                                                                                                      2
+                      Mibura   GCP     NVIDIA       AWS                 Mibura    GCP     NVIDIA       AWS                  Mibura   GCP     NVIDIA       AWS
+                                     C=1                                                C=4                                                C=8
+
+
+
+ Figure 12. End-to-end performance of A DAO FFLOAD and baseline on AIME reasoning tasks with GLM5.3-Flash NVFP4.
+  A               M ODEL S PECIFICATIONS                                                Decode policy sensitivity. Figure 13 compares A DAO F -
+                                                                                        FLOAD ’s adaptive decode policy with the best and worst
+ Detailed model specification for DeepSeek-V4-Flash, GLM-                               measured fixed-q policies for GLM-5.3-Flash. We sweep
+ 5.3-Flash, and GLM-5.2 we evaluated. These two families                                q = 0.1, 0.2, . . . , 0.9 and then run the adaptive policy, using
+ of models are representative frontier open-weight models                               one persistent server per platform with matched priming and
+ with different architecture. GLM routes each token to 8 ex-                            cache resets.
+ perts while DeepSeek model routes each token to 6 experts.
+ For all models, routed experts occupy more than 90% of the                             For GLM-5.3-Flash, Averaged across the four platforms,
+ total model weights.                                                                   A DAO FFLOAD achieves 3.86×, 7.64×, and 9.78× decode
+                                                                                        throughput over the strongest baseline at concurrency 1, 4,
+                                                                                        and 8, respectively, while reducing mean TTFT by 79.6%,
+  B               GLM-5.3-F LASH AIME E VALUATION                                       70.0%, and 83.9%. Comparing with the best fixed-q policy,
+ Figure 12 extends the AIME evaluation to GLM-5.3-Flash                                 A DAO FFLOAD attains 94.7% and 99% of the best measured
+ with NVFP4 routed experts, comparing A DAO FFLOAD with                                 throughput.
+ llama.cpp and Ollama on the four platforms. KTransformers
+ does not have official support for GLM-5.3-Flash FP4 so
+ we omit it in the comparison.
+                                                                           Multi-GPU MoE Inference with Adaptive Expert Offloading
+
+                                  Worst fixed q             AdaOffload (ours)                     Best fixed q             C    GLM-5.2 AIME E VALUATION ON B200
+                                                                           150                                             Figure 14 compares A DAO FFLOAD with llama.cpp and Ol-
+                 45
+
+
+Decode (tok/s)
+                                                                                                                           lama when serving GLM-5.2 with NVFP4 routed experts on
+                                                                           100
+                 30                                                                                                        two NVIDIA B200 GPUs. KTransformers does not natively
+                                                                                                                           support GLM-5.2 and is therefore omitted from comparison.
+                 15                                                         50
+                             q=0.1      q=0.1    q=0.1     q=0.1                    q=0.9         q=0.9    q=0.8   q=0.9   The configuration reserves half of the available HBM for the
+                             q=0.4      q=0.6    q=0.6     q=0.5                    q=0.4         q=0.4    q=0.4   q=0.2
+                     0                                                         0                                           expert cache. We use 2, 8, and 16 AIME questions at con-
+                                  ura       P   IA WS                                        ra      P   IA WS             currency 1, 4, and 8, respectively, with scheduled arrivals
+                             ib          G C ID    A                                   ibu        G C ID    A
+                         M                  NV                                     M                 NV                    every 3 seconds.
+                                                                                                                           With two B200, the aggregate GPU HBM capacity is
+                                                                                                                           360 GiB, smaller than the routed expert size for GLM-5.2.
+ Figure 13. Decode throughput of A DAO FFLOAD versus the best                                                              This example illustrates an important role A DAO FFLOAD
+ and worst measured fixed-q policies at concurrency C=1 and C=8
+                                                                                                                           plays in inference ecosystem. Renting B200 is very ex-
+ for GLM5.3-Flash.
+                                                                                                                           pensive. For people who want to serve frontier model like
+                                                AdaOffload                llama.cpp                 Ollama
+                                                                                                                           GLM-5.2, A DAO FFLOAD gives the option of avoiding rent-
+                              (a)                                                                   Higher is better ↑
+                                                                                                                           ing 4 B200 to fully fit the model’s weight. This provides
+                                                                                                                           a budget option for small-concurrency inference of strong
+                     45                                                                             40.9
+
+
+
+
+    Decode (tok/s)
+                                                                   36.4                                                    model on a small number of powerful GPUs.
+                     30
+                                        18.1
+                     15
+                                               2.8   2.8                   2.0     2.0                      1.8   1.8
+                         0
+
+                              (b)                                                                    Lower is better ↓
+                                                                                                           102.7 87.3
+                 100                                                      77.4 69.4
+
+
+
+Mean TTFT (s)
+                     50                        38.7 38.5
+
+                     20                                            10.8                             12.2
+                     10                 5.8
+                         5
+                                                1                          4                                8
+                                                                   Concurrency
+
+
+
+ Figure 14. AIME performance of A DAO FFLOAD, llama.cpp, and
+ Ollama with GLM-5.2 NVFP4 on two B200 GPUs as concurrency
+ varies. (a) Aggregate streaming decode throughput; (b) mean
+ TTFT (log scale). The output cap is 512 tokens. TTFT includes
+ the first request.
+

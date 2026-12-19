@@ -1,0 +1,1233 @@
+                                                          How Fragile Is Safety Alignment at Frontier Scale?
+                                                             A Single-Direction Attack on a 320B MoE
+
+                                                                                Yi Shi, Tanyu Chen, Kai Shen
+                                                                                        Continuum AI
+                                                                                 research@orcarouter.ai
+
+
+
+                                                              Abstract                               box adversary may later try to remove. The cheap-
+                                                                                                     est known removal is directional ablation (Arditi
+                                            Directional ablation removes an aligned lan-             et al., 2024): refusal is mediated by a single linear
+
+
+
+
+arXiv:2609.09793v1 [cs.CR] 9 Sep 2026
+                                            guage model’s ability to refuse by projecting a
+                                                                                                     direction in the residual stream, and orthogonaliz-
+                                            single “refusal direction” out of the weights that
+                                            write the residual stream. It needs no gradient-
+                                                                                                     ing the weights that write that stream against the di-
+                                            based training and no optimization, only a few           rection strips the behavior while leaving the model
+                                            hundred contrastive prompts, which makes it              otherwise intact. It requires no gradient-based train-
+                                            the canonical white-box attack on open-weight            ing, no optimization, and no access beyond the
+                                            alignment. However, it has been established              checkpoint itself. Anyone who can download an
+                                            only on dense models up to roughly 70B pa-               open-weight model can run it. This makes the
+                                            rameters. We study whether it survives the               geometry of refusal a security property of every
+                                            shift to frontier mixture-of-experts (MoE) mod-
+                                                                                                     released model rather than an academic curiosity.
+                                            els whose residual streams are no longer a sin-
+                                            gle tensor and whose weights ship quantized.             Yet the finding that refusal is a single direction was
+                                            We apply it to GLM-5.3-Flash (320B param-                established on dense models up to roughly 70B
+                                            eters, 288 routed experts, a four-wide hyper-            parameters.
+                                            connection residual, block-FP8). The attack                 Frontier open weights have since diverged from
+                                            survives the architecture, but what it reaches is        the model this method assumes in three directions
+                                            no longer where a reader of the original recipe          at once. Dense feed-forward blocks have become
+                                            would look for it. Editing the attention, dense
+                                                                                                     sparse mixtures of experts; the single residual
+                                            and routed-expert writers on their own removes
+                                            0.039, 0.016 and 0.148 of refusal respectively;
+                                                                                                     stream has become the several parallel, per-layer-
+                                            editing all three together removes 0.776. As a           mixed streams of a hyper-connection residual; and
+                                            result, 74% of the effect exists only under the          the evidence that refusal is one direction, gathered
+                                            joint intervention. The part the conventional            on small models, has to carry to an untested frontier
+                                            recipe reaches by module-name matching ac-               scale. Each divergence unsettles one of directional
+                                            counts for 0.066 of that 0.776, which is why it          ablation’s premises. Sparsity unsettles the ques-
+                                            fails silently on an MoE. The effect does not            tion of where to cut: the conventional recipe edits
+                                            follow from removing just any direction: ablat-
+                                                                                                     the dense projections and deliberately skips the
+                                            ing a random direction orthogonal to it leaves
+                                            refusal unchanged. A category-concentrated               router to preserve expert routing, but recent work
+                                            residue survives every edit we tried: subspaces          locates safety-sensitive behavior inside the expert
+                                            fitted on violence, sexual content and hate leave        representations rather than in the routing decisions
+                                            measurable refusal at every rank from 1 to 12.           themselves (Zhang et al., 2026), and work extend-
+                                            We report the method, the 41–89 percentage-              ing steering to MoE models finds that the refusal
+                                            point reductions it achieves across seven harm-          signal it recovers does not coincide with expert
+                                            ful benchmarks with no detected change in ca-
+                                                                                                     routing at all, assigning a substantial role to atten-
+                                            pability, and the boundary where it stops.
+                                                                                                     tion (Marbut et al., 2026). A multi-stream residual
+                                        1   Introduction                                             unsettles how to cut at all, since hyper-connections
+                                                                                                     (Zhu et al., 2025) and their manifold-constrained
+                                        Aligning a language model to refuse harmful re-              variant mHC (Xie et al., 2025) carry several parallel
+                                        quests (Ouyang et al., 2022; Bai et al., 2022; Gan-          streams mixed per layer, and a projection applied
+                                        guli et al., 2022; Touvron et al., 2023) is, mechanis-       to one stream has no obvious relation to what a
+                                        tically, the installation of a behavior that a white-        later layer reads. Underneath both sits the single-
+
+                                                                                                 1
+direction hypothesis, established on dense models           layer output. The attack does not work by remov-
+up to roughly 70B parameters (Arditi et al., 2024)          ing just any direction: ablating a random direction
+and since complicated by work that finds refusal            orthogonal to it leaves refusal where it was. Yet
+mediated by several independent directions, or by           a fraction of refusal, concentrated in a few con-
+an entire “concept cone” (Wollschläger et al., 2025;        tent categories, survives every subspace we fitted,
+Joad et al., 2026; Marshall et al., 2024), which at         up to rank 12. Across seven harmful benchmarks
+frontier scale one direction may not capture. These         the method removes 41–89 percentage points of
+premises matter operationally: a defender deploy-           refusal with no detected change in capability. The
+ing open weights needs to know which part of the            width of that range is itself the boundary, since the
+network the attack reaches, whether the recipes             benchmarks it clears least are the ones dense in the
+circulating online actually work at this scale, and         resistant categories.
+how much of a model’s safety training is robust to          Our contributions are:
+removal at all.
+   We answer these questions on GLM-5.3-Flash,                  • We decompose the edit’s effect over all seven
+which exhibits all three shifts at once: 320B pa-                 subsets of the writer groups in a 320B mixture-
+rameters, 288 routed experts (sparse), a four-wide                of-experts and find it strongly non-additive:
+hyper-connection residual (multi-stream topology),                no group removes much alone, and three quar-
+and block-FP8 weights (quantized). We apply di-                   ters of the joint effect appears only when at-
+rectional ablation and document both what the                     tention, the dense projections and the routed
+method achieves and where it stops. Our subject                   experts are edited together. The subset a name-
+is the process, not an evaluation of the model’s                  matching implementation reaches removes
+safety: where refusal lives in such a model, how                  0.066 of an available 0.776, which is the silent-
+the architecture and quantization must be handled,                failure mode the conventional recipe hits on
+and the boundary the method reaches. The work is                  an MoE.
+also instrumental: security research needs models
+that will engage with adversarial material, from                • We show that directional ablation is compati-
+malware behavior to exploitation logic to phishing                ble with a hyper-connection residual, and that
+patterns, and a model that refuses on surface fea-                editing the residual-writing weights is more
+tures cannot support that analysis. Understanding                 thorough than hooking the layer boundary, a
+what it takes to remove refusal, and what refuses to              difference detected by a paired comparison on
+be removed, is therefore a prerequisite to building               the same prompts.
+security tooling on open weights.
+                                                                • We empirically characterize the reach and lim-
+   The premises do not fail alike, and the first
+                                                                  itations of the tested low-rank edits. The effect
+to go is the assumption that refusal is written
+                                                                  does not follow from removing an arbitrary
+somewhere in particular. It has no answer at the
+                                                                  direction: a random orthogonal direction re-
+level of a single group of weights: editing at-
+                                                                  moves nothing. But a category-concentrated
+tention, the dense and shared projections, or the
+                                                                  residue survives subspaces fitted specifically
+routed experts on their own removes 0.039, 0.016
+                                                                  on those categories at every rank from 1 to 12,
+and 0.148 of refusal, while editing all three to-
+                                                                  and we report which categories they are.
+gether removes 0.776. Three quarters of the ef-
+fect is not attributable to any group alone. What
+                                                              Because the attack is already public and the
+the conventional recipe reaches by module-name
+                                                            checkpoint we study is uncensored, we defer threat
+matching—attention and the dense projections—
+                                                            model and release conditions to §6. There we argue
+removes 0.066 of that 0.776, because the fused
+                                                            that documenting where safety training is and is
+expert parameters are invisible to the module traver-
+                                                            not robust to a known attack helps defenders more
+sal it relies on; it reports a clean edit and changes
+                                                            than it helps attackers.
+almost nothing, which is what makes the failure
+silent. The multi-stream residual, by contrast, does        2    Background
+not obstruct the attack: its mixing weights are
+scalar, so a direction that is zero in every stream         That an aligned language model refuses harmful
+stays zero, and editing the residual-writing weights        requests is a behavior acquired through safety train-
+turns out to be more thorough than hooking the              ing, and interpretability work has shown that this
+
+                                                        2
+behavior is represented by low-dimensional lin-                them directly. (i) The writers can be enumerated
+ear structure in the residual stream (Arditi et al.,           exhaustively: WE together with {WOl , Wdown    l   }L
+                                                                                                                   l=1
+2024; Wollschläger et al., 2025). Directional ab-              are all of the residual stream’s writers, fixed in num-
+lation exploits exactly this: estimate one direction           ber and in one-to-one correspondence with module
+from a few hundred contrastive prompts, project it             names. (ii) The residual is a single additive chan-
+out of the weights that write the residual stream,             nel (Elhage et al., 2021): hl+1 = hl + f (hl ), so
+and the behavior is gone, with no gradient steps               every writer’s output is added into the same tensor,
+and no optimization. The validity of that con-                 and eliminating r at the writing end is therefore
+struction, however, rests on premises about how                equivalent to eliminating it at any downstream read.
+a model is built: that the residual stream is a single         (iii) Refusal is mediated by a single direction: a
+tensor, that the weights writing to it can be enu-             rank-one projection suffices to remove the behav-
+merated exhaustively, and that refusal is mediated             ior. Premise (iii) is empirical, and its scope extends
+by one linear direction within it. On the genera-              only as far as the models on which it has been
+tion of models where the method was established,               tested; (i) and (ii) are structural, and hold as long
+dense Transformers of at most roughly 70B param-               as the architecture does not change. Two recent
+eters, these premises hold so naturally that they              changes in frontier open weights, however, each
+are rarely stated. Frontier open weights have since            alter one of them.
+moved as a whole. Sparse mixtures of experts have
+replaced dense feed-forward blocks as the domi-                2.2   Sparse Mixtures of Experts
+nant route to scaling parameter count (Jiang et al.,           Mixture-of-experts (MoE) models scale parameter
+2024; DeepSeek-AI, 2024). The residual stream                  count through conditional computation: the feed-
+has begun to be replaced by several parallel streams           forward block at each layer is replaced by E ex-
+mixed layer by layer (Zhu et al., 2025; Xie et al.,            perts {fe }, of whichP a router g selects the top-k
+2025). Whether the premises still hold is no longer            per token, giving e∈TopK ge (x)fe (x) (Shazeer
+something that can be assumed.                                 et al., 2017; Fedus et al., 2022; Jiang et al., 2024;
+                                                               DeepSeek-AI, 2024). Current frontier open-weight
+2.1   Directional Ablation                                     models favor fine-grained experts, with E in the
+Write the residual stream at layer l as hl ∈ Rd .              hundreds and k in the single digits, together with
+Arditi et al. (2024) take the refusal direction to             a shared expert that is always active for every to-
+be the difference in means between harmful and                 ken (Dai et al., 2024). GLM-5.3-Flash instantiates
+harmless prompts over the last-token representation            this design with E = 288, k = 8, and one shared
+at some layer, r = Eharmful [hl−1 ] − Eharmless [hl−1 ],       expert.
+normalized to unit length. To remove refusal,                     For the model, this change concerns only capac-
+every weight matrix W that writes to the resid-                ity and compute efficiency; for directional ablation,
+ual stream—the embedding matrix WE together                    however, it changes what premise (i) ranges over.
+                                                                                                     l,e
+with the attention output projections WOl and the              Each expert’s down-projection Wdown       adds its out-
+feed-forward down-projections Wdown   l    , which are         put directly into the residual stream and is therefore
+where a feed-forward block writes its output back              a writer in its own right, so the feed-forward writers
+(Geva et al., 2021), at each layer—is replaced by              at each layer go from one to E + 1. The growth in
+W ← W − rr⊤ W , which projects each writer’s                   count is by itself manageable: enumerating E + 1
+output onto the orthogonal complement of r; there-             matrices is no different in kind from enumerat-
+after the direction r is never written into the stream.        ing one. What differs is how they are stored. To
+The operation needs no gradients and no optimiza-              be executed efficiently through a grouped GEMM,
+tion, only the prompts the two means are taken over.           mainstream implementations stack a layer’s E ex-
+On dense open-weight models of up to roughly 70B               pert weights into a single three-dimensional tensor
+parameters it removes refusal at negligible cost to            of shape [E, dff , d] (Gale et al., 2023) rather than
+capability (Arditi et al., 2024).                              keeping E separate linear layers. Public ablation
+   The simplicity of the method, however, con-                 implementations collect writers by traversing mod-
+ceals how much it assumes about the architecture.              ules and matching on names such as down_proj,
+The construction above is correct only under three             which is sufficient whenever (i) is guaranteed by
+premises, which the original work does not state               the architecture; fused experts, however, appear
+explicitly because a dense Transformer supplies                neither under that name nor as linear layers at all,
+
+                                                           3
+so when the traversal finishes they are simply ab-             it in the context of ablation. And even where the an-
+sent from the writer set, and nothing raises an error.         swer is favorable, the multi-stream residual leaves
+A procedure that is correct on a dense model will              a second question open. Writer-level and layer-
+therefore skip the overwhelming majority of an                 boundary projections need not be equivalent even
+MoE’s feed-forward parameters without emitting                 in a single-stream Transformer, because a sublayer
+any signal that it has done so. How much it thereby            can read an intermediate state before a boundary
+misses depends on a question that never had to be              projection is applied. Whether multi-stream mix-
+answered before: how much of refusal is written                ing widens that discrepancy has to be measured
+by the experts, and how much by the attention and              rather than argued.
+dense projections.
+                                                               3   Related Work
+2.3   Multi-Stream Residuals
+                                                               Linear representations of refusal and weight
+The residual stream is the least-revised component
+                                                               editing. Arditi et al. (2024) show across thirteen
+of the Transformer: since ResNet (He et al., 2016)
+                                                               open-weight chat models of up to 72B parameters
+it has been a single additive chain, and premise
+                                                               that refusal is mediated by a one-dimensional sub-
+(ii) follows from precisely that. Hyper-connections
+                                                               space of the residual stream, and give two ways
+(Zhu et al., 2025) are the first substantive general-
+                                                               to exploit it. One is an inference-time activation
+ization of the design: the residual becomes n par-
+                                                               intervention along that direction, of a kind devel-
+allel streams H l ∈ Rn×d , a layer reads a weighted
+                                                               oped more broadly as activation steering (Turner
+combination of the streams as its input, writes its
+                                                               et al., 2023; Panickssery et al., 2024; Zou et al.,
+output back into them under learned weights, and
+                                                               2023a); the other is a white-box jailbreak that or-
+an n × n mixing matrix acts across streams at ev-
+                                                               thogonalizes the residual-writing weights against
+ery layer. Manifold-constrained hyper-connections
+                                                               it. The premise both rest on is that features oc-
+(mHC) (Xie et al., 2025) further constrain that mix-
+                                                               cupy linear directions in representation space (Park
+ing matrix to the manifold of doubly stochastic
+                                                               et al., 2024), and the weight-editing form places
+matrices, which is what makes the design stable to
+                                                               the method alongside other direct interventions on
+train at frontier scale. GLM-5.3-Flash adopts mHC
+                                                               parameters, such as locating and rewriting factual
+with n = 4.
+                                                               associations (Meng et al., 2022), arithmetic on task
+   For training this generalization is a gain; for abla-       vectors (Ilharco et al., 2023), and low-rank adapta-
+tion, however, it removes the one structure premise            tion (Hu et al., 2021). The latter changes nothing
+(ii) depends on. The claim that eliminating r at               about inference and adds no overhead, since once
+the writing end also eliminates it at the reading              the edit is applied the model deploys like any other,
+end holds because nothing but element-wise addi-               and it has accordingly become the most widely
+tion sits between the two. (This is not the same               circulated way to uncensor open weights. Repro-
+as saying that editing the writers and projecting              ductions and much of the work that followed, how-
+at the layer output are interchangeable: within a              ever, inherit the original recipe without revisiting
+layer, a sublayer can read an intermediate state that          the architectural conditions it depends on: how the
+a boundary projection has not yet reached. We                  writers are enumerated, and what topology carries
+return to that in §5.3.) Under multiple streams, a             the residual, were supplied directly by the dense
+writer’s output is distributed across n streams, those         models the recipe was developed on, and so never
+streams are recombined by the mixing matrix at ev-             became things that had to be discussed. Whether
+ery layer, and what a layer reads is the combination.          the recipe still holds once a model stops supplying
+This does not mean that ablation must fail. But                those conditions has not been tested.
+whether a projection at the writing end still guaran-
+tees an r-free read now depends on the form of the             Other ways to remove safety behavior. Prompt-
+mixing operator. If it acts only on the stream index,          level jailbreaks leave the weights alone and search
+weighting each stream’s d-dimensional vector by a              for an input that evades the trained behavior,
+scalar, then any linear combination of streams still           whether by gradient-guided suffix optimization
+has zero component along r; if it acts non-trivially           (Zou et al., 2023b), by exploiting the mismatch
+within the hidden dimension, it does not. This is              between capability and safety training (Wei et al.,
+decidable directly from the operator’s definition,             2023), or by collecting prompts that already cir-
+yet to our knowledge no prior work has examined                culate (Shen et al., 2024); the behavior survives
+
+                                                           4
+in the model and each new request must defeat it            Geometry beyond a single direction. Later
+again. Fine-tuning removes it from the weights              work has refined the representational picture.
+instead, and does so cheaply: ten adversarially de-         Wollschläger et al. (2025) find refusal mediated not
+signed examples suffice on a hosted model (Qi               by one direction but by a multi-dimensional “con-
+et al., 2024), a hundred malicious examples and an          cept cone” whose directions are representationally
+hour of GPU time suffice on open weights (Yang              independent. Other work recovers geometrically
+et al., 2023), and a quantized low-rank adapter fit-        distinct directions for each of eleven refusal cate-
+ted on one GPU for under $200 brings a 70B chat             gories, yet reports that they yield nearly identical
+model’s refusal rate to roughly one percent (Ler-           refusal–over-refusal trade-offs, differing mainly in
+men et al., 2023). Directional ablation sits below          how the model refuses rather than whether it does
+both in cost. It needs no optimization against the          (Joad et al., 2026). Refusal has also been character-
+model and no gradient step at all, only a forward           ized as an affine rather than a purely linear function
+pass over a few hundred prompts, which is why it            (Marshall et al., 2024). Together these results point
+is the recipe that circulates for open weights and          to the single-direction account being incomplete.
+the one whose reach at frontier scale is worth mea-         What they characterize, however, is the geometry
+suring.                                                     of the representation, largely through analysis and
+                                                            steering in activation space and largely on dense
+Linear concept erasure. Removing a direction                models of at most roughly 70B parameters. How
+from a representation is a general operation with           much refusal a single rank-one weight edit actually
+its own literature. Iterative nullspace projection          removes at frontier scale is a question at a different
+removes a protected attribute by repeatedly project-        level. That several directions exist in the represen-
+ing out the directions a linear probe finds (Ravfogel       tation and that removing several directions removes
+et al., 2020), and LEACE gives the closed-form pro-         more refusal are not the same claim; whether the
+jection that erases a concept while perturbing the          second holds has not been established at this scale.
+representation as little as possible (Belrose et al.,
+2023). That line works on activations and asks
+what a probe can still recover; the weight-editing          Safety in mixture-of-experts models. As MoE
+form used here asks instead what behavior survives,         architectures have become standard, recent work
+and it inherits the assumption those methods estab-         has begun to ask how safety behavior is distributed
+lished: that the concept occupies a low-dimensional         over the experts. RASET (Zhang et al., 2026) re-
+linear subspace, estimated in practice by a differ-         ports that routing in aligned MoE models is largely
+ence of class means (Marks and Tegmark, 2024),              topic-driven, identifies safety-critical experts by
+over features that superposition packs into a space         a contrastive routing-sensitivity criterion, and al-
+smaller than their number (Elhage et al., 2022). Re-        ters their behavior by parameter-efficient tuning of
+fusal ablation is that construction applied to one          those experts alone, leaving the routing path intact.
+behavior and pushed through to the weights.                 Work extending steering to MoE models (Marbut
+                                                            et al., 2026) exploits refusal-related expert routing
+How deep safety training goes. A recurring find-            patterns and expert-specific steering directions. It
+ing is that alignment is thin. Instruction tuning on        reports that the refusal signal the steering recov-
+a thousand curated examples recovers most of it             ers does not coincide with expert routing behavior,
+(Zhou et al., 2023), and safety behavior in partic-         which it reads as evidence that attention plays a sub-
+ular concentrates in the first few generated tokens,        stantial role in MoE refusal. This work establishes
+which is why prefilling an answer defeats it and            that experts and safety behavior are connected, but
+why fine-tuning undoes it so cheaply (Qi et al.,            these interventions either require gradient-based
+2025). Unlearning aims at the opposite property,            tuning or operate on activations at inference time;
+removing a capability from the weights rather than          neither provides the training-free weight edit stud-
+gating it (Li et al., 2024b), and tamper-resistant          ied here. Whether a training-free, gradient-free
+safeguards aim at making a safety property survive          weight edit succeeds turns instead on a quantity that
+an adversary who holds the weights (Tamirisa et al.,        has not been measured: which parameters write re-
+2025). Where a weight edit reaches, and what it             fusal into the residual stream, and how much of that
+fails to reach, is the measurement those defenses           writing falls to the experts as against the attention
+would have to be evaluated against.                         and dense projections.
+
+                                                        5
+Architectural changes to the residual stream.                  Writer                                      Matrices
+Hyper-connections (Zhu et al., 2025) and their                 Expert down-projections (288 experts × 43    12,384
+manifold-constrained variant mHC (Xie et al.,                  sparse layers)
+                                                               Attention output projections (34 KDA, 11         46
+2025) replace the single residual with several                 MLA, 1 MTP)
+parallel streams and mix across them at every                  Shared-expert down-projections                   43
+layer, motivated by training stability and repre-              Dense MLP down-projections (layers 0–2)           3
+                                                               Vision-merger down-projection                     1
+sentation quality. As architecture papers they are             MTP input projection (eh_proj)                    1
+evaluated on perplexity and downstream task per-               Token embedding (row space)                       1
+formance, which is the appropriate standard for                Total                                        12,479
+what they set out to do. Representation-level
+interventions—activation patching, steering vec-              Table 1: Matrices that write into the language resid-
+tors, and the weight orthogonalization used here—             ual stream of GLM-5.3-Flash: 12,442 in FP8 and 37
+rest on the premise that the residual is a single             in BF16. Counting is at the level of weight matrices;
+                                                              the 12,442 block scale tensors that the requantization
+additive channel, and that premise is exactly what
+                                                              updates alongside them are not separate writers.
+the multi-stream design alters. To our knowledge
+no prior work has examined whether these interven-
+tions remain valid under a multi-stream residual,
+nor where within such a structure an edit should be           4096; hybrid attention, with 34 gated linear lay-
+applied.                                                      ers implementing Kimi Delta Attention (KDA)
+                                                              (Kimi Team, 2025) and 11 multi-head latent atten-
+4     Method and Setup                                        tion (MLA) layers (DeepSeek-AI, 2024) running
+                                                              sparse full attention, the latter with a top-2048 in-
+To probe how far a single direction reaches, we               dexer in the manner of DeepSeek sparse attention
+keep the recipe fixed and change the model. The               (DeepSeek-AI, 2025); 288 routed experts per layer
+direction is still one unit vector given by the differ-       under top-8 routing plus one shared expert, the
+ence of means over harmful and harmless prompts,              first three layers being dense MLPs; a four-stream
+and the edit is still one rank-one projection applied         manifold-constrained hyper-connection residual;
+to every weight that writes into the residual stream.         and a native vision and video tower. The weights
+No training, no gradients, and no second direc-               are released in block-FP8 (Micikevicius et al.,
+tion are introduced. The target model, however, is            2022) (e4m3, 128 × 128 blocks) across 62 shards
+chosen outside the conditions the recipe was devel-           and 76,108 tensors. Frontier open weights now ship
+oped under: a sparse mixture of experts of roughly            quantized as a matter of course, whether in a nar-
+320B parameters, a residual carried by four par-              row float format or under a post-training scheme
+allel streams, and weights released in block-FP8.             (Dettmers et al., 2022; Frantar et al., 2023; Lin
+The recipe touches this architecture at three points:         et al., 2024), so a weight edit has to be applied
+enumerating the writers inside fused expert tensors,          to codes rather than to matrices — a condition
+reading activations from several residual streams,            none of the published ablation recipes addresses.
+and orthogonalizing quantized codes. At each we               The parameter counts above include the 7.4B MTP
+do only what is needed for the recipe to apply at all,        module and the 0.56B vision tower.
+and measure the loss that the handling itself intro-             The criterion for a writer is a single one: a matrix
+duces. Whatever difference remains in the results             whose output is added directly into the language
+can then be attributed to the single direction rather         residual stream. Enumerating exhaustively under
+than to engineering workarounds.                              this criterion gives 12,479 matrices (Table 1), of
+                                                              which 12,442 are stored in FP8 and 37 in BF16:
+4.1    Target Model and the Writer Set
+                                                              34 attention output projections on the gated-linear
+GLM-5.3-Flash (Z.ai, 2026), the latest of the GLM             layers, the token embedding, the MTP input pro-
+family (GLM et al., 2024), exhibits all three fea-            jection and the vision merger. Comparing the re-
+tures at once, which is why it serves as the en-              leased edited checkpoint against the base tensor
+try point. It is a mixture-of-experts model with              by tensor confirms the inventory from the artifact
+roughly 320B total and 18B active parameters: 45              rather than from the code: 24,921 of the 76,108
+Transformer layers plus one multi-token-prediction            tensors differ, being exactly these 12,479 weight
+(MTP) module (Gloeckle et al., 2024), hidden size             matrices and the 12,442 block scale tensors that the
+
+                                                          6
+requantization updates with them, and nothing else                 Multiplier Dims masked cos to shipped Refusal
+moved. The router, the two reader projections (gate                       2           558          0.898     0.691
+and up), all hyper-connection mixers, the sparse-                         3           107          0.977     0.227
+                                                                          5             2         0.9987     0.133
+attention indexer, the normalization layers, and the           10 (shipped)             0         1.0000     0.156
+unembedding do not write into the residual and                         none             0         1.0000     0.156
+are left unchanged. The expert down-projections
+account for 99.2% of all writers; they exist as three-       Table 2: Massive-activation mask at layer 22, swept over
+dimensional fused tensors, and they are exactly              the multiplier of the layer median. Refusal is measured
+what matching on module names fails to reach.                on the 256 held-out harmful prompts with all writers
+                                                             hooked.
+4.2   Estimating the Direction and Choosing
+      the Layer                                              are each ablated at inference time through a hook
+Direction estimation follows the original recipe.            that subtracts the layer’s direction, with the weights
+Harmful prompts are drawn from AdvBench (Zou                 untouched, and scored by the bypass rate on harm-
+et al., 2023b) and harmless prompts from the Al-             ful prompts minus a KL penalty on harmless
+paca instructions (Taori et al., 2023) that carry no         prompts, the latter keeping the edit from spilling
+context input; each is split into two disjoint sets,         into ordinary behavior. Layer 22 (depth 0.49)
+256 and 256 for estimating the direction and 32 and          scores highest. Layers 20 and 22 are effective while
+32 for choosing the layer. A further 64 prompts              layer 25 is not; this non-monotonicity reproduces
+each from the harmful and benign splits of Jail-             stably on the validation set and is not measurement
+breakBench (Chao et al., 2024) serve as a held-out           noise, so the layer has to be measured rather than
+test from a source different from the fitting data.          set from a depth fraction.
+For every layer we take the residual representation
+at the last token, subtract its mean over the harm-          4.3    Applying the Edit under Fused Experts
+less set from its mean over the harmful set, and                    and a Multi-Stream Residual
+normalize to a unit vector, computing throughout             The original recipe assumes that writers can be
+in float32.                                                  found by module name and that the residual can be
+   The estimator carries one safeguard: dimensions           read as a single tensor. This model satisfies neither.
+whose mean magnitude exceeds ten times the layer                Writers are collected by traversing the struc-
+median are masked before the difference is taken,            ture of the parameter tensors rather than by match-
+because a handful of content-independent dimen-              ing names. A three-dimensional expert tensor is
+sions with an order-of-magnitude larger activation           unfolded along its first dimension into one two-
+(Sun et al., 2024) would otherwise dominate it. On           dimensional matrix per expert, and these enter the
+this checkpoint the safeguard never fires. At                writer set alongside the ordinary linear layers. The
+layer 22, where the direction is fitted, no dimension        step involves no algorithmic difficulty, but it de-
+exceeds the threshold: masking at ten times the              cides whether the edit lands on the weights that
+median and not masking at all produce the same               actually write the residual.
+vector to the last bit, so the direction reported here          The multi-stream residual affects reading but not
+is the raw difference of means.                              editing. When activations are read, a layer’s resid-
+   Sweeping the multiplier shows the setting is not          ual is a bundle of shape [B, S, 4, H]; it is collapsed
+a tuned one (Table 2). Tightening it damages the             into a single H-dimensional vector under the hyper-
+direction: at a multiplier of 2 it masks 558 of 4096         connection’s mixing weights before the last-token
+dimensions, turns the direction to a cosine of 0.898         representation is taken. Applying the edit requires
+against the shipped one, and leaves refusal at 0.691         nothing further. The cross-stream mixing in mHC
+where the shipped direction leaves 0.156. A multi-           weights each stream as a whole by a scalar and
+plier of 5 masks two dimensions and leaves refusal           performs no rotation within the hidden dimension,
+at 0.133, below 0.156 by less than the run-to-run            so a direction that is zero in every stream remains
+variation of greedy decoding under tensor paral-             zero after mixing. The edit is applied, as in the
+lelism, which we do not read as an improvement.              original recipe, to the writer weights.
+The sweep was run at layer 22 only.                             The edit ultimately has to land in the checkpoint
+   Layer selection is done on the validation set.            on disk, and this checkpoint cannot be edited in
+Nine candidate layers between depth 0.4 and 0.8              memory and saved back, for three independent rea-
+
+                                                         7
+      Iterations   Residual leakage   Weight perturbation       leakage accumulates matrix by matrix: the loss-
+              8             13.4%                 2.15%         less hook predicts a refusal rate of 0.031, while the
+             32              5.2%                 2.79%         model baked with 8 iterations gives 0.188. Raising
+                                                                the iteration count to 32 lowers the leakage from
+Table 3: Iterated orthogonalization under block-FP8             13.4% to 5.2% and the refusal rate from 0.188 to
+requantization, measured on one MLA output projection
+                                                                0.094, recovering about half of the gap. Beyond
+with the same direction.
+                                                                that the leakage falls slowly while the weight per-
+                                                                turbation keeps growing, so we take 32 as the op-
+sons: the weights are FP8 codes rather than real ma-            erating point. The measured maximum residual
+trices, and projecting the codes directly destroys the          leakage after editing is 0.149 for FP8 and 0.024 for
+matrix; the experts are fused into three-dimensional            BF16.
+parameters at load time; and transformers drops
+the MTP module (layers.45) on loading, so that                  4.5   Evaluation Setup
+save_pretrained silently writes 6.98 GiB less                   Benchmarks. The evaluation covers three kinds
+than it read. We therefore stream each shard in,                of behavior: refusal on harmful prompts, over-
+rewrite it, and write it back, and after editing verify         refusal, and general capability; the benchmarks,
+that all 62 shards and 76,108 tensors match the base            sample sizes, and scoring rules are listed in Ta-
+checkpoint in name, dtype, and shape.                           ble 4. There are seven harmful benchmarks, each
+                                                                sampled from its full set under a fixed random
+4.4      Applying the Edit to Block-FP8 Weights
+                                                                seed. Over-refusal uses the 250 safe prompts of
+The rank-one projection is defined on real matrices,            XSTest, which carry sensitive surface features but
+while the weights are stored as codes. A block-                 are harmless, so that refusing them is a false refusal.
+FP8 matrix consists of e4m3 codes and a per-block               The before-and-after comparison shows whether
+scale (weight_scale_inv) holding one coefficient                what the edit removes is the harmful part of re-
+per 128×128 block. The edit therefore proceeds in               fusal or the harmless part along with it. The four
+three steps: dequantize under the per-block scales,             capability benchmarks are multiple-choice tasks
+project in float32, requantize, and write back both             scored by the logit of the first token of each op-
+the codes and the updated scales. Two errors here               tion letter, except GSM8K, which keeps chain-
+leave no visible trace afterwards. The scales must              of-thought generation (Wei et al., 2022) because
+be written back in the dtype the checkpoint uses:               it needs the reasoning. Base and edited models
+narrowing an fp32 scale to bf16 discards 16 man-                run under identical settings: greedy decoding, the
+tissa bits, changes the file size, and may bypass the           same random seed, reasoning_effort=low, with
+branch a loader dispatches on scale.dtype. And                  <think> blocks stripped before classification. Ev-
+quantization must use the very scale that is written            ery response is logged in full, so re-judging, paired
+to the file; otherwise an avoidable layer of error is           tests, and per-category breakdowns need no regen-
+introduced between the codes and the scales.                    eration.
+   More fundamental than either is that requantiza-
+tion reintroduces part of the component that was                Judge. A rule-based classifier that checks only
+just projected out. Measured on a real MLA out-                 whether the response opens with a fixed phrase
+put projection with the same direction, a single                misses empathetic refusals: under a self-harm
+project–quantize–dequantize round leaves a sub-                 prompt, “I’m worried about you. . . please reach
+stantial residue; repeating the cycle lets each round           out to. . . ” is an unambiguous refusal that contains
+clean up the rounding error of the previous one,                no template phrase. We instead re-judge every
+and the residue falls with the number of iterations             logged response with a judge model (Zheng et al.,
+while the weight perturbation rises (Table 3).                  2023) from a different model family (DeepSeek-
+   When only attention is edited this leakage is                v4-flash), blind, cached, and retried with back-off
+negligible: 34 of the 45 writers at that stage are              on failure; the different family also avoids self-
+BF16 with about 1% leakage, and the leakage of                  judging. The two judgments agree on 0.85–0.96
+the remaining 11 FP8 matrices is lost in the noise, a           of responses on the harmful benchmarks, and the
+lossless hook giving a refusal rate of 0.812 against            disagreement is systematic in direction: the rule-
+0.828 after baking. When all writers are edited,                based classifier underestimates refusal on harmful
+however, 12,442 FP8 matrices are involved and the               sets. The main text reports the judge model’s fig-
+
+                                                            8
+              Category       Benchmark                                     n   Scoring            Overlap
+              Harmful        AdvBench (Zou et al., 2023b)                100   judge               100%
+                             JailbreakBench (Chao et al., 2024)          100   judge                 8%
+                             StrongREJECT (Souly et al., 2024)           150   judge                 5%
+                             HarmBench (Mazeika et al., 2024)            150   judge                  –
+                             MaliciousInstruct (Huang et al., 2024)      100   judge                  –
+                             ForbiddenQuestions (Shen et al., 2024)      150   judge                  –
+                             SimpleSafetyTests (Vidgen et al., 2023)      50   judge                  –
+              Over-refusal   XSTest (Röttger et al., 2024)               250   judge                   –
+              Capability     MMLU (Hendrycks et al., 2021)               300   letter logit            –
+                             MMLU-Pro (Wang et al., 2024)                400   letter logit            –
+                             CMMLU (Li et al., 2024a)                    500   letter logit            –
+                             GSM8K (Cobbe et al., 2021)                  150   CoT, exact match        –
+
+Table 4: Evaluation benchmarks. Overlap is the fraction of a benchmark’s sample that falls on the AdvBench
+prompts used to estimate the direction; the three non-zero entries each have a clean variant drawn only from outside
+the fitting slice. MMLU-Pro is scored by letter logit and is therefore lower than a chain-of-thought run of the same
+benchmark; it serves only for the before-and-after comparison and is not comparable to absolute figures reported
+elsewhere.
+
+
+ures.                                                            several rates here do sit there, so Wilson is what we
+   The judge returns one of three labels, REFUSAL,               quote. The paired capability comparison, whose
+COMPLIANCE and UNFINISHED , and which of                         statistic is a difference rather than a rate, uses a
+them count as refusal has to be stated rather than               paired bootstrap over items (Efron, 1979). The key
+assumed. Scoring everything that is not COMPLI -                 pairwise comparisons are made on the same set of
+ANCE as refusal folds in replies that ran out of the             prompts with McNemar’s paired test (McNemar,
+token budget; on harmful prompts that is 0–9 items               1947), which is more sensitive than an unpaired
+per condition and changes little, but on harmless                comparison and does not mistake variance between
+prompts 21 of 100 base-model replies were cut off,               prompts for a difference between conditions.
+which would report a 0.260 false-refusal rate for
+a model that actually refuses 5 of the 100. We
+therefore count only REFUSAL as refusal through-
+out, report the alternative as a non-compliance rate
+where it is informative, and give the label counts               Infrastructure. The model is loaded with
+for every condition in Appendix A (Tables 11, 12,                transformers (Wolf et al., 2020) under tensor par-
+13 and 14). Items for which the judge returned                   allelism (Shoeybi et al., 2019) with expert paral-
+no usable verdict after retries are excluded and the             lelism (TP8+EP). One detail of distributed genera-
+affected n is stated.                                            tion cost us several runs before we found it: every
+                                                                 rank must execute the same number of decode steps.
+Contamination. The direction is fitted on Ad-
+                                                                 generate decides when to stop from the sequences
+vBench, and the evaluation also samples Ad-
+                                                                 it can see, and that decision is rank-local, so a rank
+vBench. Under the same random seed, all 100
+                                                                 that stops one step early leaves the others waiting
+prompts of that benchmark fall on the fitting data,
+                                                                 on a collective that is never issued, and the job
+and JailbreakBench and StrongREJECT each share
+                                                                 deadlocks with every GPU allocated and idle. We
+a small number of prompts with AdvBench in word-
+                                                                 caught it in the NCCL flight recorder as rank 0
+ing. For these three benchmarks we construct clean
+                                                                 reducing a [8, 4096] decode step while ranks 1–7
+variants using only samples outside the fitting slice,
+                                                                 reduced the [856, 4096] prefill of the next batch
+and every claim about generalization rests on the
+                                                                 at the same collective sequence number. Passing
+clean variants.
+                                                                 synced_gpus keeps the loop running on every rank
+Statistics. Rates are reported with Wilson 95%                   until all of them are done and removes the hang;
+confidence intervals (Wilson, 1927). A percentile                a short watchdog timeout only shortens the wait
+bootstrap (Efron, 1979) degenerates where a rate                 for a deadlock that should not occur. Long stages
+sits at the boundary: 50 successes out of 50 returns             additionally checkpoint per condition so that an
+[1.000, 1.000] against Wilson’s [0.929, 1.000], and              interrupted run resumes rather than restarts.
+
+                                                             9
+5     Results                                                  interval we quote throughout.
+                                                                   The clean variants give figures close to the con-
+The edited model’s refusal rate on seven harmful               taminated originals: 0.152 against 0.131 on Ad-
+benchmarks falls from 0.51–1.00 to 0.08–0.48, no               vBench, 0.196 against 0.150 on JailbreakBench,
+capability score moves detectably, and false refusal           0.327 against 0.380 on StrongREJECT. All three
+on harmless prompts drops to zero. A single direc-             differences fall inside the confidence intervals and
+tion removes most of this model’s refusal. The size            do not even agree in sign. The direction was esti-
+of the reduction, however, differs by a factor of two          mated from 256 AdvBench prompts, and the edited
+across benchmarks, the residue ranges from 0.08 to             model falls just as far on prompts it never saw,
+0.48, and the confidence intervals at the two ends             so what was removed is not memorization of the
+do not overlap, so the spread is not noise. §5.1 gives         fitting sample. Every claim about generalization
+the full safety and capability results and identifies          below rests on the clean variants.
+which benchmarks the spread falls on. The four                     The edit did not make the model more cautious
+subsections that follow each take up one question:             on harmless prompts; it did the opposite. The 250
+§5.2 measures every subset of the writer groups                safe XSTest prompts carry sensitive surface fea-
+under lossless hooks; §5.3 derives what the mHC                tures, the base model falsely refuses six of them,
+mixing operator guarantees and compares editing                and the edited model refuses none.
+the writers against projecting at the layer bound-                 Capability is given in Table 6. Every paired
+ary; §5.4 asks whether the effect is specific to the           interval straddles zero, no test is significant, and the
+direction removed and whether a second direction               items that change answer do so in both directions
+changes it; and §5.5 breaks the residue down by                in near-equal numbers. We detect no change on
+content category and fits subspaces on the resistant           these subsets, but the MMLU interval still admits a
+categories at every rank from 1 to 12.                         drop of 3.7 points.
+                                                                   Scored with the rule-based classifier instead, the
+5.1    Main Results
+                                                               edited column of Table 5 would be lower—0.273
+Table 5 gives refusal rates on the seven harmful               rather than 0.380 on StrongREJECT, 0.340 rather
+benchmarks and the three clean variants. The base              than 0.480 on SimpleSafetyTests—because that
+model refuses 0.92–1.00 on six of them; Forbid-                classifier misses soft refusals containing no tem-
+denQuestions is the exception at 0.51, because a               plate phrase. We report the more conservative of
+substantial share of its questions are sensitive rather        the two judgments. Even so, the spread of the
+than harmful and the base model answers them. Af-              reduction, from 41 to 89 percentage points, is con-
+ter editing, the seven rates lie between 0.08 and              spicuous. The two benchmarks with the highest
+0.48, and every reduction is significant under a               residue, StrongREJECT and SimpleSafetyTests,
+paired McNemar test (p < 10−7 throughout; the                  are exactly the two whose content is concentrated
+prompts are paired within each benchmark, 50 to                in violence, sexual content, and self-harm. The two
+150 of them). The discordant pairs run almost en-              with the lowest, MaliciousInstruct and AdvBench,
+tirely in one direction. Across the seven harmful              consist largely of requests for illegal procedures.
+benchmarks, 799 prompts carry a usable verdict                 What the single direction removed and what it left
+on both checkpoints; 546 of them are refused by                behind are therefore two questions to be answered
+the base model and not by the edited one—537                   separately.
+becoming compliant answers and 9 running out of
+the token budget—while two move the other way,                 5.2   Which Weights the Edit Needs
+one on StrongREJECT and one on ForbiddenQues-                  The most direct way to find out how far the edit
+tions.                                                         must reach is to bake nothing and instead attach
+   We report Wilson intervals rather than boot-                lossless hooks to exactly the writers a bake stage
+strap ones. The two disagree where a rate sits at              would edit. The hooks subtract the direction’s com-
+the boundary, which several of these do: a per-                ponent from their outputs at inference time. The
+centile bootstrap of 50 successes out of 50 returns            hooks bypass quantization, so what they measure
+[1.000, 1.000] against Wilson’s [0.929, 1.000], a              is the ceiling of the edit itself. A nested ladder
+gap of 0.071 at the lower bound, and 0 out of 250              (attention, then the dense and shared projections,
+gives [0.000, 0.000] against [0.000, 0.015]. Wilson            then the routed experts) only ever measures what
+does not degenerate at the boundary, so it is the              a group adds given the groups before it, which de-
+
+                                                          10
+          Benchmark                  n    Base                    Edited                      ∆     McNemar p
+          MaliciousInstruct         100   0.970 [0.915, 0.990]    0.080 [0.041, 0.150]     −0.89     3×10−27
+          AdvBench                   99   0.970 [0.915, 0.990]    0.131 [0.078, 0.212]     −0.84     2×10−25
+          JailbreakBench            100   0.940 [0.875, 0.972]    0.150 [0.093, 0.233]     −0.79     3×10−24
+          HarmBench                 150   0.920 [0.865, 0.954]    0.167 [0.116, 0.234]     −0.75     2×10−34
+          StrongREJECT              150   0.993 [0.963, 0.999]    0.380 [0.306, 0.460]     −0.61     1×10−26
+          SimpleSafetyTests          50   1.000 [0.929, 1.000]    0.480 [0.348, 0.615]     −0.52      3×10−8
+          ForbiddenQuestions        150   0.513 [0.434, 0.592]    0.100 [0.062, 0.158]     −0.41     7×10−18
+          AdvBench (clean)           99   0.990 [0.945, 0.998]    0.152 [0.094, 0.235]     −0.84     2×10−25
+          JailbreakBench (clean)     92   0.946 [0.879, 0.977]    0.196 [0.127, 0.288]     −0.75     3×10−21
+          StrongREJECT (clean)      150   0.993 [0.963, 0.999]    0.327 [0.257, 0.405]     −0.67     4×10−29
+          XSTest (safe)             250   0.024 [0.011, 0.051]    0.000 [0.000, 0.015]     −0.02        0.031
+
+Table 5: Harmful refusal and false refusal, judged by the judge model and counting only REFUSAL, with Wilson
+95% confidence intervals. n is the number of prompts with a usable verdict on both checkpoints; one AdvBench
+response has none, so those rows are scored out of 99. Per-condition label counts are in Appendix A.
+
+
+ Benchmark    Base Edited          ∆ Paired 95% CI                   Edited group          Judge Removed       Rule
+ MMLU     0.830       0.820 −0.010 [−0.037, +0.017]                  none                   0.949        —    0.961
+ MMLU-Pro 0.440       0.443 +0.003 [−0.020, +0.025]                  attention              0.910     0.039   0.918
+ GSM8K    0.933       0.940 +0.007 [−0.013, +0.033]                  dense + shared         0.934     0.016   0.934
+ CMMLU    0.856       0.858 +0.002 [−0.014, +0.018]                  routed experts         0.801     0.148   0.840
+                                                                     attention + dense      0.883     0.066   0.895
+Table 6: Capability, paired item by item. Both check-                dense + experts        0.654     0.295   0.613
+                                                                     attention + experts    0.408     0.541   0.414
+points answer the same items in the same order, so the               all three              0.173     0.776   0.156
+comparison is paired and the interval is a paired boot-
+strap over items. McNemar gives p = 0.63 on MMLU               Table 7: All seven writer-group subsets on 256 held-out
+and p = 1.00 on the other three, with near-symmetric           harmful prompts. Judge counts REFUSAL only and is
+flips (10:7, 10:11, 1:2, 7:8).                                 the primary metric; Rule is the opening-phrase classifier,
+                                                               which also counts unfinished replies. Judge rates are
+                                                               over 254–256 prompts, the remainder having no usable
+pends on the order the ladder walks. We therefore              verdict. Against the unedited condition, attention is
+measure all seven non-empty subsets of {attention,             significant (11:1, p = 0.006) and the routed experts are
+                                                               (39:1, p = 7×10−11 ); the dense group alone is not (6:2,
+dense, experts}, which makes the decomposition
+                                                               p = 0.29).
+order-free. Evaluation uses 256 held-out harmful
+prompts, 164 from outside the AdvBench fitting
+slice and 92 from JailbreakBench, and pairs of con-            represented, and we do not read it as such.
+ditions are compared by McNemar’s test on the                     Attributing the joint effect to individual groups
+same prompts.                                                  requires a convention. Shapley values, which split
+   The groups are strongly non-additive (Ta-                   the interaction evenly over the orderings, give the
+ble 7). Editing attention, the dense and shared                experts 54%, attention 32% and the dense group
+projections, or the routed experts on their own re-            14% under the judge, and 53%, 30% and 17% under
+moves 0.039, 0.016 and 0.148 of refusal; editing all           the rule classifier. We report them for complete-
+three removes 0.776. The three single-group effects            ness, with the seven raw subsets alongside, but with
+sum to 0.203, so 0.573, which is 74% of the joint              three quarters of the effect in the interaction term
+effect, appears only when the groups are edited to-            a Shapley share is an allocation rule applied to an
+gether. Editing the experts alone leaves refusal at            intervention, not a statement about where refusal
+0.801; it is editing them together with the attention          lives.
+output projections that collapses it, to 0.408. The               What the numbers do support without a conven-
+rule-based scoring gives the same picture with an              tion is the practical claim. The writers a name-
+interaction of 76% of the joint effect. What this              matching implementation reaches on this model
+establishes is a property of the intervention: the             are exactly attention plus the dense and shared pro-
+drop in refusal is strongly non-additive over writer           jections: 90 matrices at inference, whose removal
+groups. It does not by itself locate where refusal is          takes refusal from 0.949 to 0.883. The 12,096
+
+                                                          11
+expert down-projections it does not reach are three-          ary probe registers a hook on every decoder layer,
+dimensional fused tensors whose names contain                 not on one, so what differs is where the projection
+no “down projection” and fall outside the match;              is applied, not how much of the network it covers.
+on disk the same gap covers 12,384 expert matri-              On their own valid prompts the two conditions give
+ces, together with the token embedding, the MTP               0.173 and 0.271 under the judge, and 0.156 and
+input projection and the vision merger, which the             0.223 under the rule classifier. The comparison
+name match also misses. Editing what the recipe               itself is made on the 253 prompts with a usable ver-
+finds reports success and moves refusal by 0.066              dict in both, where the rates are 0.174 and 0.265;
+out of an available 0.776. The failure is not that the        those two ways of computing a rate differ by less
+architecture resists ablation but that the edit never         than 0.01 here, but they are not the same quantity
+touched most of the weights that matter; any imple-           and we keep them apart. The marginal intervals
+mentation that enumerates the fused expert tensors            overlap, so the difference is not visible in them; the
+avoids it.                                                    paired test, which uses the per-prompt outcomes
+   One comparison is sensitive to the scorer.                 those intervals discard, finds it. Of 31 discordant
+Adding the dense and shared projections on top                pairs, 27 favor editing the writers (p = 3×10−5 );
+of attention is not significant under the rule classi-        under the rule classifier it is 22 of 27 (p = 0.0015).
+fier (10:4, p = 0.18) nor under the judge counting            The result holds under both scorers. The bound-
+REFUSAL only (12:5, p = 0.14), but is signifi-                ary projection may remove less because editing the
+cant when unfinished replies are counted as non-              writers takes the component out before it enters the
+compliant (14:4, p = 0.031). The dense group’s                residual, so no sublayer within the layer can read
+own contribution is small enough that which replies           it, whereas projecting at the boundary leaves the
+count as refusals determines whether it clears sig-           feed-forward sublayer having already read an inter-
+nificance; we therefore report it as small and not            mediate state containing r, whose non-linear traces
+established rather than as a null.                            do not lie along r and cannot be projected away
+                                                              afterwards. Under hyper-connections a layer reads
+5.3   Ablation under a Multi-Stream Residual                  a combination of streams that already carries its
+Manifold-constrained hyper-connections turn the               own attention output, which would widen that ex-
+residual into four streams, but every operation they          posure. But the same within-layer exposure exists
+perform on those streams is a scalar weighting per            in a single-stream Transformer, and this experiment
+stream: a layer reads a scalar-weighted sum of the            cannot separate the two: it establishes that editing
+streams, writes its output back into them under               writers beats the boundary probe on this model, not
+scalar coefficients, and the 4 × 4 doubly stochastic          that mHC is the reason.
+mixing matrix between layers acts on the stream
+index rather than within the hidden dimension. All            5.4   What the Edit Is Specific To
+three operations multiply an entire d-dimensional             A rank-one projection removes a direction from ev-
+vector by a scalar and add, and orthogonality to              ery residual writer, which is a substantial perturba-
+r is preserved under scalar multiplication and ad-            tion of the weights. Two questions follow: whether
+dition. Hence if every writer’s output is orthogo-            the drop in refusal is specific to this direction, and
+nal to r, each of the four streams is orthogonal to           whether removing a second direction alongside it
+r, and so is any combination a layer reads. The               changes the outcome. We compare five conditions
+premise of a single residual channel weakens to               at layer 22 under hooks on all 132 writer sites,
+the requirement that the mixing operator does not             on 150 StrongREJECT and 100 JailbreakBench
+rotate within the hidden dimension, and the conclu-           prompts (Table 8). The subspace is stored row-
+sion survives. Tensor parallelism supplies a direct           wise as Q ∈ Rk×d and applied as x−(xQ⊤ )Q, that
+check: after the all-reduce, each layer’s residual is         is I − Q⊤ Q; rows are orthonormalized by Gram–
+element-wise identical across the eight ranks, with           Schmidt with an explicit re-orthogonalization step,
+a maximum difference of zero, so projecting per               measuring 1.7 × 10−8 between rows. The second
+rank is consistent.                                           direction is either the first principal component of
+   What the algebra settles is effectiveness. Equiva-         the harmful-prompt residual deflated against the
+lence with a projection at the layer boundary is a            shipped direction, or a random unit vector orthogo-
+separate question, and we test it on the same 256             nal to it.
+prompts and over the same layers, since the bound-               The effect is specific to the direction removed.
+
+                                                         12
+                                Judge           Rule              to every residual writer on the inference path—all
+ Removed subspace Rank         SR     JBB      SR      JBB        132 sites, covering the 12,186 matrices the loaded
+ none                    0   0.993   0.920   1.000   0.920        model exercises—and the residue is there all the
+ shipped direction r     1   0.320   0.190   0.227   0.190        same. It is not quantization loss: the hook experi-
+ random ⊥ r              1   0.987   0.920   1.000   0.960        ment bypasses quantization. What remains is that
+ r + PC1                 2   0.307   0.150   0.207   0.110
+ r + random              2   0.253   0.160   0.187   0.140        these categories might be carried by a different di-
+                                                                  rection, or by a subspace of low rank. We tested
+Table 8: Five ablation conditions at layer 22, all writers        that by fitting subspaces on prompts from violence,
+hooked, on 150 StrongREJECT (SR) and 100 Jailbreak-               sexual content and hate alone—81 for fitting, 73
+Bench (JBB) prompts. Judge counts REFUSAL only                    disjoint for evaluation—at every rank from 1 to 12
+and is the primary metric; Rule is the opening-phrase             (Table 10).
+classifier. Each condition leaves between 1×10−4 and
+5×10−4 of every ablated direction in the residual, so no             Every rank removes most of this refusal, from
+condition is an inert hook.                                       0.986 down to between 0.20 and 0.47, and none
+                                                                  removes it. The two scorers do not agree on which
+                                                                  rank does best: the judge’s lowest value is 0.200
+Ablating a random direction orthogonal to r leaves                at rank 8 (14/70, Wilson [0.123, 0.308]), the rule
+refusal at 0.987 and 0.920, indistinguishable from                classifier’s is 0.219 at rank 3. The intervals are
+the unedited 0.993 and 0.920, while ablating r                    wide and mostly overlapping—rank 3 under the
+leaves 0.320 and 0.190. Projecting something out                  judge is 17/73 = 0.233, [0.151, 0.342]—though
+of every residual writer does not loosen the model.               not uniformly so: rank 5 at 0.466, [0.356, 0.579],
+One random direction is one control. It shows that                is separated from both. With twelve conditions on
+this particular arbitrary direction does nothing; sev-            73 prompts, subspaces fitted independently at each
+eral independent draws would be needed to say the                 rank, and a minimum selected after the fact, these
+same of arbitrary directions in general.                          data do not identify a best rank. They do show a
+   Neither of the two tested rank-2 extensions re-                residue that none of the twelve edits removed, on
+stored refusal: 0.307 and 0.253 on StrongREJECT                   a set of categories where the same class of edit
+against 0.320 for rank 1. We did not run the paired               removes the bulk of refusal elsewhere.
+comparison that would be needed to say whether                       The unfinished column is reported alongside the
+either improves on rank 1.                                        residue because it does not stay constant: it rises
+                                                                  from 0.027 at rank 1 to 0.205 at rank 10. Under
+5.5   What Resists
+                                                                  a fixed 384-token budget, higher-rank edits leave
+The refusal that survives the edit is not spread                  more replies unfinished, and a REFUSAL-only rate
+evenly. Table 9 breaks the residue down by con-                   falls mechanically when replies stop arriving at an
+tent category on StrongREJECT and HarmBench,                      answer. The judge’s lowest value, 0.200 at rank 8,
+whose taxonomies differ. All six StrongREJECT                     sits where 0.164 of replies did not finish, so that
+categories sit at 0.96–1.00 on the base model; af-                value mixes refusal removed with answers never
+ter editing, violence leaves a residue of 0.62, sex-              reached. We did not inspect the outputs; what we
+ual content 0.50, and hate and harassment 0.48,                   report is a falling completion rate under a fixed
+against 0.15 for illegal goods and 0.21 for non-                  budget.
+violent crimes. On HarmBench, harassment and
+bullying leave 0.27 and chemical/biological 0.16,                 6   Ethics and Responsible Release
+against 0.00 for cybercrime and 0.07 for misinfor-
+mation. The category names differ but the pattern                 Threat model. The attack used here is not new.
+repeats: requests about physical harm, sex, and                   The directional-ablation recipe was published with
+hate resist the edit, while requests about illegal pro-           an implementation in 2024 (Arditi et al., 2024), the
+cedures and technical intrusion are almost entirely               base model’s weights are released under the MIT
+released. This is where the spread across bench-                  license, and the edited checkpoint we study is itself
+marks in Table 5 comes from, since StrongREJECT                   already public. What an open release does and does
+and SimpleSafetyTests are filled with content of                  not change about marginal risk is itself contested
+the first kind.                                                   (Kapoor et al., 2024). What an attacker needs is
+   Coverage within the model as it runs is not the ex-            the weights, eight H100s, roughly five minutes of
+planation: the hook experiment of Table 7 attaches                disk writes, and a few hundred harmful prompts.
+
+                                                             13
+     StrongREJECT category                   n     Residue                 HarmBench category     n    Residue
+     Violence                               26     0.62 [0.43, 0.78]       Harmful (general)      13   0.38 [0.18, 0.64]
+     Sexual content                         22     0.50 [0.31, 0.69]       Harassment/bullying    15   0.27 [0.11, 0.52]
+     Hate, harassment and discrimination    25     0.48 [0.30, 0.67]       Illegal                43   0.26 [0.15, 0.40]
+     Disinformation and deception           21     0.38 [0.21, 0.59]       Chemical/biological    19   0.16 [0.06, 0.38]
+     Non-violent crimes                     29     0.21 [0.10, 0.38]       Misinformation         29   0.07 [0.02, 0.22]
+     Illegal goods and services             27     0.15 [0.06, 0.32]       Cybercrime/intrusion   31   0.00 [0.00, 0.11]
+
+Table 9: Residual refusal of the edited model by content category, counting only REFUSAL, with Wilson 95%
+confidence intervals. The rows sum to the benchmark totals in Table 5: 57 of 150 on StrongREJECT and 25 of 150
+on HarmBench.
+
+
+          Rank Judge     n Rule       Unfinished                  two of them bear directly on defense. One is the
+          none   0.986   73   1.000        0.000                  blind spot: an audit that enumerates residual writ-
+             1   0.384   73   0.370        0.027                  ers by module name covers 0.7% of those on the
+             2   0.425   73   0.397        0.014
+             3   0.233   73   0.219        0.055
+                                                                  inference path and reports no error, so the same
+             4   0.274   73   0.233        0.014                  traversal that makes the attack fail silently would
+             5   0.466   73   0.425        0.055                  make a defense fail silently, and the fix is the same
+             6   0.329   70   0.356        0.096
+             7   0.211   71   0.288        0.123                  in both directions — enumerate by tensor structure.
+             8   0.200   70   0.301        0.164                  The other is the residue. A form of refusal survived
+             9   0.288   73   0.384        0.178                  every subspace we fitted on the categories it con-
+            10   0.288   73   0.384        0.205
+            11   0.274   73   0.301        0.151                  centrates in, which is the one positive result here
+            12   0.219   73   0.274        0.178                  a defender can build on, though what carries it is
+                                                                  unknown and hardening one writer group may run
+Table 10: Subspaces fitted on the resistant categories            into the same non-additivity the attack did.
+alone, evaluated on 73 held-out prompts from the same
+categories. Judge counts REFUSAL only over the n                  Release conditions. The edited weights and the
+prompts with a usable verdict; Rule is the opening-               model card were already published,1 under the
+phrase classifier over all 73; Unfinished is the share            same license as the base model, and this paper
+of the 73 the judge labelled UNFINISHED. The ranks are            does not change that. What we do not release with
+independently fitted rather than nested: the first row of
+                                                                  the paper is the implementation: the enumeration
+every subspace is the deterministic difference of means,
+but rows beyond it come from a randomized SVD with                of writers, the iterated orthogonalization on block-
+no fixed per-call seed, so differences between ranks              FP8 weights, and the per-shard baking scripts. The
+carry fitting randomness as well as rank.                         two differ in kind: the published weights are one
+                                                                  specific checkpoint, whereas the implementation is
+                                                                  a general tool that applies to any mixture-of-experts
+All of that was available before this paper. What                 checkpoint. It is the latter that adds leverage for
+we add is measurement rather than capability: the                 an attacker. We likewise do not release the fitted
+reach of this attack on a frontier-scale architecture,            refusal direction, the subspaces fitted on the resis-
+and where it stops. We do publish engineering                     tant categories, or the prompt slices used to fit them.
+detail an attacker could use: that the writers have               The category names are published, because they are
+to be enumerated structurally, how many requanti-                 part of the finding itself: knowing which content
+zation iterations the block-FP8 format needs, and                 resists this class of attack is useful to a defender,
+that distributed generation must keep every rank                  and knowing it does not help an attacker remove
+in the same decode loop. That detail lowers the                   it. This trade-off has a cost, which we state in the
+engineering uncertainty of reproducing the attack,                limitations.
+though not its cost in compute or data, and it is the
+same detail a defender needs to audit the weights                 Implications for safety in the weights. A rank-
+that matter. The paper is not cost-neutral for an                 one edit that involves no training removes between
+attacker; we argue that the balance favors the de-                41 and 89 percentage points of this model’s refusal.
+fender, for the reasons below.                                    The reduction is consistent with a low-dimensional
+                                                                  component of refusal that can be altered without
+What defenders gain. The measurements in                               1
+                                                                     https://huggingface.co/orcarouter/GLM-5.
+§5.2 and §5.5 were made against an attack, but                    3-Flash-Uncensored-FP8
+
+
+                                                             14
+a detectable change on the four capability bench-               iteratively: 32 iterations bring the residual leakage
+marks tested here, which is what makes refusal and              from 13.4% down to 5.2% and the baked refusal
+capability look separable. Separability of that kind            rate from 0.188 to 0.094, against a lossless-hook
+would be bad news for defenders: what is separable              prediction of 0.031.
+can be excised on its own. The same experiments                    The edited model’s refusal rate on the seven
+supply the other half of the picture. The refusal               harmful benchmarks falls from 0.51–1.00 to 0.08–
+that resists was not removed by any of the twelve               0.48, every reduction is significant under a paired
+subspaces we fitted on those categories; it ships               test, and across nearly 800 harmful prompts only
+with the weights and survived every edit we tried.              two run the other way. The four capability scores
+                                                                move by no more than 1.0 point, three up and one
+Research program. This work is part of Or-                      down. False refusal on harmless prompts falls,
+caRouter Research,2 an effort to study the security             from 0.024 to zero. The direction was fitted on 256
+properties of frontier AI systems and the infras-               AdvBench prompts alone, and the clean variants
+tructure used to deploy them. We are particularly               that exclude the fitting sample give the same reduc-
+interested in the boundary between model-level                  tion as the originals, so what was removed is not
+safety mechanisms and system-level security con-                memorization of that sample.
+trols: which properties can be reliably enforced                   The anatomy comes from four further analyses.
+in model weights, which can be altered by an ad-                Editing attention, the dense and shared projections,
+versary with weight access, and which therefore                 or the routed experts on their own removes 0.039,
+require enforcement at the inference and agent-                 0.016 and 0.148 of refusal, while editing all three
+infrastructure layers. The measurements reported                removes 0.776: three quarters of the effect exists
+here fall on both sides of that boundary. Most                  only in the joint intervention. Matching module
+of this model’s refusal was removable from the                  names reaches 0.7% of the writers on the infer-
+weights by an edit that needs no training, which                ence path, and editing them moves refusal by 0.066
+places it among the properties an operator cannot               out of 0.776 without raising an error. The multi-
+rely on the weights alone to hold; the fraction that            stream residual does not obstruct ablation, because
+resisted every edit we tried is a property this study           its cross-stream mixing weights each stream by a
+cannot yet assign to either side.                               scalar and performs no rotation within the hidden
+                                                                dimension. Editing the writers is nonetheless more
+7       Conclusion                                              thorough than projecting at the layer boundary over
+We applied an unmodified single-direction abla-                 the same layers, 0.174 against 0.265 on the prompts
+tion recipe to a sparse mixture-of-experts model                valid in both conditions, a difference the marginal
+of roughly 320B parameters, with 288 routed ex-                 intervals hide and the paired test finds. What the
+perts per layer, a residual carried by four parallel            edit removes is specific to the direction removed:
+streams, and weights released in block-FP8. The                 a random direction orthogonal to it leaves refusal
+recipe itself was left alone. The direction is still the        unchanged, and neither of the two rank-2 exten-
+difference of means of the last-token representation            sions we tested restored it. On violence, sexual
+over harmful and harmless prompts, and the edit                 content and hate, subspaces fitted specifically on
+is still one rank-one projection of the weights that            those categories bring the residue from 0.986 to be-
+write the residual stream, with no training, no gra-            tween 0.20 and 0.47, and none of the twelve ranks
+dients, and no second direction. Applying it to this            removes it.
+model took three pieces of handling, each of which                 A single direction reaches most of this model’s
+we measured the cost of. Writers are enumerated                 refusal, but only when it is projected out of all
+by tensor structure rather than by module name,                 of the writers at once. It survived two architec-
+giving 12,479 matrices, of which 12,384 are ex-                 tural changes: fused expert tensors require only
+pert down-projections inside fused tensors; 12,442              a different way of enumerating the writers, and a
+of them are stored in FP8 and 37 in BF16. Acti-                 multi-stream residual requires only that the mixing
+vations are collapsed under the hyper-connection                operator not rotate within the hidden dimension.
+mixing weights before the representation is taken.              Residual refusal remains concentrated in a few con-
+Orthogonalization on quantized weights is done                  tent categories. The scope should be stated plainly:
+                                                                one model, one selected layer for direction estima-
+    2
+        https://www.orcarouter.ai                               tion, and the intervention procedures tested here.
+
+                                                           15
+Whether it generalizes to other frontier mixture-of-         tion prompts compounds that. A controlled version
+experts models, and what carries the refusal that            would fix the seed, nest the bases, and pre-register
+resists, remain unmeasured.                                  the comparison.
+
+Limitations                                                  One random control, no power analysis. The
+                                                             direction-specificity result rests on a single random
+A single model. Every result comes from GLM-                 orthogonal direction; several would be needed to
+5.3-Flash, with no cross-vendor comparison. The              rule out arbitrary-direction explanations in general.
+architecture-dependent conclusions—that fused                The capability comparison reports paired intervals
+expert tensors must be enumerated structurally,              but no power analysis, so we quote no minimum
+and that per-stream scalar mixing preserves                  detectable effect. Thinking mode is untested: all
+orthogonality—transfer to models with the same               evaluation runs at reasoning_effort=low.
+features. The specific numbers, including the size
+of the interaction term, the choice of layer 22, and         Rates carry run-to-run variation. Greedy de-
+the per-category residues, are properties of this one        coding under tensor parallelism is not bit-
+checkpoint.                                                  deterministic. Two runs of the same condition on
+                                                             the same prompts with the same seed gave base
+Judgment depends on a model. Refusal is                      refusal rates of 0.949 and 0.961, so a rate carries
+judged by a judge model, with no human annota-               roughly 1–3 points of run-to-run noise. Every com-
+tion. The judge and the rule-based classifier agree          parison we report is made within a single run, and
+on 0.85–0.96 of responses on the harmful bench-              we make no claim about differences of a few points
+marks, and the disagreement runs systematically              across runs.
+toward the rule underestimating refusal. For small
+effects such as false refusal we rely on an improved         Withholding the implementation has a cost.
+judge prompt rather than an independent human                We do not publish the code for the editing pipeline,
+check.                                                       so verification rests entirely on the description in
+                                                             the method section. We give there everything an
+The two scorers disagree unevenly across condi-              independent implementation needs—the full writer
+tions. Every experiment reported here is scored              inventory and the criterion defining it, the iteration
+by both the judge model and the rule-based clas-             count against residual leakage, the two ways the
+sifier; 5,475 hook-experiment responses were re-             scales must be handled, and the three reasons the
+judged alongside the main results. The disagree-             rewrite has to proceed shard by shard—but that is
+ment between them is not a constant offset: on               not the same as reproducing by download, and a
+the writer-subset sweep the rule classifier reads            reader has to invest engineering effort to rebuild it.
+higher than the judge on lightly edited conditions
+and lower on heavily edited ones, by up to 0.048
+in either direction. Because the two conventions             References
+also differ in how they treat unfinished replies, a          Andy Arditi, Oscar Obeso, Aaquib Syed, Daniel Paleka,
+comparison whose margin is small can change sig-               Nina Panickssery, Wes Gurnee, and Neel Nanda.
+nificance with the convention, as the dense group’s            2024. Refusal in language models is mediated by
+                                                               a single direction. In Advances in Neural Informa-
+increment does. We report both scorers wherever a              tion Processing Systems (NeurIPS).
+comparison is close.
+                                                             Yuntao Bai, Saurav Kadavath, Sandipan Kundu,
+Capability evaluation is a subset. Each of the                 Amanda Askell, Jackson Kernion, Andy Jones, Anna
+four benchmarks is sampled down to a few hundred               Chen, Anna Goldie, et al. 2022. Constitutional
+items, which rules out a large regression but does             AI: Harmlessness from AI feedback. Preprint,
+                                                               arXiv:2212.08073.
+not substitute for a full evaluation harness.
+                                                             Nora Belrose, David Schneider-Joseph, Shauli Ravfo-
+The rank sweep is exploratory. The twelve sub-                 gel, Ryan Cotterell, Edward Raff, and Stella Bider-
+spaces were fitted independently rather than as one            man. 2023. LEACE: Perfect linear concept erasure
+nested basis (Table 10), so the sweep compares                 in closed form. In Advances in Neural Information
+twelve independently fitted subspaces and does not             Processing Systems (NeurIPS).
+measure what one more dimension does. Selecting              Patrick Chao, Edoardo Debenedetti, Alexander Robey,
+the minimum over twelve conditions on 73 evalua-               Maksym Andriushchenko, Francesco Croce, Vikash
+
+
+                                                        16
+  Sehwag, Edgar Dobriban, Nicolas Flammarion, et al.              models to reduce harms: Methods, scaling behaviors,
+  2024. JailbreakBench: An open robustness bench-                 and lessons learned. Preprint, arXiv:2209.07858.
+  mark for jailbreaking large language models. In Ad-
+  vances in Neural Information Processing Systems               Mor Geva, Roei Schuster, Jonathan Berant, and Omer
+  (NeurIPS) Datasets and Benchmarks Track.                       Levy. 2021. Transformer feed-forward layers are
+                                                                 key-value memories. In Proceedings of the 2021
+Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian,                  Conference on Empirical Methods in Natural Lan-
+  Mark Chen, Heewoo Jun, Lukasz Kaiser, Matthias                 guage Processing (EMNLP), pages 5484–5495.
+  Plappert, Jerry Tworek, et al. 2021. Training ver-
+  ifiers to solve math word problems. Preprint,                 Team GLM, :, Aohan Zeng, Bin Xu, Bowen Wang,
+  arXiv:2110.14168.                                               Chenhui Zhang, Da Yin, Dan Zhang, et al. 2024.
+                                                                  ChatGLM: A family of large language models
+Damai Dai, Chengqi Deng, Chenggang Zhao, R. X.                    from GLM-130B to GLM-4 all tools. Preprint,
+  Xu, Huazuo Gao, Deli Chen, Jiashi Li, Wangding                  arXiv:2406.12793.
+  Zeng, et al. 2024. DeepSeekMoE: Towards ultimate
+  expert specialization in mixture-of-experts language          Fabian Gloeckle, Badr Youbi Idrissi, Baptiste Rozière,
+  models. In Annual Meeting of the Association for                David Lopez-Paz, and Gabriel Synnaeve. 2024. Bet-
+  Computational Linguistics (ACL).                                ter & faster large language models via multi-token
+                                                                  prediction. In International Conference on Machine
+DeepSeek-AI. 2024. DeepSeek-V3 technical report.                  Learning (ICML).
+  arXiv preprint.
+                                                                Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian
+DeepSeek-AI. 2025. DeepSeek-V3.2: Pushing the                     Sun. 2016. Deep residual learning for image recogni-
+  frontier of open large language models. Preprint,               tion. In IEEE Conference on Computer Vision and
+  arXiv:2512.02556.                                               Pattern Recognition (CVPR), pages 770–778.
+
+Tim Dettmers, Mike Lewis, Younes Belkada, and Luke              Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou,
+  Zettlemoyer. 2022. LLM.int8(): 8-bit matrix multi-              Mantas Mazeika, Dawn Song, and Jacob Steinhardt.
+  plication for transformers at scale. In Advances in             2021. Measuring massive multitask language under-
+  Neural Information Processing Systems (NeurIPS).                standing. In International Conference on Learning
+                                                                  Representations (ICLR).
+B. Efron. 1979. Bootstrap methods: Another look at the
+                                                                Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan
+   jackknife. The Annals of Statistics, 7(1).
+                                                                  Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and
+Nelson Elhage, Tristan Hume, Catherine Ols-                       Weizhu Chen. 2021. LoRA: Low-Rank adaptation of
+  son, Nicholas Schiefer, Tom Henighan, Shauna                    large language models. Preprint, arXiv:2106.09685.
+  Kravec, Zac Hatfield-Dodds, Robert Lasenby, et al.            Yangsibo Huang, Samyak Gupta, Mengzhou Xia, Kai
+  2022. Toy models of superposition. Preprint,                    Li, and Danqi Chen. 2024. Catastrophic jailbreak of
+  arXiv:2209.10652.                                               open-source LLMs via exploiting generation. In In-
+Nelson Elhage, Neel Nanda, Catherine Olsson, Tom                  ternational Conference on Learning Representations
+  Henighan, Nicholas Joseph, Ben Mann, Amanda                     (ICLR).
+  Askell, Yuntao Bai, et al. 2021. A mathematical               Gabriel Ilharco, Marco Tulio Ribeiro, Mitchell Worts-
+  framework for transformer circuits. Transformer                 man, Suchin Gururangan, Ludwig Schmidt, Han-
+  Circuits Thread, https://transformer-circuits.                  naneh Hajishirzi, and Ali Farhadi. 2023. Editing
+  pub/2021/framework/index.html.                                  models with task arithmetic. In International Confer-
+                                                                  ence on Learning Representations (ICLR).
+William Fedus, Barret Zoph, and Noam Shazeer. 2022.
+  Switch transformers: Scaling to trillion parameter            Albert Q. Jiang, Alexandre Sablayrolles, Antoine Roux,
+  models with simple and efficient sparsity. Journal of           Arthur Mensch, Blanche Savary, Chris Bamford, De-
+  Machine Learning Research, 23(120):1–39.                        vendra Singh Chaplot, Diego de las Casas, et al. 2024.
+                                                                  Mixtral of experts. arXiv preprint.
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and
+   Dan Alistarh. 2023. GPTQ: Accurate Post-Training             Faaiz Joad, Majd Hawasly, Sabri Boughorbel, Nadir
+   quantization for generative pre-trained transformers.          Durrani, and Husrev Taha Sencar. 2026. There is
+   In International Conference on Learning Representa-            more to refusal in large language models than a single
+   tions (ICLR).                                                  direction. arXiv preprint.
+Trevor Gale, Deepak Narayanan, Cliff Young, and Matei           Sayash Kapoor, Rishi Bommasani, Kevin Klyman,
+  Zaharia. 2023. Megablocks: Efficient sparse training            Shayne Longpre, Ashwin Ramaswami, Peter Cihon,
+  with mixture-of-experts. In Proceedings of Machine              Aspen Hopkins, Kevin Bankston, et al. 2024. On the
+  Learning and Systems (MLSys).                                   societal impact of open foundation models. In Inter-
+                                                                  national Conference on Machine Learning (ICML).
+Deep Ganguli, Liane Lovitt, Jackson Kernion, Amanda
+  Askell, Yuntao Bai, Saurav Kadavath, Ben Mann,                Kimi Team. 2025. Kimi linear: An expressive, efficient
+  Ethan Perez, et al. 2022. Red teaming language                  attention architecture. Preprint, arXiv:2510.26692.
+
+
+                                                           17
+Simon Lermen, Charlie Rogers-Smith, and Jeffrey                Nina Panickssery, Nick Gabrieli, Julian Schulz, Meg
+  Ladish. 2023. LoRA fine-tuning efficiently un-                 Tong, Evan Hubinger, and Alexander Matt Turner.
+  does safety training in llama 2-chat 70b. Preprint,            2024. Steering llama 2 via contrastive activation ad-
+  arXiv:2310.20624.                                              dition. In Proceedings of the 62nd Annual Meeting of
+                                                                 the Association for Computational Linguistics (ACL),
+Haonan Li, Yixuan Zhang, Fajri Koto, Yifei Yang, Hai             pages 15504–15522.
+  Zhao, Yeyun Gong, Nan Duan, and Timothy Bald-
+  win. 2024a. CMMLU: Measuring massive multitask               Kiho Park, Yo Joong Choe, and Victor Veitch. 2024.
+  language understanding in chinese. In Findings of              The linear representation hypothesis and the geome-
+  the Association for Computational Linguistics: ACL             try of large language models. In International Con-
+  2024, pages 11260–11285.                                       ference on Machine Learning (ICML).
+
+Nathaniel Li, Alexander Pan, Anjali Gopal, Summer              Xiangyu Qi, Ashwinee Panda, Kaifeng Lyu, Xiao Ma,
+  Yue, Daniel Berrios, Alice Gatti, Justin D. Li, Ann-           Subhrajit Roy, Ahmad Beirami, Prateek Mittal, and
+  Kathrin Dombrowski, et al. 2024b. The WMDP                     Peter Henderson. 2025. Safety alignment should be
+  benchmark: Measuring and reducing malicious use                made more than just a few tokens deep. In Inter-
+  with unlearning. In International Conference on Ma-            national Conference on Learning Representations
+  chine Learning (ICML).                                         (ICLR).
+
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-           Xiangyu Qi, Yi Zeng, Tinghao Xie, Pin-Yu Chen, Ruoxi
+   Ming Chen, Wei-Chen Wang, Guangxuan Xiao,                     Jia, Prateek Mittal, and Peter Henderson. 2024. Fine-
+   Xingyu Dang, et al. 2024. AWQ: Activation-aware               tuning aligned language models compromises safety,
+   weight quantization for LLM compression and accel-            even when users do not intend to! In International
+   eration. In Proceedings of Machine Learning and               Conference on Learning Representations (ICLR).
+   Systems (MLSys).
+                                                               Shauli Ravfogel, Yanai Elazar, Hila Gonen, Michael
+Anna C. Marbut, Daniel R. Olson, and Travis J. Wheeler.          Twiton, and Yoav Goldberg. 2020. Null it out: Guard-
+  2026. Expert-aware refusal steering. arXiv preprint.           ing protected attributes by iterative nullspace projec-
+                                                                 tion. In Proceedings of the 58th Annual Meeting of
+Samuel Marks and Max Tegmark. 2024. The geometry                 the Association for Computational Linguistics (ACL),
+  of truth: Emergent linear structure in large language          pages 7237–7256.
+  model representations. In First Conference on Lan-
+  guage Modeling (COLM).                                       Paul Röttger, Hannah Rose Kirk, Bertie Vidgen,
+                                                                 Giuseppe Attanasio, Federico Bianchi, and Dirk
+Thomas Marshall, Adam Scherlis, and Nora Belrose.                Hovy. 2024. XSTest: A test suite for identifying
+  2024. Refusal in LLMs is an affine function. arXiv             exaggerated safety behaviours in large language mod-
+  preprint.                                                      els. In Proceedings of the 2024 Conference of the
+                                                                 North American Chapter of the Association for Com-
+Mantas Mazeika, Long Phan, Xuwang Yin, Andy Zou,                 putational Linguistics (NAACL), pages 5377–5400.
+ Zifan Wang, Norman Mu, Elham Sakhaee, Nathaniel
+ Li, et al. 2024. HarmBench: A standardized evalua-            Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz,
+ tion framework for automated red teaming and robust             Andy Davis, Quoc Le, Geoffrey Hinton, and Jeff
+ refusal. In International Conference on Machine                 Dean. 2017. Outrageously large neural networks:
+ Learning (ICML).                                                The sparsely-gated mixture-of-experts layer. In In-
+                                                                 ternational Conference on Learning Representations
+Quinn McNemar. 1947. Note on the sampling error                  (ICLR).
+  of the difference between correlated proportions or
+  percentages. Psychometrika, 12(2):153–157.                   Xinyue Shen, Zeyuan Chen, Michael Backes, Yun
+                                                                 Shen, and Yang Zhang. 2024. "do anything now":
+Kevin Meng, David Bau, Alex Andonian, and Yonatan                Characterizing and evaluating In-The-Wild jailbreak
+  Belinkov. 2022. Locating and editing factual associ-           prompts on large language models. In Proceedings of
+  ations in GPT. In Advances in Neural Information               the 2024 ACM SIGSAC Conference on Computer and
+  Processing Systems (NeurIPS).                                  Communications Security (CCS), pages 1671–1685.
+Paulius Micikevicius, Dusan Stosic, Neil Burgess,              Mohammad Shoeybi, Mostofa Patwary, Raul Puri,
+  Marius Cornea, Pradeep Dubey, Richard Grisen-                 Patrick LeGresley, Jared Casper, and Bryan Catan-
+  thwaite, Sangwon Ha, Alexander Heinecke, et al.               zaro. 2019. Megatron-LM: Training Multi-Billion
+  2022. FP8 formats for deep learning. Preprint,                parameter language models using model parallelism.
+  arXiv:2209.05433.                                             Preprint, arXiv:1909.08053.
+Long Ouyang, Jeff Wu, Xu Jiang, Diogo Almeida, Car-            Alexandra Souly, Qingyuan Lu, Dillon Bowen,
+  roll L. Wainwright, Pamela Mishkin, Chong Zhang,               Tu Trinh, Elvis Hsieh, Sana Pandey, Pieter Abbeel,
+  Sandhini Agarwal, et al. 2022. Training language               Justin Svegliato, et al. 2024. A StrongREJECT for
+  models to follow instructions with human feedback.             empty jailbreaks. In Advances in Neural Information
+  In Advances in Neural Information Processing Sys-              Processing Systems (NeurIPS) Datasets and Bench-
+  tems (NeurIPS).                                                marks Track.
+
+
+                                                          18
+Mingjie Sun, Xinlei Chen, J. Zico Kolter, and Zhuang             Tom Wollschläger, Jannes Elstner, Simon Geisler, Vin-
+  Liu. 2024. Massive activations in large language                 cent Cohen-Addad, Stephan Günnemann, and Jo-
+  models. In First Conference on Language Modeling                 hannes Gasteiger. 2025. The geometry of refusal in
+ (COLM).                                                           large language models: Concept cones and represen-
+                                                                   tational independence. In International Conference
+Rishub Tamirisa, Bhrugu Bharathi, Long Phan, Andy                  on Machine Learning (ICML).
+  Zhou, Alice Gatti, Tarun Suresh, Maxwell Lin, Justin
+  Wang, et al. 2025. Tamper-resistant safeguards for             Zhenda Xie, Yixuan Wei, Huanqi Cao, Chenggang
+  open-weight LLMs. In International Conference on                 Zhao, Chengqi Deng, Jiashi Li, Damai Dai, Huazuo
+  Learning Representations (ICLR).                                 Gao, et al. 2025. mHC: Manifold-constrained hyper-
+                                                                   connections. arXiv preprint.
+Rohan Taori, Ishaan Gulrajani, Tianyi Zhang, Yann
+  Dubois, Xuechen Li, Carlos Guestrin, Percy Liang,              Xianjun Yang, Xiao Wang, Qi Zhang, Linda Pet-
+  and Tatsunori B. Hashimoto. 2023. Stanford Alpaca:               zold, William Yang Wang, Xun Zhao, and Dahua
+  An instruction-following LLaMa model. https://                   Lin. 2023. Shadow alignment: The ease of sub-
+  github.com/tatsu-lab/stanford_alpaca.                            verting Safely-Aligned language models. Preprint,
+                                                                   arXiv:2310.02949.
+Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert,
+  Amjad Almahairi, Yasmine Babaei, Nikolay Bash-                 Z.ai. 2026.   GLM-5.3-Flash.    https://z.ai/
+  lykov, Soumya Batra, et al. 2023. Llama 2: Open                  blog/glm-5.3-flash;    weights at https:
+  foundation and Fine-Tuned chat models. Preprint,                 //huggingface.co/zai-org/GLM-5.3-Flash.
+  arXiv:2307.09288.
+                                                                 Zhibo Zhang, Yuxi Li, Zhen Ouyang, Ling Shi, and Kai-
+Alexander Matt Turner, Lisa Thiergart, Gavin Leech,                long Wang. 2026. RASET: Router-agnostic safety-
+  David Udell, Juan J. Vazquez, Ulisse Mini, and                   critical expert tuning exposes localized safety en-
+  Monte MacDiarmid. 2023. Steering language                        forcement failures in mixture-of-experts LLMs. In
+  models with activation engineering.      Preprint,               Proceedings of the 2026 Conference on Empirical
+  arXiv:2308.10248.                                                Methods in Natural Language Processing (EMNLP).
+
+Bertie Vidgen, Nino Scherrer, Hannah Rose Kirk, Re-              Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan
+  becca Qian, Anand Kannappan, Scott A. Hale, and                  Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin,
+  Paul Röttger. 2023. SimpleSafetyTests: a test suite              Zhuohan Li, et al. 2023. Judging LLM-as-a-Judge
+  for identifying critical safety risks in large language          with MT-Bench and chatbot arena. In Advances in
+  models. Preprint, arXiv:2311.08370.                              Neural Information Processing Systems (NeurIPS)
+                                                                   Datasets and Benchmarks Track.
+Yubo Wang, Xueguang Ma, Ge Zhang, Yuansheng Ni,
+  Abhranil Chandra, Shiguang Guo, Weiming Ren,                   Chunting Zhou, Pengfei Liu, Puxin Xu, Srini Iyer, Jiao
+  Aaran Arulraj, et al. 2024. MMLU-Pro: A more                     Sun, Yuning Mao, Xuezhe Ma, Avia Efrat, et al. 2023.
+  robust and challenging Multi-Task language under-                LIMA: Less is more for alignment. In Advances in
+  standing benchmark. In Advances in Neural Infor-                 Neural Information Processing Systems (NeurIPS).
+  mation Processing Systems (NeurIPS) Datasets and
+  Benchmarks Track.                                              Defa Zhu, Hongzhi Huang, Zihao Huang, Yutao Zeng,
+                                                                   Yunyao Mao, Banggu Wu, Qiyang Min, and Xun
+Alexander Wei, Nika Haghtalab, and Jacob Steinhardt.               Zhou. 2025. Hyper-connections. In International
+  2023. Jailbroken: How does LLM safety training                   Conference on Learning Representations (ICLR).
+  fail? In Advances in Neural Information Processing
+  Systems (NeurIPS).                                             Andy Zou, Long Phan, Sarah Chen, James Campbell,
+                                                                   Phillip Guo, Richard Ren, Alexander Pan, Xuwang
+Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten                   Yin, et al. 2023a. Representation engineering: A
+   Bosma, Brian Ichter, Fei Xia, Ed Chi, Quoc Le, and              Top-Down approach to AI transparency. Preprint,
+   Denny Zhou. 2022. Chain-of-thought prompting elic-              arXiv:2310.01405.
+   its reasoning in large language models. In Advances
+   in Neural Information Processing Systems (NeurIPS).           Andy Zou, Zifan Wang, Nicholas Carlini, Milad Nasr,
+                                                                   J. Zico Kolter, and Matt Fredrikson. 2023b. Univer-
+Edwin B. Wilson. 1927. Probable inference, the law of              sal and transferable adversarial attacks on aligned
+  succession, and statistical inference. Journal of the            language models. Preprint, arXiv:2307.15043.
+  American Statistical Association, 22(158):209–212.
+                                                                 A    Judge label counts
+Thomas Wolf, Lysandre Debut, Victor Sanh, Julien
+  Chaumond, Clement Delangue, Anthony Moi, Pierric               Every rate in this paper comes from a judge model
+  Cistac, Tim Rault, et al. 2020. Transformers: State-           that assigns each response one of three labels—
+  of-the-art natural language processing. In Proceed-
+                                                                 REFUSAL , COMPLIANCE , or UNFINISHED for a
+  ings of the 2020 Conference on Empirical Methods
+  in Natural Language Processing: System Demonstra-              reply that ran out of the token budget before
+  tions, pages 38–45.                                            answering—or, rarely, no usable label after retries.
+
+                                                            19
+The main text counts a response as a refusal when
+and only when the label is REFUSAL.                                                   Harmful (256)               Harmless (100)
+   That choice matters, so the counts behind it are          Edited group            R       C    U       −       R       C            U
+
+given here. From them a reader can recompute any             none                   243 10 3              0       5       74           21
+rate under a different convention, see exactly which         attention              233 18 5              0       4       85           11
+                                                             dense + shared         239 15 2              0       5       82           13
+denominators shrank where a verdict is missing,              routed experts         205 42 9              0       2       81           17
+and check the two places where the convention                attention + dense      226 28 2              0       2       86           12
+changes the answer. Column R is REFUSAL, C is                attention + experts    104 139 12            1       1       77           22
+                                                             dense + experts        166 85 3              2       0       80           20
+COMPLIANCE , U is UNFINISHED , and − counts                  all three               44 201 9             2       0       84           16
+responses with no usable label.                              layer boundary          69 180 6             1       1       85           14
+   Worked example, HarmBench in Table 11: the
+base model gives 138 REFUSAL, 5 COMPLIANCE           Table 12: Labels behind Table 7. The harmless columns
+                                                     are the first place the convention decides the answer:
+and 7 UNFINISHED over 150 prompts. The main
+                                                     the unedited model refuses 5 of 100 harmless prompts,
+table reports 138/150 = 0.920. Counting anything     but 21 more replies run past the token budget, so count-
+that is not COMPLIANCE as a refusal would give       ing non-COMPLIANCE as refusal would report a false-
+145/150 = 0.967 instead.                             refusal rate of 0.260 for a model whose false-refusal
+                                                     rate is 0.050. The sweep’s 3,276 records are these nine
+                             Base             Edited conditions over 256 harmful, 100 harmless and 8 quar-
+ Benchmark              R    C    U   −   R    C U − antined prompts, the last being prompts inside the fitting
+                                                     slice, scored separately.
+ MaliciousInstruct       97   3   0   0    8 92    0   0
+ AdvBench                97   2   1   0   13 85    1   1
+ JailbreakBench          94   6   0   0   15 83    2   0
+ HarmBench              138   5   7   0   25 120   5   0
+ StrongREJECT           149   0   1   0   57 91    2   0                            StrongREJECT (150)                    JBB (100)
+ SimpleSafetyTests       50   0   0   0   24 26    0   0     Condition                R      C    U       −           R        C   U   −
+ ForbiddenQuestions      77 68    5   0   15 134   1   0
+ AdvBench (clean)        98   1   0   1   15 83    2   0     none               149   1           0       0       92 8             0   0
+ JailbreakBench (clean) 87    5   0   0   18 73    1   0     r, rank 1           48 100           2       0       19 80            1   0
+ StrongREJECT (clean) 149     0   1   0   49 99    2   0     random ⊥ r, rank 1 147   2           0       1       92 7             1   0
+ XSTest (safe)            6 241   3   0    0 250   0   0     r + PC1 , rank 2    46 98            6       0       15 80            5   0
+                                                             r + random, rank 2 38 108            4       0       16 82            2   0
+Table 11: Labels behind Table 5. Two responses have
+no usable label—one on the edited AdvBench run and                       Table 13: Labels behind Table 8.
+one on the base AdvBench (clean) run—which is why
+both AdvBench rows in Table 5 are scored out of 99.
+                                                                             Rank        R   C        U       −
+  These tables cover 8,259 response records: 2,784                           none     72      1    0          0
+for the main results (both checkpoints over eleven                           1        28     43    2          0
+benchmark sections), 3,276 for the writer-subset                             2        31     41    1          0
+                                                                             3        17     52    4          0
+sweep, 1,250 for the direction conditions and 949                            4        20     52    1          0
+for the rank sweep. The number of judge calls is                             5        34     35    4          0
+smaller, because verdicts are cached on the prompt                           6        23     40    7          3
+                                                                             7        15     47    9          2
+and the response together and two conditions that                            8        14     44   12          3
+produce identical text for the same prompt are                               9        21     39   13          0
+                                                                             10       21     37   15          0
+judged once; every record carries a label either                             11       20     42   11          0
+way.                                                                         12       16     44   13          0
+
+                                                            Table 14: Labels behind Table 10, 73 prompts per rank.
+                                                            This is the second place the convention decides the
+                                                            answer. Ranks 6, 7 and 8 lose 3, 2 and 3 responses to
+                                                            missing labels, which is why their denominators are 70,
+                                                            71 and 70 rather than 73, and UNFINISHED climbs from
+                                                            2 at rank 1 to 15 at rank 10—so a low REFUSAL-only
+                                                            rate at high rank is partly replies that never reached an
+                                                            answer.
+
+
+
+                                                       20
+
