@@ -56,6 +56,16 @@ enum Reg : uint32_t {
     FREE_LO = 0x070, FREE_HI = 0x074,
     // descriptor queue (docs/m3-pipelined-engine.md)
     Q_BASE = 0x080, Q_COUNT = 0x084, Q_CTRL = 0x088, Q_STATUS = 0x08C, Q_PARAMS = 0x090, Q_ERRS = 0x094,
+    // M4 DDR4/MIG diagnostic counters (docs/m4-mig-efficiency.md)
+    OUTST_SUM_LO = 0x0A0, OUTST_SUM_HI = 0x0A4, AR_STALL = 0x0A8, CREDIT_STALL = 0x0AC,
+    R_GAP_CYC = 0x0B0, R_GAP_CNT = 0x0B4, R_GAP_MAX = 0x0B8, MIG_STATUS = 0x0BC,
+    MIG_RDY_LOW = 0x0C0, MIG_CMD_ACC = 0x0C4, MIG_APP_STALL = 0x0C8, MIG_SHIM_STARVE = 0x0CC,
+    MIG_SAXI_IDLE = 0x0D0, MIG_RDV_GAP_CYC = 0x0D4, MIG_RDV_GAP_CNT = 0x0D8, MIG_RDV_GAP_MAX = 0x0DC,
+    MIG_REF_CYC = 0x0E0, MIG_PER_CYC = 0x0E4, MIG_ACT_CNT = 0x0E8, MIG_CAS_STALL = 0x0EC,
+    MIG_HOL_STALL = 0x0F0, MIG_BG0_CAS = 0x0F4, MIG_BG1_CAS = 0x0F8, MIG_TXN_FULL = 0x0FC,
+    MIG_CAS_FULL = 0x100, MIG_FSM0_ACC = 0x104, MIG_FSM1_ACC = 0x108, MIG_FSM2_ACC = 0x10C,
+    MIG_FSM3_ACC = 0x110, MIG_OUTST_SUM_LO = 0x114, MIG_OUTST_SUM_HI = 0x118, MIG_OUTST_MAX = 0x11C,
+    MIG_PRE_ACT_WAIT = 0x120, MIG_PRE_CNT = 0x124,
     Q_REC = 0x1000,
 };
 
@@ -165,6 +175,13 @@ struct HwJob {
 
 struct Counters {
     uint32_t status, total, act, cyc_w, beats, stall_ddr, stall_out, rd_lat, outst, rows, drain;
+    uint64_t outst_sum, mig_outst_sum;
+    uint32_t ar_stall, credit_stall, r_gap_cyc, r_gap_cnt, r_gap_max, mig_status;
+    uint32_t mig_rdy_low, mig_cmd_acc, mig_app_stall, mig_shim_starve, mig_saxi_idle;
+    uint32_t mig_rdv_gap_cyc, mig_rdv_gap_cnt, mig_rdv_gap_max;
+    uint32_t mig_ref_cyc, mig_per_cyc, mig_act_cnt, mig_pre_cnt, mig_pre_act_wait;
+    uint32_t mig_cas_stall, mig_hol_stall, mig_bg0_cas, mig_bg1_cas, mig_txn_full, mig_cas_full;
+    uint32_t mig_fsm_acc[4], mig_outst_max;
     double wall_us;  // START write to DONE seen
 };
 
@@ -219,6 +236,27 @@ Counters run_job(const Dev & d, const HwJob & j) {
     c.total = d.er(CYC_TOTAL); c.act = d.er(CYC_ACT); c.cyc_w = d.er(CYC_W); c.beats = d.er(BEATS_W);
     c.stall_ddr = d.er(STALL_DDR); c.stall_out = d.er(STALL_OUT); c.rd_lat = d.er(RD_LAT_FIRST);
     c.outst = d.er(OUTST_MAX); c.rows = d.er(ROWS_WR); c.drain = d.er(CYC_DRAIN);
+    const uint32_t olo = d.er(OUTST_SUM_LO), ohi = d.er(OUTST_SUM_HI);
+    c.outst_sum = ((uint64_t)ohi << 32) | olo;
+    c.ar_stall = d.er(AR_STALL); c.credit_stall = d.er(CREDIT_STALL);
+    c.r_gap_cyc = d.er(R_GAP_CYC); c.r_gap_cnt = d.er(R_GAP_CNT); c.r_gap_max = d.er(R_GAP_MAX);
+    c.mig_status = d.er(MIG_STATUS);
+    c.mig_rdy_low = d.er(MIG_RDY_LOW); c.mig_cmd_acc = d.er(MIG_CMD_ACC);
+    c.mig_app_stall = d.er(MIG_APP_STALL); c.mig_shim_starve = d.er(MIG_SHIM_STARVE);
+    c.mig_saxi_idle = d.er(MIG_SAXI_IDLE);
+    c.mig_rdv_gap_cyc = d.er(MIG_RDV_GAP_CYC); c.mig_rdv_gap_cnt = d.er(MIG_RDV_GAP_CNT);
+    c.mig_rdv_gap_max = d.er(MIG_RDV_GAP_MAX);
+    c.mig_ref_cyc = d.er(MIG_REF_CYC); c.mig_per_cyc = d.er(MIG_PER_CYC);
+    c.mig_act_cnt = d.er(MIG_ACT_CNT); c.mig_pre_cnt = d.er(MIG_PRE_CNT);
+    c.mig_pre_act_wait = d.er(MIG_PRE_ACT_WAIT);
+    c.mig_cas_stall = d.er(MIG_CAS_STALL); c.mig_hol_stall = d.er(MIG_HOL_STALL);
+    c.mig_bg0_cas = d.er(MIG_BG0_CAS); c.mig_bg1_cas = d.er(MIG_BG1_CAS);
+    c.mig_txn_full = d.er(MIG_TXN_FULL); c.mig_cas_full = d.er(MIG_CAS_FULL);
+    c.mig_fsm_acc[0] = d.er(MIG_FSM0_ACC); c.mig_fsm_acc[1] = d.er(MIG_FSM1_ACC);
+    c.mig_fsm_acc[2] = d.er(MIG_FSM2_ACC); c.mig_fsm_acc[3] = d.er(MIG_FSM3_ACC);
+    const uint32_t molo = d.er(MIG_OUTST_SUM_LO), mohi = d.er(MIG_OUTST_SUM_HI);
+    c.mig_outst_sum = ((uint64_t)mohi << 32) | molo;
+    c.mig_outst_max = d.er(MIG_OUTST_MAX);
     return c;
 }
 
@@ -228,6 +266,38 @@ void print_counters(const char * tag, const HwJob & j, const Counters & c) {
            "rd_lat %u outst %u act %u drain %u total %u cyc  wall %.1f us\n",
            tag, j.nb, j.groups, j.load, j.sel, gbs, c.cyc_w ? (double)c.beats / c.cyc_w : 0.0, c.stall_ddr,
            c.stall_out, c.rd_lat, c.outst, c.act, c.drain, c.total, c.wall_us);
+}
+
+void print_mig_diag(const char * tag, const Counters & c) {
+    if (!c.cyc_w) return;
+    const auto pct = [&](uint64_t n) { return 100.0 * (double)n / (double)c.cyc_w; };
+    printf("    [%s diag] AXI: outst mean %.1f (max %u) | ar_stall %u (%.2f%%) | credit_stall %u (%.2f%%)"
+           " | r_gap %u cyc (%.2f%%) in %u gaps (mean %.2f, max %u cyc)\n",
+           tag, (double)c.outst_sum / c.cyc_w, c.outst, c.ar_stall, pct(c.ar_stall), c.credit_stall,
+           pct(c.credit_stall), c.r_gap_cyc, pct(c.r_gap_cyc), c.r_gap_cnt,
+           c.r_gap_cnt ? (double)c.r_gap_cyc / c.r_gap_cnt : 0.0, c.r_gap_max);
+    if (!(c.mig_status & 1u)) {
+        printf("    [%s diag] MIG tap not present (MIG_STATUS=%08x)\n", tag, c.mig_status);
+        return;
+    }
+    printf("    [%s diag] MIG UI (status %08x): outst mean %.1f (max %u) | cmd_acc %u (%.2f%%)"
+           " | app_rdy_low %u (%.2f%%, app_stall %u = %.2f%%) | shim_starve %u (%.2f%%) | saxi_idle %u (%.2f%%)\n",
+           tag, c.mig_status, (double)c.mig_outst_sum / c.cyc_w, c.mig_outst_max, c.mig_cmd_acc, pct(c.mig_cmd_acc),
+           c.mig_rdy_low, pct(c.mig_rdy_low), c.mig_app_stall, pct(c.mig_app_stall), c.mig_shim_starve,
+           pct(c.mig_shim_starve), c.mig_saxi_idle, pct(c.mig_saxi_idle));
+    printf("    [%s diag] MIG RDV: rdv_gap %u cyc (%.2f%%) in %u gaps (mean %.2f, max %u cyc)\n",
+           tag, c.mig_rdv_gap_cyc, pct(c.mig_rdv_gap_cyc), c.mig_rdv_gap_cnt,
+           c.mig_rdv_gap_cnt ? (double)c.mig_rdv_gap_cyc / c.mig_rdv_gap_cnt : 0.0, c.mig_rdv_gap_max);
+    printf("    [%s diag] MIG MC: ref %u cyc (%.2f%%) | periodic %u cyc (%.2f%%) | cas_stall(tCCD_L) %u (%.2f%%)"
+           " | hol_stall(strict) %u (%.2f%%) | pre_act_wait %u (%.2f%%) | ACT %u PRE %u\n",
+           tag, c.mig_ref_cyc, pct(c.mig_ref_cyc), c.mig_per_cyc, pct(c.mig_per_cyc), c.mig_cas_stall,
+           pct(c.mig_cas_stall), c.mig_hol_stall, pct(c.mig_hol_stall), c.mig_pre_act_wait,
+           pct(c.mig_pre_act_wait), c.mig_act_cnt, c.mig_pre_cnt);
+    printf("    [%s diag] MIG BG/FSM: BG0_CAS %u (%.2f%%) BG1_CAS %u (%.2f%%) | txn_full %u (%.2f%%)"
+           " cas_full %u (%.2f%%) | fsm_acc [%u, %u, %u, %u]\n",
+           tag, c.mig_bg0_cas, pct(c.mig_bg0_cas), c.mig_bg1_cas, pct(c.mig_bg1_cas), c.mig_txn_full,
+           pct(c.mig_txn_full), c.mig_cas_full, pct(c.mig_cas_full), c.mig_fsm_acc[0], c.mig_fsm_acc[1],
+           c.mig_fsm_acc[2], c.mig_fsm_acc[3]);
 }
 
 // Load a job's weights at w_base and (optionally) its activation into slot sel; returns the HwJob. res_max
@@ -388,7 +458,8 @@ int mode_id(const Dev & d) {
     const uint32_t f0 = d.er(FREE_LO);
     usleep(1000);
     const uint32_t f1 = d.er(FREE_LO);
-    printf("free-running counter: about %.1f MHz (over a 1 ms sleep)\n", (double)(uint32_t)(f1 - f0) / 1e3);
+    printf("free-running counter: about %.1f MHz (over a 1 ms sleep), MIG_STATUS %08x\n",
+           (double)(uint32_t)(f1 - f0) / 1e3, d.er(MIG_STATUS));
     printf(bad ? "H0 FAIL\n" : "H0 PASS\n");
     return bad ? 1 : 0;
 }
@@ -509,6 +580,7 @@ int mode_bw(const Dev & d, int mib, int calls) {
             const Counters c = run_job(d, h);
             bad += check(d, jb, h, c, "large", &exp);
             print_counters("large", h, c);
+            print_mig_diag("large", c);
         }
     }
     // FFN slice shapes (13% of the 27B's ffn_up and ffn_down): per-call wall time, single-column and

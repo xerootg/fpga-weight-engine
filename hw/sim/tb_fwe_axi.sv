@@ -45,6 +45,7 @@ module tb_fwe_axi #(
   logic [1:0]   m_axi_bresp = 0, m_axi_rresp = 0;
   logic         m_axi_bvalid = 0, m_axi_bready, m_axi_arvalid, m_axi_arready = 0;
   logic         m_axi_rlast = 0, m_axi_rvalid = 0, m_axi_rready;
+  logic [39:0]  mig_dbg = '0;
 
   fwe_axi_top #(.BURST(BURST)) dut (.*);
 
@@ -295,7 +296,17 @@ module tb_fwe_axi #(
       A_K = 13'h038, A_PARAMS2 = 13'h03C,
       A_CYC_TOTAL = 13'h040, A_CYC_ACT = 13'h044, A_CYC_W = 13'h048, A_BEATS_W = 13'h04C,
       A_STALL_DDR = 13'h050, A_STALL_OUT = 13'h054, A_RD_LAT = 13'h058, A_OUTST = 13'h05C, A_ROWS_WR = 13'h060,
-      A_CYC_DRAIN = 13'h064, A_FREE_LO = 13'h070, A_FREE_HI = 13'h074;
+      A_CYC_DRAIN = 13'h064, A_FREE_LO = 13'h070, A_FREE_HI = 13'h074,
+      A_OUTST_SUM_LO = 13'h0A0, A_OUTST_SUM_HI = 13'h0A4, A_AR_STALL = 13'h0A8, A_CREDIT_STALL = 13'h0AC,
+      A_R_GAP_CYC = 13'h0B0, A_R_GAP_CNT = 13'h0B4, A_R_GAP_MAX = 13'h0B8, A_MIG_STATUS = 13'h0BC,
+      A_MIG_RDY_LOW = 13'h0C0, A_MIG_CMD_ACC = 13'h0C4, A_MIG_APP_STALL = 13'h0C8, A_MIG_SHIM_STARVE = 13'h0CC,
+      A_MIG_SAXI_IDLE = 13'h0D0, A_MIG_RDV_GAP_CYC = 13'h0D4, A_MIG_RDV_GAP_CNT = 13'h0D8,
+      A_MIG_RDV_GAP_MAX = 13'h0DC, A_MIG_REF_CYC = 13'h0E0, A_MIG_PER_CYC = 13'h0E4, A_MIG_ACT_CNT = 13'h0E8,
+      A_MIG_CAS_STALL = 13'h0EC, A_MIG_HOL_STALL = 13'h0F0, A_MIG_BG0_CAS = 13'h0F4, A_MIG_BG1_CAS = 13'h0F8,
+      A_MIG_TXN_FULL = 13'h0FC, A_MIG_CAS_FULL = 13'h100, A_MIG_FSM0_ACC = 13'h104, A_MIG_FSM1_ACC = 13'h108,
+      A_MIG_FSM2_ACC = 13'h10C, A_MIG_FSM3_ACC = 13'h110, A_MIG_OUTST_SUM_LO = 13'h114,
+      A_MIG_OUTST_SUM_HI = 13'h118, A_MIG_OUTST_MAX = 13'h11C, A_MIG_PRE_ACT_WAIT = 13'h120,
+      A_MIG_PRE_CNT = 13'h124;
 
   // ---------------- jobs ----------------
   typedef struct {
@@ -1660,6 +1671,107 @@ module tb_fwe_axi #(
       axil_read(A_FREE_LO, lo2);
       axil_read(A_FREE_HI, hi2);
       if ({hi2, lo2} <= {hi, lo}) fail("FREE counter not increasing");
+    end
+
+    // M4 diagnostic counters: verify default (tap absent) and synthetic MIG tap stimulation during a real job.
+    begin
+      logic [31:0] mst, olo, ohi, rgc, rgn, rgm, rlow, cacc, ast, shs, sid;
+      logic [31:0] mrgc, mrgn, mrgm, refc, perc, actc, prec, paw, cstl, hstl, bg0, bg1, txf, csf;
+      logic [31:0] f0, f1, f2, f3, molo, mohi, momax, cycw;
+      bit drive_tap;
+      int tap_phase;
+      axil_read(A_MIG_STATUS, mst);
+      if (mst != 32'h0000_0000) fail($sformatf("MIG_STATUS without tap: %08x", mst));
+      drive_tap = 1;
+      tap_phase = 0;
+      fork
+        run_job(jobs[job_idx("edge")], 1, 0, "m4-tap");
+        begin
+          while (drive_tap) begin
+            @(negedge clk);
+            tap_phase++;
+            mig_dbg = '0;
+            mig_dbg[39:32] = 8'hA5;
+            mig_dbg[0]     = 1'b1;
+            mig_dbg[1]     = (tap_phase % 4 != 3);                  // app_en
+            mig_dbg[2]     = (tap_phase % 5 != 0);                  // app_rdy
+            mig_dbg[3]     = 1'b1;                                  // cmd is read
+            mig_dbg[4]     = mig_dbg[1] && mig_dbg[2];              // app_rd_accepted
+            mig_dbg[5]     = (tap_phase > 8) && (tap_phase % 2 == 0); // app_rdv (50% < 60% acc, so outst > 0)
+            mig_dbg[6]     = 1'b0;
+            mig_dbg[7]     = (tap_phase % 3 == 0);
+            mig_dbg[8 + (tap_phase & 3)] = mig_dbg[4];              // fsm 0..3 accept
+            mig_dbg[12]    = (tap_phase % 7 == 0);                  // txn_fifo_full
+            mig_dbg[13]    = (tap_phase % 11 == 0);                 // cas_fifo_full
+            mig_dbg[14]    = (tap_phase % 13 == 0);                 // refReq
+            mig_dbg[15]    = (tap_phase % 17 == 0);                 // periodic
+            mig_dbg[16]    = (tap_phase % 2 == 0);                  // rdCAS
+            mig_dbg[17]    = (tap_phase % 9 == 0);                  // cas_stall
+            mig_dbg[18]    = (tap_phase % 19 == 0);                 // winAct
+            mig_dbg[19]    = (tap_phase % 23 == 0);                 // preIss
+            mig_dbg[20]    = tap_phase[1];                          // BG0 vs BG1 on rdCAS
+            mig_dbg[21]    = (tap_phase % 6 == 0);                  // actReq
+            mig_dbg[23]    = (tap_phase % 8 == 0);                  // hol_stall
+          end
+        end
+      join_any
+      drive_tap = 0;
+      wait fork;
+      axil_read(A_MIG_STATUS, mst);
+      if (mst != 32'h0000_A501) fail($sformatf("MIG_STATUS with tap: %08x", mst));
+      mig_dbg = '0;
+      repeat (4) @(posedge clk);
+      axil_read(A_CYC_W, cycw);
+      axil_read(A_OUTST_SUM_LO, olo);
+      axil_read(A_OUTST_SUM_HI, ohi);
+      axil_read(A_R_GAP_CYC, rgc);
+      axil_read(A_R_GAP_CNT, rgn);
+      axil_read(A_R_GAP_MAX, rgm);
+      axil_read(A_MIG_RDY_LOW, rlow);
+      axil_read(A_MIG_CMD_ACC, cacc);
+      axil_read(A_MIG_APP_STALL, ast);
+      axil_read(A_MIG_SHIM_STARVE, shs);
+      axil_read(A_MIG_SAXI_IDLE, sid);
+      axil_read(A_MIG_RDV_GAP_CYC, mrgc);
+      axil_read(A_MIG_RDV_GAP_CNT, mrgn);
+      axil_read(A_MIG_RDV_GAP_MAX, mrgm);
+      axil_read(A_MIG_REF_CYC, refc);
+      axil_read(A_MIG_PER_CYC, perc);
+      axil_read(A_MIG_ACT_CNT, actc);
+      axil_read(A_MIG_PRE_CNT, prec);
+      axil_read(A_MIG_PRE_ACT_WAIT, paw);
+      axil_read(A_MIG_CAS_STALL, cstl);
+      axil_read(A_MIG_HOL_STALL, hstl);
+      axil_read(A_MIG_BG0_CAS, bg0);
+      axil_read(A_MIG_BG1_CAS, bg1);
+      axil_read(A_MIG_TXN_FULL, txf);
+      axil_read(A_MIG_CAS_FULL, csf);
+      axil_read(A_MIG_FSM0_ACC, f0);
+      axil_read(A_MIG_FSM1_ACC, f1);
+      axil_read(A_MIG_FSM2_ACC, f2);
+      axil_read(A_MIG_FSM3_ACC, f3);
+      axil_read(A_MIG_OUTST_SUM_LO, molo);
+      axil_read(A_MIG_OUTST_SUM_HI, mohi);
+      axil_read(A_MIG_OUTST_MAX, momax);
+      if ({ohi, olo} == 64'd0) fail("OUTST_SUM zero");
+      if (rgap > 0 && (rgc == 0 || rgn == 0 || rgm == 0))
+        fail($sformatf("R_GAP counters zero under rgap=%0d: cyc=%0d cnt=%0d max=%0d", rgap, rgc, rgn, rgm));
+      if (rlow == 0 || cacc == 0 || ast == 0 || shs == 0 || sid == 0)
+        fail($sformatf("MIG UI counters zero: rlow=%0d acc=%0d ast=%0d shs=%0d sid=%0d", rlow, cacc, ast, shs, sid));
+      if (rlow + cacc + shs + sid != cycw)
+        fail($sformatf("MIG UI cycle partition %0d != CYC_W %0d", rlow + cacc + shs + sid, cycw));
+      if (mrgc == 0 || mrgn == 0 || mrgm == 0)
+        fail($sformatf("MIG RDV gap counters zero: cyc=%0d cnt=%0d max=%0d", mrgc, mrgn, mrgm));
+      if (refc == 0 || perc == 0 || actc == 0 || prec == 0 || paw == 0 || cstl == 0 || hstl == 0)
+        fail("MIG MC stall/event counters zero");
+      if (bg0 == 0 || bg1 == 0 || txf == 0 || csf == 0)
+        fail("MIG BG/FIFO counters zero");
+      if (f0 + f1 + f2 + f3 != cacc)
+        fail($sformatf("MIG FSM accept sum %0d != CMD_ACC %0d", f0 + f1 + f2 + f3, cacc));
+      if ({mohi, molo} == 64'd0 || momax == 0)
+        fail("MIG_OUTST counters zero");
+      $display("  m4-tap counters ok: cyc_w=%0d outst_mean=%.1f mig_rdy_low=%0d cmd_acc=%0d bg0=%0d bg1=%0d",
+               cycw, real'({ohi, olo}) / real'(cycw), rlow, cacc, bg0, bg1);
     end
 
     $display("SUMMARY jobs=%0d rows=%0d mismatches=%0d errors=%0d ar=%0d r=%0d aw=%0d w=%0d b=%0d partial_strb=%0d",

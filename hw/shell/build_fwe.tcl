@@ -50,7 +50,22 @@ if {$migfix eq "on"} {
 puts "BUILDNOTE MIG Ordering=[get_property CONFIG.C0.DDR4_Ordering [get_bd_cells ddr4_0]] migfix=$migfix"
 
 # Second master port on the DDR SmartConnect; sixth AXI-Lite slave on a third clock (ui_clk).
+# Make ddr4_0/c0_ddr4_ui_clk (333.25 MHz) axi_smc's primary clock (aclk = swbd_aclk) so its
+# 256-bit internal switchboard runs synchronously with fwe_0 (S01_AXI) and ddr4_0 (M00_AXI) at
+# 10.66 GB/s with zero async CDCs on the engine-to-DDR4 path, instead of crossing
+# 333.25 -> 250 -> 333.25 MHz through a 250 MHz (8.00 GB/s) switchboard. Only S00_AXI (xdma_0,
+# 250 MHz) crosses aclk1 <-> aclk. Reset axi_smc whenever either PCIe/XDMA or DDR4 resets.
 set_property CONFIG.NUM_SI 2 [get_bd_cells axi_smc]
+disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins axi_smc/aclk]]    [get_bd_pins axi_smc/aclk]
+disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins axi_smc/aclk1]]   [get_bd_pins axi_smc/aclk1]
+disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins axi_smc/aresetn]] [get_bd_pins axi_smc/aresetn]
+create_bd_cell -type inline_hdl -vlnv xilinx.com:inline_hdl:ilvector_logic:1.0 axi_smc_rst_and
+set_property -dict [list CONFIG.C_OPERATION {and} CONFIG.C_SIZE {1}] [get_bd_cells axi_smc_rst_and]
+connect_bd_net [get_bd_pins xdma_0/axi_aresetn]                 [get_bd_pins axi_smc_rst_and/Op1]
+connect_bd_net [get_bd_pins rst_ddr4_0_333M/peripheral_aresetn] [get_bd_pins axi_smc_rst_and/Op2]
+connect_bd_net [get_bd_pins axi_smc_rst_and/Res]                [get_bd_pins axi_smc/aresetn]
+connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk]              [get_bd_pins axi_smc/aclk]
+connect_bd_net [get_bd_pins xdma_0/axi_aclk]                    [get_bd_pins axi_smc/aclk1]
 set_property -dict [list CONFIG.NUM_MI 6 CONFIG.NUM_CLKS 3] [get_bd_cells axi_smc_1]
 
 create_bd_cell -type module -reference fwe_axi_wrap fwe_0
@@ -58,6 +73,7 @@ set_property CONFIG.BURST $burst [get_bd_cells fwe_0]
 puts "BUILDNOTE fwe_0 BURST=[get_property CONFIG.BURST [get_bd_cells fwe_0]]"
 connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk] [get_bd_pins fwe_0/clk] [get_bd_pins axi_smc_1/aclk2]
 connect_bd_net [get_bd_pins rst_ddr4_0_333M/peripheral_aresetn] [get_bd_pins fwe_0/aresetn]
+connect_bd_net [get_bd_pins ddr4_0/dbg_bus] [get_bd_pins fwe_0/mig_dbg]
 connect_bd_intf_net [get_bd_intf_pins fwe_0/m_axi] [get_bd_intf_pins axi_smc/S01_AXI]
 connect_bd_intf_net [get_bd_intf_pins axi_smc_1/M05_AXI] [get_bd_intf_pins fwe_0/s_axil]
 
@@ -82,36 +98,67 @@ foreach p {NUM_READ_OUTSTANDING NUM_WRITE_OUTSTANDING MAX_BURST_LENGTH FREQ_HZ C
 save_bd_design
 puts "BUILDNOTE VALIDATE_OK"
 
-# MIG AXI shim: deepen the read transaction FIFO (P_DEPTH 30 -> 62) and the read data FIFO (32 -> 64) so up to
-# 61 reads can be in flight between the shim and the controller. Generate the block design's output products
-# first, then patch the generated file; the IP cache is off so no cached netlist of the stock shim is reused.
-if {$migfix eq "on"} {
-  config_ip_cache -disable_cache
-  generate_target all [get_files XCKU5P_SINGLE_QSFP_dma_ddr4.bd]
-  set gen [glob -nocomplain [get_property DIRECTORY [current_project]]/*.gen/sources_1/bd/*/ip/*_ddr4_0_0/rtl/axi/ddr4_v2_2_axi_r_channel.sv]
-  if {[llength $gen] != 1} { error "MIG r_channel source not found exactly once: $gen" }
-  set f [open [lindex $gen 0] r]
+proc patch_exact {path edits label} {
+  set f [open $path r]
   set txt [read $f]
   close $f
-  set edits {
+  foreach {from to} $edits {
+    set i [string first $from $txt]
+    if {$i < 0 || [string first $from $txt [expr {$i + 1}]] >= 0} {
+      error "$label: '$from' not found exactly once in $path: generated IP changed, stop"
+    }
+    set txt [string replace $txt $i [expr {$i + [string length $from] - 1}] $to]
+  }
+  set f [open $path w]
+  puts -nonewline $f $txt
+  close $f
+  puts "BUILDNOTE $label patched: $path"
+}
+
+# Generate BD output products with IP cache off so generated MIG RTL edits reach OOC synthesis.
+config_ip_cache -disable_cache
+generate_target all [get_files XCKU5P_SINGLE_QSFP_dma_ddr4.bd]
+set pdir [get_property DIRECTORY [current_project]]
+
+# Export registered UI + MC diagnostic pulses on ddr4_0/dbg_bus[39:0] (same c0_div_clk domain as fwe_0).
+set mig_mc   [glob -nocomplain $pdir/*.gen/sources_1/bd/*/ip/*_ddr4_0_0/rtl/controller/ddr4_v2_2_mc.sv]
+set mig_mem  [glob -nocomplain $pdir/*.gen/sources_1/bd/*/ip/*_ddr4_0_0/rtl/ip_top/*_ddr4_0_0_ddr4_mem_intfc.sv]
+set mig_top  [glob -nocomplain $pdir/*.gen/sources_1/bd/*/ip/*_ddr4_0_0/rtl/ip_top/*_ddr4_0_0_ddr4.sv]
+if {[llength $mig_mc] != 1 || [llength $mig_mem] != 1 || [llength $mig_top] != 1} {
+  error "MIG tap sources not found uniquely: mc=$mig_mc mem=$mig_mem top=$mig_top"
+}
+patch_exact [lindex $mig_mc 0] {
+  "assign dbg_out = {24'b0, calDone, dbg_refSt\[3:0\], dbg_sre_sm_ps\[2:0\]};"
+  "reg \[23:0\] fwe_mc_dbg_r;\nalways @(posedge clk) fwe_mc_dbg_r <= {cas_fifo_full\[3:0\], txn_fifo_full\[3:0\], (|rdReq) & ~winRead, |preReq, |actReq, win_group_cas\[0\], preIss, winAct, winRead & ~tranSentC, rdCAS, per_cas_block_req | (|per_rd_req_vec), refReq, |cas_fifo_full, |txn_fifo_full, grAccept\[3:0\] & {4{useAdr}}};\nassign dbg_out = {8'b0, fwe_mc_dbg_r};"
+} "MIG mc tap"
+patch_exact [lindex $mig_mem 0] {
+  "assign dbg_out           = dbg_out_phy | dbg_out_mc;"
+  "assign dbg_out           = dbg_out_mc;"
+} "MIG mem_intfc tap"
+patch_exact [lindex $mig_top 0] {
+  "assign c0_ddr4_ui_clk = c0_div_clk;"
+  "assign c0_ddr4_ui_clk = c0_div_clk;\n  wire \[31:0\] fwe_dbg_mc;"
+  ".dbg_out               (),"
+  ".dbg_out               (fwe_dbg_mc),"
+  ".dbg_bus               (dbg_bus),"
+  ".dbg_bus               (),"
+  "    assign c0_ddr4_fi_xor_wrdata      = {DQ_WIDTH{1'b0}};"
+  "    assign c0_ddr4_fi_xor_wrdata      = {DQ_WIDTH{1'b0}};\n    reg \[39:0\] fwe_mig_dbg_r;\n    always @(posedge c0_div_clk) fwe_mig_dbg_r <= {8'hA5, fwe_dbg_mc\[23:0\], c0_ddr4_s_axi_arready, c0_ddr4_s_axi_arvalid, c0_ddr4_app_rd_data_valid, c0_ddr4_app_en & c0_ddr4_app_rdy & (c0_ddr4_app_cmd == 3'b001), c0_ddr4_app_cmd == 3'b001, c0_ddr4_app_rdy, c0_ddr4_app_en, 1'b1};\n    assign dbg_bus = {472'd0, fwe_mig_dbg_r};"
+} "MIG top tap"
+
+# MIG AXI shim: deepen the read transaction FIFO (P_DEPTH 30 -> 62) and the read data FIFO (32 -> 64) so up to
+# 61 reads can be in flight between the shim and the controller.
+if {$migfix eq "on"} {
+  set gen [glob -nocomplain $pdir/*.gen/sources_1/bd/*/ip/*_ddr4_0_0/rtl/axi/ddr4_v2_2_axi_r_channel.sv]
+  if {[llength $gen] != 1} { error "MIG r_channel source not found exactly once: $gen" }
+  # The data FIFO edit sizes the 4:1 case (C_MC_BURST_LEN 1, what UltraScale DDR4 uses). A 2:1 MIG would need
+  # 128 entries for 62 commands in flight; this board never builds one.
+  patch_exact [lindex $gen 0] {
     "localparam P_DEPTH = 30;" "localparam P_DEPTH = 62;"
     "localparam P_AWIDTH = 5;" "localparam P_AWIDTH = 6;"
     "localparam P_D_DEPTH  = (C_MC_BURST_LEN == 2)? 64 : 32;" "localparam P_D_DEPTH  = (C_MC_BURST_LEN == 2)? 64 : 64;"
     "localparam P_D_AWIDTH = (C_MC_BURST_LEN == 2)? 6: 5;" "localparam P_D_AWIDTH = (C_MC_BURST_LEN == 2)? 6: 6;"
-  }
-  # The data FIFO edit sizes the 4:1 case (C_MC_BURST_LEN 1, what UltraScale DDR4 uses). A 2:1 MIG would need
-  # 128 entries for 62 commands in flight; this board never builds one.
-  foreach {from to} $edits {
-    set i [string first $from $txt]
-    if {$i < 0 || [string first $from $txt [expr {$i + 1}]] >= 0} {
-      error "MIG r_channel patch: '$from' not found exactly once: generated IP changed, stop"
-    }
-    set txt [string replace $txt $i [expr {$i + [string length $from] - 1}] $to]
-  }
-  set f [open [lindex $gen 0] w]
-  puts -nonewline $f $txt
-  close $f
-  puts "BUILDNOTE MIG r_channel patched: [lindex $gen 0]"
+  } "MIG r_channel"
 }
 
 if {$mode eq "validate"} {
@@ -128,25 +175,33 @@ if {[get_property PROGRESS [get_runs impl_1]] ne "100%" || ![string match "*writ
   puts "BUILDNOTE IMPL_FAIL"
   error "implementation did not complete: $status"
 }
-# Did synthesis see the patched shim? The MIG's synthesis log names the r_channel source it read (its warnings
-# cite the file), and that file must still hold the patch (a regenerate during launch would have reverted it).
-if {$migfix eq "on"} {
-  set f [open [lindex $gen 0] r]
+# Verify synthesis read every patched MIG file and did not regenerate over them.
+proc check_patch_kept {path needle vds_list label} {
+  set f [open $path r]
   set txt [read $f]
   close $f
-  set kept [expr {[string first "localparam P_DEPTH = 62;" $txt] >= 0}]
+  set kept [expr {[string first $needle $txt] >= 0}]
   set read_by ""
-  foreach lg [glob -nocomplain [get_property DIRECTORY [current_project]]/*.runs/*ddr4_0_0_synth_1/*.vds] {
-    set fh [open $lg r]
-    set vds [read $fh]
-    close $fh
-    if {[string first [lindex $gen 0] $vds] >= 0} { set read_by [file tail $lg] }
+  foreach {vname vtxt} $vds_list {
+    if {[string first $path $vtxt] >= 0} { set read_by $vname }
   }
-  puts "BUILDNOTE MIG r_channel after synthesis: patch kept=$kept, read by [expr {$read_by eq "" ? "(not found)" : $read_by}]"
+  puts "BUILDNOTE $label after synthesis: patch kept=$kept, read by [expr {$read_by eq "" ? "(not found)" : $read_by}]"
   if {!$kept || $read_by eq ""} {
     puts "BUILDNOTE MIGFIX_LOST"
-    error "migfix=on but the patched MIG r_channel did not reach synthesis: this bitstream has the stock shim"
+    error "$label patch did not reach synthesis ($path)"
   }
+}
+set vds_list {}
+foreach lg [glob -nocomplain $pdir/*.runs/*ddr4_0_0_synth_1/*.vds] {
+  set fh [open $lg r]
+  lappend vds_list [file tail $lg] [read $fh]
+  close $fh
+}
+check_patch_kept [lindex $mig_mc 0]  "fwe_mc_dbg_r"  $vds_list "MIG mc tap"
+check_patch_kept [lindex $mig_mem 0] "= dbg_out_mc;" $vds_list "MIG mem_intfc tap"
+check_patch_kept [lindex $mig_top 0] "fwe_mig_dbg_r" $vds_list "MIG top tap"
+if {$migfix eq "on"} {
+  check_patch_kept [lindex $gen 0] "localparam P_DEPTH = 62;" $vds_list "MIG r_channel"
 }
 open_run impl_1
 report_timing_summary -file timing.rpt
