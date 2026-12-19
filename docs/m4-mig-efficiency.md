@@ -46,7 +46,10 @@ against `*_ddr4_0_0.vds` alongside the M3 `r_channel` patch):
 
 All signals are registered on `c0_div_clk` (`c0_ddr4_ui_clk`, 333.25 MHz) inside `ddr4_0` and registered twice
 more inside `fwe_axi_top.sv` before counter accumulation during `w_cyc_on` (the weight-streaming window of a job
-or batch, cleared on `START` / `Q_CTRL.START` / `CLEAR`).
+or batch, cleared on `START` / `Q_CTRL.START` / `CLEAR`). In `hw/shell/build_fwe.tcl`, the read-only `dbg_bus`
+tap patches apply regardless of `migfix=on|off` so `migfix=off` and `migfix=on` bitstreams expose identical BAR0
+counters, and `validate` mode runs `generate_target all` and applies `patch_exact` before returning so generated
+MIG RTL and patch anchors are verified prior to launching synthesis.
 
 ### BAR0 diagnostic register map (`0x0A0..0x124`, engine bank BAR0 + `0x6000`)
 
@@ -54,7 +57,7 @@ or batch, cleared on `START` / `Q_CTRL.START` / `CLEAR`).
 |---|---|---|
 | `0x0A0..0x0A4` | `OUTST_SUM_LO/HI` | 64-bit sum of `m_axi` outstanding read beats per cycle (`OUTST_SUM / CYC_WEIGHT` = mean outstanding beats) |
 | `0x0A8` | `AR_STALL` | Cycles with `m_axi_arvalid && !m_axi_arready` |
-| `0x0AC` | `CREDIT_STALL` | Cycles where `fwe_axi_rd` has a burst ready but waits on the 512-beat read FIFO credit window |
+| `0x0AC` | `CREDIT_STALL` | Cycles where `fwe_axi_rd` has a burst length ready (`active && len_ok && !arvalid`) but waits on either the 512-beat read FIFO credit window (`used + len_q > DEPTH`) or the 32-entry burst-length queue (`lq_full`) |
 | `0x0B0..0x0B8` | `R_GAP_CYC/CNT/MAX` | Total cycles, gap count, and max single gap with `!m_axi_rvalid` between the first and last weight beat |
 | `0x0BC` | `MIG_STATUS` | `[0]` tap present, `[15:8]` signature `0xA5` (`0x0000A501` on board) |
 | `0x0C0` | `MIG_RDY_LOW` | Cycles with `!app_rdy` |

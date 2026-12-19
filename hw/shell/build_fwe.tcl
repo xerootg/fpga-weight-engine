@@ -5,15 +5,18 @@
 # Usage, from an empty build directory:
 #   vivado -mode batch -nojournal -source <repo>/hw/shell/build_fwe.tcl \
 #          -tclargs <fpga_sio checkout> <repo> [jobs] [full|validate] [burst] [migfix]
-# validate: create the project, edit and validate the block design, print the address map, stop (no synthesis).
+# validate: create the project, edit and validate the block design, print the address map, generate BD output
+#           products (`generate_target all`), verify the exact-match MIG RTL patches (`patch_exact`), and stop
+#           before synthesis.
 # full:     the same, then synthesis, implementation and bitstream. The default 1 job stays under a 27 GB cap;
 #           with 2 the DDR4 and XDMA IP syntheses can run together (up to 7 processes each) and exceed it.
 # burst:    the engine's read burst in beats (fwe_axi_wrap BURST, 1..128), default 64.
 # migfix:   on (default) or off. On lifts the MIG's read-outstanding caps (docs/m3-pipelined-engine.md):
 #           ordering Strict (the UI read buffer no longer caps reads at 32) and a 62-entry read transaction
 #           FIFO in the MIG's AXI shim (generated with 30, which caps reads in flight at 29 beats and the
-#           stream at 29 / loop latency = 0.72 beats per cycle). The shim file is patched after generation;
-#           the patch checks the exact generated text and stops the build if it changed.
+#           stream at 29 / loop latency = 0.72 beats per cycle). The read-only `dbg_bus` diagnostic tap patches
+#           always apply (both `on` and `off`) so BAR0 MIG counters are comparable across modes. All generated
+#           files are patched with `patch_exact`, which stops the build if the generated IP text changed.
 set sio  [file normalize [lindex $argv 0]]
 set repo [file normalize [lindex $argv 1]]
 set jobs [expr {[llength $argv] > 2 ? [lindex $argv 2] : 1}]
