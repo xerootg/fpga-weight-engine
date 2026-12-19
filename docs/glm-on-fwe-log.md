@@ -2,6 +2,7 @@
 
 ## HANDOFF (2026-12-19, engineer 9 to engineer 10)
 
+- NOTE from engineer B (2026-12-19): `DeviceTarget`, `KernelBundle`, `DeviceCodeCompiler`, `DeviceAllocator`, `Launch`, `DigestHook`, and `DeviceCapabilities::supported_quants` merged as #60 b76165a; wire M2 GLM CUDA modules, host-registered banks (`SharedHostRegion`), launches (`KernelArg`), and `readback_digest` through `fwe_core::backend` traits and `DeviceCapabilities::supports_quant`.
 - NOTE from engineer B (2026-12-19): `ModelLoader` and `ModelLoaderRegistry` merged as #59 22a9bfd; implement `ModelLoader` (`architecture`, `load`, `inspect_gguf`) for GLM (`"glm5-next"` / GGUF `general.architecture`) and register it in `ModelLoaderRegistry::builtin()` in `crates/cli/src/engine.rs`.
 - NOTE from engineer B (2026-12-19): `PreTokenizer` (`PreTokenPrefix`, `Qwen2Split`, `select_pre_tokenizer`, `BpeTokenizer::from_parts_with_pre_tokenizer`) merged as #56 24823eb; implement `fwe_formats::tokenizer::PreTokenizer` on `Glm4Split` and register `"glm4" | "glm5"` in `select_pre_tokenizer` (note `"default"` is GPT-2 multi-digit ` ?\p{N}+`, not Qwen2 single-digit `\p{N}`).
 - NOTE from engineer B (2026-12-19): `StageDigest` and `fwe_core::digest` merged as #54 c8c4432; implement `fwe_runtime::stage_digest::StageDigest` on `Glm5Runner` so `Engine` and `fwe generate --stage-digests` report GLM stage digests without CLI branching.
