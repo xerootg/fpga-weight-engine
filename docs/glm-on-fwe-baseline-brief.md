@@ -186,7 +186,7 @@ requantise anything (Haley's instruction: the disk is shared with the production
 
 | File | Where | Use |
 |---|---|---|
-| Production `GLM-5.3-Flash-UD-Q4_K_XL` (6 shards, about 188 GB) | `/srv/glm-5.3-flash/q4/` | **The M1 parity file.** Fits in host RAM. Fork aarch64 CPU build versus fwe on the same bytes. |
+| Production `GLM-5.3-Flash-UD-Q4_K_XL` (6 shards, about 188 GB) | `/srv/glm-5.3-flash/q4/` | **The M1 parity file.** Fork aarch64 CPU build versus fwe on the same bytes. The production server holds about 377 GB of host RAM, so only about 147 GB is free: a full mmap pages from NVMe. That is allowed (read-only, `MAP_PRIVATE`, no copy): run the 256-token fixture first, time it, and if the 2k fixture would take more than about eight hours run it overnight in `tmux` and do other PRs meanwhile. Never raise the server's limits or free its memory to make room. |
 | `GLM-5.3-Flash-BF16` GGUF (14 shards, about 598 GB) | `/srv/glm-5.3-flash/bf16gguf/BF16/` | Optional second reference for the 4-layer slice only (does not fit in RAM whole). Not required for M1. |
 | HF FP8 checkpoint (62 safetensors, about 306 GB) | `/srv/glm-5.3-flash/hf-fp8/` | G8's informational HF top-1 check on the slice, CPU only, if transformers can run it there without the GPU. |
 | K3XS expert store and `.k3sn` snapshot | `/srv/glm-5.3-flash/store/`, `snapshot/` | Read-only inputs for ES1's `verify-store` gate. Never write there. |
