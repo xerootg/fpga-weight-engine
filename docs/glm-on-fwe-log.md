@@ -1,5 +1,15 @@
 # GLM-5.3-Flash on fwe-engine: run log
 
+## HANDOFF (2026-12-18, engineer context exhausted)
+
+- Merged: #35 G1 eef02ef2, #36 B1 2b806811. No PR in flight.
+- Next PR: **B2 NVRTC hardening** (branch from fresh `origin/main`; old worktrees `~/repos/fwe-glm-wt`, `~/repos/fwe-b1-wt` are on merged branches, reuse after `git switch -c <new> origin/main`).
+  Scope: `crates/backend-cuda/src/raii.rs` `compile_cu_to_ptx` (~line 627) takes `(major,minor)` and builds `--gpu-architecture=compute_XY`; returns static error strings, drops the NVRTC log.
+  Do: `NvrtcOptions { arch, fast_math }`, clamp arch to what the loaded NVRTC supports, include `nvrtcGetProgramLog` text in the error, and `fwe verify-nvrtc --arch 86,90,121` that compiles every `.cu` (`kernels/qwen35_gemv.cu`, `kernels/qwen35_state.cu`, sources via `include_str!` in lib.rs:40 / state.rs:21) with no device.
+  Gate: that command passes in CI on both arches with CUDA 13.0.1, no GPU.
+- Then M0: B3, SV01, SV02 (Copilot), ES1, ES2. Then M1 G2..G9 (G2 adds IQ2_XS + x86 vs NEON ISA check).
+- GH200: footprint ~0.9 GB; targets pruned. Gate script `/home/ubuntu/fwe-runs/fwe-gates.sh`.
+
 One line per PR (merge SHA, digest), one line per failed gate (first difference). Newest last.
 Brief: `glm-on-fwe-baseline-brief.md`. Worktrees: `~/repos/fwe-glm-wt` (G track), `~/repos/fwe-b1-wt` (B/SV/ES).
 GH200 dirs: `/home/ubuntu/repos/llama-fork` (fork 028082ef8, `build-cpu`, flags in `tools/glm5-ref/build_fork.sh`),
@@ -9,3 +19,4 @@ GH200 dirs: `/home/ubuntu/repos/llama-fork` (fork 028082ef8, `build-cpu`, flags 
 - 2026-12-18 G1 MERGED #35 eef02ef2. Final golds (after review: ssm_a without exp, provenance block): tiny GGUF fork-fnv 8841dc2242464e0b; chains 9ebbe2b8817ffba5 / 39236aead4269ad4 / bdbee3156f2b893b; fork 028082ef8 aarch64; ties 0 (router 15330, indexer 2860, argmax 0). Two subagent rounds. ~2.5 h.
 - 2026-12-18 B1 opened #36 (aarch64 CI leg green, bundle alignment 64 KiB, x86-only import fix). Review round 2 in progress.
 - Note: GH200 had 147 GB RAM available on 2026-12-18 (production holds ~377 GB); the 188 GB Q4 mmap for G8 will page. Raise before G8.
+- 2026-12-18 B1 MERGED #36 2b806811. aarch64 + x86_64 CI legs green; local aarch64 five gates PASS on GH200. Two subagent rounds (round 2 approve; nits left: model_bundle.rs:4,6 doc lines >100 chars, no pack-and-read padding test). ~0.75 h.
