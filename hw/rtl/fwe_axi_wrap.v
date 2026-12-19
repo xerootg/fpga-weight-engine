@@ -109,7 +109,9 @@ module fwe_axi_wrap #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi RVALID" *)
     input  wire m_axi_rvalid,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi RREADY" *)
-    output wire m_axi_rready
+    output wire m_axi_rready,
+    // MIG diagnostic tap (connected to ddr4_0/dbg_bus in build_fwe.tcl; low 40 bits carry registered UI/MC taps)
+    input  wire [511:0] mig_dbg
 );
 
   // Two reset stages: the second register drives every synchronous reset in the engine; max_fanout lets
@@ -170,7 +172,8 @@ module fwe_axi_wrap #(
     .m_axi_rresp(m_axi_rresp),
     .m_axi_rlast(m_axi_rlast),
     .m_axi_rvalid(m_axi_rvalid),
-    .m_axi_rready(m_axi_rready)
+    .m_axi_rready(m_axi_rready),
+    .mig_dbg(mig_dbg[39:0])
   );
 
 endmodule

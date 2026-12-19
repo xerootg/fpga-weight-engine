@@ -91,7 +91,9 @@ module fwe_axi_top #(
     input  logic [1:0]   m_axi_rresp,
     input  logic         m_axi_rlast,
     input  logic         m_axi_rvalid,
-    output logic         m_axi_rready
+    output logic         m_axi_rready,
+    // optional MIG UI/MC diagnostic tap from ddr4_0/dbg_bus[39:0] (same ui_clk domain)
+    input  logic [39:0]  mig_dbg
 );
 
   localparam int R      = 4;
@@ -173,7 +175,8 @@ module fwe_axi_top #(
   end
 
   // ---------------- read path ----------------
-  logic        rd_cmd_valid, rd_cmd_ready, rd_ar_fire, rd_ar_first, rd_accept, rd_err_stray, rd_err_rlast;
+  logic        rd_cmd_valid, rd_cmd_ready, rd_ar_fire, rd_ar_first, rd_credit_stall;
+  logic        rd_accept, rd_err_stray, rd_err_rlast;
   logic [31:0] rd_cmd_addr, rd_cmd_beats;
   logic [15:0] rd_inflight;
   logic        f_dvalid, f_pop, f_overflow;
@@ -187,7 +190,8 @@ module fwe_axi_top #(
     .cmd_valid(rd_cmd_valid), .cmd_addr(rd_cmd_addr), .cmd_beats(rd_cmd_beats), .cmd_ready(rd_cmd_ready),
     .araddr(m_axi_araddr), .arlen(m_axi_arlen), .arvalid(m_axi_arvalid), .arready(m_axi_arready),
     .rbeat(m_axi_rvalid), .rlast(m_axi_rlast), .accept(rd_accept), .err_stray(rd_err_stray),
-    .err_rlast(rd_err_rlast), .pop(f_pop), .ar_fire(rd_ar_fire), .ar_first(rd_ar_first), .inflight(rd_inflight));
+    .err_rlast(rd_err_rlast), .pop(f_pop), .ar_fire(rd_ar_fire), .ar_first(rd_ar_first),
+    .credit_stall(rd_credit_stall), .inflight(rd_inflight));
 
   // The R beat is pushed one cycle after it arrives, together with its response and the reader's RLAST check
   // (err_rlast is registered on the same beat), so every beat carries its own error flags to the stage that
@@ -372,6 +376,22 @@ module fwe_axi_top #(
   logic [63:0] c_free;
   logic        w_rx_seen, w_cyc_on, lat_on, w_all_fed;
   logic [31:0] rx_cnt;
+
+  // M4 DDR4/MIG diagnostic counters (accumulated over the weight-stream window w_cyc_on)
+  logic [39:0] mig_dbg_q;
+  wire         mig_tap_ok = (mig_dbg_q[39:32] == 8'hA5) && mig_dbg_q[0];
+  logic [63:0] c_outst_sum, c_mig_outst_sum;
+  logic [31:0] c_ar_stall, c_credit_stall;
+  logic [31:0] c_r_gap_cyc, c_r_gap_cnt, c_r_gap_max, r_gap_run;
+  logic        r_prev_valid;
+  logic [15:0] mig_rd_outst, c_mig_outst_max;
+  logic [31:0] c_mig_rdy_low, c_mig_cmd_acc, c_mig_app_stall, c_mig_shim_starve, c_mig_saxi_idle;
+  logic [31:0] c_mig_rdv_gap_cyc, c_mig_rdv_gap_cnt, c_mig_rdv_gap_max, mig_rdv_gap_run;
+  logic        mig_rdv_seen, mig_rdv_prev;
+  logic [31:0] c_mig_ref_cyc, c_mig_per_cyc, c_mig_act_cnt, c_mig_pre_cnt, c_mig_pre_act_wait;
+  logic [31:0] c_mig_cas_stall, c_mig_hol_stall, c_mig_bg0_cas, c_mig_bg1_cas;
+  logic [31:0] c_mig_txn_full, c_mig_cas_full;
+  logic [31:0] c_mig_fsm_acc [4];
 
   wire batch_start = !busy && (ctrl_start || ctrl_qstart);
   // Q_BASE/Q_COUNT checks at Q_CTRL.START (the region must be beat aligned and inside the 2 GiB window)
@@ -846,6 +866,7 @@ module fwe_axi_top #(
 
   // ---------------- counters (per batch) ----------------
   always_ff @(posedge clk) begin
+    mig_dbg_q <= rst ? 40'd0 : mig_dbg;
     if (rst) begin
       c_free <= '0;
     end else begin
@@ -855,7 +876,22 @@ module fwe_axi_top #(
       c_total <= '0; c_act <= '0; c_w <= '0; c_beats <= '0; c_stall_ddr <= '0; c_stall_out <= '0;
       c_lat <= '0; c_drain <= '0; c_outst <= '0;
       w_rx_seen <= 1'b0; w_cyc_on <= 1'b0; lat_on <= 1'b0; rx_cnt <= '0; w_all_fed <= 1'b0;
+      c_outst_sum <= '0; c_mig_outst_sum <= '0;
+      c_ar_stall <= '0; c_credit_stall <= '0;
+      c_r_gap_cyc <= '0; c_r_gap_cnt <= '0; c_r_gap_max <= '0; r_gap_run <= '0; r_prev_valid <= 1'b0;
+      mig_rd_outst <= '0; c_mig_outst_max <= '0;
+      c_mig_rdy_low <= '0; c_mig_cmd_acc <= '0; c_mig_app_stall <= '0;
+      c_mig_shim_starve <= '0; c_mig_saxi_idle <= '0;
+      c_mig_rdv_gap_cyc <= '0; c_mig_rdv_gap_cnt <= '0; c_mig_rdv_gap_max <= '0; mig_rdv_gap_run <= '0;
+      mig_rdv_seen <= 1'b0; mig_rdv_prev <= 1'b0;
+      c_mig_ref_cyc <= '0; c_mig_per_cyc <= '0; c_mig_act_cnt <= '0; c_mig_pre_cnt <= '0;
+      c_mig_pre_act_wait <= '0; c_mig_cas_stall <= '0; c_mig_hol_stall <= '0;
+      c_mig_bg0_cas <= '0; c_mig_bg1_cas <= '0;
+      c_mig_txn_full <= '0; c_mig_cas_full <= '0;
+      for (int g = 0; g < 4; g++) c_mig_fsm_acc[g] <= '0;
     end else if (busy) begin
+      logic w_cyc_end;
+      w_cyc_end = w_fire && w_last && cj.last;
       c_total <= c_total + 1;
       if (cst == C_ACT || cst == C_ACT_END) c_act <= c_act + 1;
       if (f_push_q) rx_cnt <= rx_cnt + 1;
@@ -868,11 +904,66 @@ module fwe_axi_top #(
         if (f_push_q && rx_cnt == lat_target) lat_on <= 1'b0;
         else c_lat <= c_lat + 1;
       end
-      if (w_cyc_on) c_w <= c_w + 1;
+      if (mig_tap_ok) begin
+        logic [15:0] mig_outst_nxt;
+        mig_outst_nxt = mig_rd_outst;
+        if (mig_dbg_q[4] && !mig_dbg_q[5]) mig_outst_nxt = mig_rd_outst + 16'd1;
+        else if (!mig_dbg_q[4] && mig_dbg_q[5] && mig_rd_outst != 16'd0) mig_outst_nxt = mig_rd_outst - 16'd1;
+        mig_rd_outst <= mig_outst_nxt;
+        if (mig_outst_nxt > c_mig_outst_max) c_mig_outst_max <= mig_outst_nxt;
+      end
+      if (w_cyc_on) begin
+        c_w <= c_w + 1;
+        c_outst_sum <= c_outst_sum + 64'(rd_inflight);
+        if (m_axi_arvalid && !m_axi_arready) c_ar_stall <= c_ar_stall + 1;
+        if (rd_credit_stall) c_credit_stall <= c_credit_stall + 1;
+        if (rd_accept) begin
+          r_prev_valid <= 1'b1;
+          r_gap_run <= '0;
+        end else if (w_rx_seen && rd_inflight != 16'd0 && !w_cyc_end) begin
+          c_r_gap_cyc <= c_r_gap_cyc + 1;
+          if (r_prev_valid) c_r_gap_cnt <= c_r_gap_cnt + 1;
+          r_prev_valid <= 1'b0;
+          r_gap_run <= r_gap_run + 1;
+          if (r_gap_run + 32'd1 > c_r_gap_max) c_r_gap_max <= r_gap_run + 32'd1;
+        end
+        if (mig_tap_ok) begin
+          c_mig_outst_sum <= c_mig_outst_sum + 64'(mig_rd_outst);
+          if (!mig_dbg_q[2]) c_mig_rdy_low <= c_mig_rdy_low + 1;
+          if (mig_dbg_q[1] && mig_dbg_q[2]) c_mig_cmd_acc <= c_mig_cmd_acc + 1;
+          if (mig_dbg_q[1] && !mig_dbg_q[2]) c_mig_app_stall <= c_mig_app_stall + 1;
+          if (!mig_dbg_q[1] && mig_dbg_q[2] && !mig_dbg_q[7]) c_mig_shim_starve <= c_mig_shim_starve + 1;
+          if (!mig_dbg_q[1] && mig_dbg_q[2] && mig_dbg_q[7] && !mig_dbg_q[6]) c_mig_saxi_idle <= c_mig_saxi_idle + 1;
+          if (mig_dbg_q[5]) begin
+            mig_rdv_seen <= 1'b1;
+            mig_rdv_prev <= 1'b1;
+            mig_rdv_gap_run <= '0;
+          end else if (mig_rdv_seen && mig_rd_outst != 16'd0 && !w_cyc_end) begin
+            c_mig_rdv_gap_cyc <= c_mig_rdv_gap_cyc + 1;
+            if (mig_rdv_prev) c_mig_rdv_gap_cnt <= c_mig_rdv_gap_cnt + 1;
+            mig_rdv_prev <= 1'b0;
+            mig_rdv_gap_run <= mig_rdv_gap_run + 1;
+            if (mig_rdv_gap_run + 32'd1 > c_mig_rdv_gap_max) c_mig_rdv_gap_max <= mig_rdv_gap_run + 32'd1;
+          end
+          if (mig_dbg_q[14]) c_mig_ref_cyc <= c_mig_ref_cyc + 1;
+          if (mig_dbg_q[15]) c_mig_per_cyc <= c_mig_per_cyc + 1;
+          if (mig_dbg_q[18]) c_mig_act_cnt <= c_mig_act_cnt + 1;
+          if (mig_dbg_q[19]) c_mig_pre_cnt <= c_mig_pre_cnt + 1;
+          if (mig_dbg_q[21] || mig_dbg_q[22]) c_mig_pre_act_wait <= c_mig_pre_act_wait + 1;
+          if (mig_dbg_q[17]) c_mig_cas_stall <= c_mig_cas_stall + 1;
+          if (mig_dbg_q[23]) c_mig_hol_stall <= c_mig_hol_stall + 1;
+          if (mig_dbg_q[16] && !mig_dbg_q[20]) c_mig_bg0_cas <= c_mig_bg0_cas + 1;
+          if (mig_dbg_q[16] && mig_dbg_q[20])  c_mig_bg1_cas <= c_mig_bg1_cas + 1;
+          if (mig_dbg_q[12]) c_mig_txn_full <= c_mig_txn_full + 1;
+          if (mig_dbg_q[13]) c_mig_cas_full <= c_mig_cas_full + 1;
+          for (int g = 0; g < 4; g++)
+            if (mig_dbg_q[8 + g]) c_mig_fsm_acc[g] <= c_mig_fsm_acc[g] + 1;
+        end
+      end
       if (w_fire) begin
         c_beats <= c_beats + 1;
         w_rx_seen <= 1'b1;
-        if (w_last && cj.last) begin
+        if (w_cyc_end) begin
           w_cyc_on <= 1'b0;
           w_all_fed <= 1'b1;
         end
@@ -892,7 +983,7 @@ module fwe_axi_top #(
   logic [31:0] w_data;
   logic        rd_pend;
   logic [10:0] ar_word;
-  logic [31:0] free_hi_latch;
+  logic [31:0] free_hi_latch, outst_hi_latch, mig_outst_hi_latch;
 
   // Ready only out of reset: the AXI-Lite SmartConnect is in another reset domain (XDMA), so a request that
   // arrives while this block is held in reset must wait, not be accepted and lost.
@@ -919,7 +1010,7 @@ module fwe_axi_top #(
       r_w_base <= '0; r_w_len <= '0; r_nb <= '0; r_groups <= '0; r_act_sel <= 1'b0; r_act_base <= '0;
       r_act_nb <= '0; r_res_base <= '0; r_job_seq <= '0; r_scratch <= '0; r_k <= KW'(1);
       r_q_base <= '0; r_q_count <= '0;
-      free_hi_latch <= '0;
+      free_hi_latch <= '0; outst_hi_latch <= '0; mig_outst_hi_latch <= '0;
     end else begin
       ctrl_start <= 1'b0;
       ctrl_clear <= 1'b0;
@@ -1020,6 +1111,47 @@ module fwe_axi_top #(
             11'h024: s_axil_rdata <= {8'd0, DESC_VERSION, 16'(QDEPTH)};
             // Q_ERRS: OR of the records' error bits, in the STATUS positions [7:2]; [7] stray during the batch
             11'h025: s_axil_rdata <= {24'd0, q_errs, 2'b00};
+            // M4 DDR4/MIG diagnostic counters (0x0A0..0x124)
+            11'h028: begin
+              s_axil_rdata   <= c_outst_sum[31:0];
+              outst_hi_latch <= c_outst_sum[63:32];
+            end
+            11'h029: s_axil_rdata <= outst_hi_latch;
+            11'h02A: s_axil_rdata <= c_ar_stall;
+            11'h02B: s_axil_rdata <= c_credit_stall;
+            11'h02C: s_axil_rdata <= c_r_gap_cyc;
+            11'h02D: s_axil_rdata <= c_r_gap_cnt;
+            11'h02E: s_axil_rdata <= c_r_gap_max;
+            11'h02F: s_axil_rdata <= {16'd0, mig_dbg_q[39:32], 7'd0, mig_tap_ok};
+            11'h030: s_axil_rdata <= c_mig_rdy_low;
+            11'h031: s_axil_rdata <= c_mig_cmd_acc;
+            11'h032: s_axil_rdata <= c_mig_app_stall;
+            11'h033: s_axil_rdata <= c_mig_shim_starve;
+            11'h034: s_axil_rdata <= c_mig_saxi_idle;
+            11'h035: s_axil_rdata <= c_mig_rdv_gap_cyc;
+            11'h036: s_axil_rdata <= c_mig_rdv_gap_cnt;
+            11'h037: s_axil_rdata <= c_mig_rdv_gap_max;
+            11'h038: s_axil_rdata <= c_mig_ref_cyc;
+            11'h039: s_axil_rdata <= c_mig_per_cyc;
+            11'h03A: s_axil_rdata <= c_mig_act_cnt;
+            11'h03B: s_axil_rdata <= c_mig_cas_stall;
+            11'h03C: s_axil_rdata <= c_mig_hol_stall;
+            11'h03D: s_axil_rdata <= c_mig_bg0_cas;
+            11'h03E: s_axil_rdata <= c_mig_bg1_cas;
+            11'h03F: s_axil_rdata <= c_mig_txn_full;
+            11'h040: s_axil_rdata <= c_mig_cas_full;
+            11'h041: s_axil_rdata <= c_mig_fsm_acc[0];
+            11'h042: s_axil_rdata <= c_mig_fsm_acc[1];
+            11'h043: s_axil_rdata <= c_mig_fsm_acc[2];
+            11'h044: s_axil_rdata <= c_mig_fsm_acc[3];
+            11'h045: begin
+              s_axil_rdata       <= c_mig_outst_sum[31:0];
+              mig_outst_hi_latch <= c_mig_outst_sum[63:32];
+            end
+            11'h046: s_axil_rdata <= mig_outst_hi_latch;
+            11'h047: s_axil_rdata <= {16'd0, c_mig_outst_max};
+            11'h048: s_axil_rdata <= c_mig_pre_act_wait;
+            11'h049: s_axil_rdata <= c_mig_pre_cnt;
             default: s_axil_rdata <= 32'd0;
           endcase
         end
