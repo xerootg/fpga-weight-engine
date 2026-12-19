@@ -1,13 +1,14 @@
 # GLM-5.3-Flash on fwe-engine: run log
 
-## HANDOFF (updated after each merge; engineer 2)
+## HANDOFF (2026-12-18, engineer 2 stopped for context)
 
-- Merged: #35 G1 eef02ef2, #36 B1 2b806811, #38 B2 92785f0, #39 B3 9f77f2b.
-- In flight: **SV01** PR #40 branch `serve-split` in `~/repos/fwe-glm-wt` (server.rs -> serve/, SlotEngine, FakeEngine, loopback tests). Round 1 fixed; round 2 running.
-- GHCR package `fwe-engine` is private by default: making it public is an owner setting (https://github.com/users/xerootg/packages/container/fwe-engine/settings).
-- Then M0: SV02 (Copilot; gate needs a Qwen4 model + CUDA + 17.8 tok/s baseline, none reachable: ask main agent), ES1, ES2. Then M1 G2..G9 (G2 adds IQ2_XS + x86 vs NEON ISA check).
-- Worktrees: `~/repos/fwe-b1-wt` and `~/repos/fwe-glm-wt` (both rsync to `/home/ubuntu/repos/<same>` on the GH200; gate script `/home/ubuntu/fwe-runs/fwe-gates.sh <dir>`, run under tmux + flock + nice).
-- GH200 NVRTC is 12.8 (no 121: clamps to 120); CI image NVRTC 13.0 lists 75..121.
+- Merged: #35 G1 eef02ef2, #36 B1 2b806811, #38 B2 92785f0, #39 B3 9f77f2b, #40 SV01 777b3f8. No PR in flight.
+- Image: `ghcr.io/xerootg/fwe-engine:g9f77f2b` (+`-amd64`/`-arm64`, `:latest`) published by the image workflow on main. The GHCR package is private by default; making it public is an owner setting.
+- Next PR: **SV02** (`crates/runtime/src/seq_state.rs`, `--parallel N` interleaved; Copilot review). Its gate as written cannot run on allowed machines: no Qwen4 model on the laptop or GH200, CUDA is off limits on the GH200, and the 17.8 tok/s baseline was seattle-4. Question sent to main agent. Proposed substitute: a `cargo test` on a synthetic tiny Qwen4 (CPU) where two interleaved conversations each equal their solo token stream, plus the FakeEngine loopback tests. SV01 review noted `SlotEngine::generate` is whole-request; SV02 replaces it with a step-level interface (admit/step/retire over `SeqState`).
+- If SV02 waits: ES1 (`crates/formats/src/expert_store.rs` K3XS v1, pack/inspect/verify-store; gate sha256-equal to k3s `tools/repack-experts.py` on a fixture), then ES2, then M1 G2..G9.
+- Worktrees: `~/repos/fwe-b1-wt`, `~/repos/fwe-glm-wt` (both on merged branches; `git fetch && git switch -c <new> origin/main`). Each rsyncs to `/home/ubuntu/repos/<same>` on the GH200 (`rsync -a --delete --exclude target --exclude .git`); gates via `/home/ubuntu/fwe-runs/fwe-gates.sh <dir>` under tmux + `flock /home/ubuntu/fwe-runs/box.lock` + `nice -n 10`. Targets pruned; footprint ~0.9 GB.
+- GH200 NVRTC is 12.8 (no 121: `verify-nvrtc` clamps 121 to 120); CI/image NVRTC 13.0 lists 75..121.
+- Smells left: `crates/backend-cuda/src/raii.rs` `cuModuleLoadData failed` drops the CUresult (newer NVRTC + older driver shows as a bare error); `NvrtcApi::load()` dlopens per compile; ci.yml `verify-nvrtc` job duplicates the image gate; plus engineer 1's list (gguf_model.rs second GGUF writer, model_bundle.rs:4,6 long doc lines, no pack-and-read padding test).
 
 One line per PR (merge SHA, digest), one line per failed gate (first difference). Newest last.
 Brief: `glm-on-fwe-baseline-brief.md`. Worktrees: `~/repos/fwe-glm-wt` (G track), `~/repos/fwe-b1-wt` (B/SV/ES).
@@ -21,3 +22,4 @@ GH200 dirs: `/home/ubuntu/repos/llama-fork` (fork 028082ef8, `build-cpu`, flags 
 - 2026-12-18 B1 MERGED #36 2b806811. aarch64 + x86_64 CI legs green; local aarch64 five gates PASS on GH200. Two subagent rounds (round 2 approve; nits left: model_bundle.rs:4,6 doc lines >100 chars, no pack-and-read padding test). ~0.75 h.
 - 2026-12-18 B2 MERGED #38 92785f0. `verify-nvrtc --arch 86,90,121` green in CI (NVRTC 13.0, x86_64 + aarch64, no GPU); GH200 NVRTC 12.8 compiles all, 121 clamped to 120; five gates PASS x86 + aarch64. Two subagent rounds (fmad doc fixed, options private, Option sentinel). ~1.0 h.
 - 2026-12-18 B3 MERGED #39 9f77f2b. Image job green: arm64 + amd64 final images (CUDA 13.0.1 base + cuda-nvrtc 13.0.88-1, uid 10001) run `verify-nvrtc --arch 86,90,121` -> NVRTC 13.0, all units compiled; publish on main only. Two subagent rounds. ~0.75 h.
+- 2026-12-18 SV01 MERGED #40 777b3f8. 10 serve tests (6 loopback via FakeEngine: chat, max_tokens, SSE+[DONE], 401 x2, health, disconnect stops slot) green x86 + aarch64 (GH200 five gates PASS); generation body byte-identical (484 lines). Qwen4 256-token md5 NOT run: no Qwen4 model on allowed boxes. Two subagent rounds. ~1.25 h.
