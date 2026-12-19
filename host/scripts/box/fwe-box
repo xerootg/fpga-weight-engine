@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# fwe-box: one lock for the whole bench box.
+#
+# Every agent or script that needs the box to itself (the serving process stopped, the
+# GPU free, the FPGA card, or a Vivado build) goes through this tool. It takes the one
+# lock, records who holds it and why, does the service dance, runs the command, and
+# restores the service before it returns. Nothing else needs to know the protocol.
+#
+#   fwe-box status                      who holds the lock, service state, card users
+#   fwe-box wait [-t SECONDS]           block until the lock is free
+#   fwe-box run [options] -- CMD...     take the lock, run CMD, restore, release
+#   fwe-box card-check                  list processes with the xdma device nodes open
+#   fwe-box reprogram                   under the lock: program the card, check the engine ID
+#
+# Options for run:
+#   -l LABEL       what this run is (shown in status and the log); default: the command
+#   -t SECONDS     how long to wait for the lock (default 7200)
+#   --keep-serve   do not stop the serving unit (for GPU-sharing micro-benches)
+#   --card         this run opens the xdma devices: refuse to start while anyone else has them
+#   --no-restore   leave the serving unit as the command left it (debugging only)
+#
+# Files (override with FWE_BOX_DIR): $HOME/fwe-run/box.lock, box.lock.holder, box.log.
+# Service: FWE_BOX_UNIT (default fwe-serve), health URL FWE_BOX_HEALTH_URL
+# (default http://127.0.0.1:8090/v1/models, expected status FWE_BOX_HEALTH_CODE, default 401:
+# the server must be up AND still refusing requests without a key).
+set -uo pipefail
+
+BOX_DIR=${FWE_BOX_DIR:-$HOME/fwe-run}
+LOCK=$BOX_DIR/box.lock
+HOLDER=$LOCK.holder
+LOG=$BOX_DIR/box.log
+UNIT=${FWE_BOX_UNIT:-fwe-serve}
+HEALTH_URL=${FWE_BOX_HEALTH_URL:-http://127.0.0.1:8090/v1/models}
+HEALTH_CODE=${FWE_BOX_HEALTH_CODE:-401}
+XDMA_GLOB=${FWE_BOX_XDMA_GLOB:-/dev/xdma0_*}
+START_TIMEOUT=${FWE_BOX_START_TIMEOUT:-300}
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG" >&2; }
+die() { log "error: $*"; exit 2; }
+usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+mkdir -p "$BOX_DIR"
+touch "$LOCK" "$LOG"
+
+lock_holder() {
+  # Prints the holder line when the lock is taken, nothing when it is free.
+  if flock -n "$LOCK" true 2>/dev/null; then return 1; fi
+  [ -s "$HOLDER" ] && cat "$HOLDER" || echo "held (no holder record; a raw flock user)"
+}
+
+card_users() {
+  # pid and command of every process with an xdma node open.
+  local users=""
+  if command -v fuser >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    users=$(fuser $XDMA_GLOB 2>/dev/null | tr -s ' ' '\n' | sort -un)
+  else
+    for p in /proc/[0-9]*; do
+      ls -l "$p/fd" 2>/dev/null | grep -q '/dev/xdma0_' && users+="${p#/proc/}"$'\n'
+    done
+  fi
+  for pid in $users; do
+    [ -r "/proc/$pid/cmdline" ] && printf '%s %s\n' "$pid" "$(tr '\0' ' ' <"/proc/$pid/cmdline" | cut -c1-100)"
+  done
+}
+
+serve_state() { systemctl is-active "$UNIT" 2>/dev/null || true; }
+
+health_code() {
+  local code
+  code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$HEALTH_URL" 2>/dev/null) || true
+  echo "${code:-000}"
+}
+
+wait_serve_up() {
+  # Waits until the unit is active and the health URL answers the expected code.
+  local deadline=$((SECONDS + START_TIMEOUT)) code state
+  while [ $SECONDS -lt $deadline ]; do
+    state=$(serve_state); code=$(health_code)
+    if [ "$state" = active ] && [ "$code" = "$HEALTH_CODE" ]; then
+      log "$UNIT up, health $code"
+      return 0
+    fi
+    if [ "$state" = failed ]; then
+      log "$UNIT failed; starting it again"
+      sudo systemctl start "$UNIT"
+    fi
+    sleep 5
+  done
+  log "$UNIT did not come up within ${START_TIMEOUT}s (state $(serve_state), health $(health_code))"
+  return 1
+}
+
+restore_serve() {
+  sudo systemctl start "$UNIT" 2>/dev/null
+  wait_serve_up
+}
+
+cmd_status() {
+  local h
+  if h=$(lock_holder); then echo "lock: $h"; else echo "lock: free"; fi
+  echo "service: $UNIT $(serve_state), health $(health_code) (want $HEALTH_CODE)"
+  local u; u=$(card_users)
+  if [ -n "$u" ]; then printf 'card users:\n%s\n' "$u"; else echo "card users: none"; fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    echo "gpu: $(nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null)"
+  fi
+  local busy
+  busy=$(pgrep -af 'vivado|fwe generate|fwe_bench|fwe bench|fwe-test|fwe_test' 2>/dev/null | grep -v -E 'pgrep|fwe-box' | cut -c1-120)
+  if [ -n "$busy" ]; then printf 'running:\n%s\n' "$busy"; else echo "running: nothing of note"; fi
+}
+
+cmd_wait() {
+  local t=7200
+  while [ $# -gt 0 ]; do case $1 in -t) t=$2; shift 2;; *) die "wait: unknown option $1";; esac; done
+  flock -w "$t" "$LOCK" true && echo "lock free" || die "lock still held after ${t}s: $(lock_holder)"
+}
+
+cmd_card_check() {
+  local u; u=$(card_users)
+  if [ -n "$u" ]; then printf 'card in use:\n%s\n' "$u"; return 1; fi
+  echo "card free"
+}
+
+cmd_run() {
+  local label="" timeout=7200 keep_serve=0 card=0 restore=1
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -l) label=$2; shift 2;;
+      -t) timeout=$2; shift 2;;
+      --keep-serve) keep_serve=1; shift;;
+      --card) card=1; shift;;
+      --no-restore) restore=0; shift;;
+      --) shift; break;;
+      -h|--help) usage;;
+      *) die "run: unknown option $1 (put -- before the command)";;
+    esac
+  done
+  [ $# -gt 0 ] || die "run: no command given"
+  [ -n "$label" ] || label=$*
+
+  exec 9>"$LOCK"
+  if ! flock -w "$timeout" 9; then
+    die "could not get the box lock within ${timeout}s; holder: $(lock_holder)"
+  fi
+  printf 'pid %s user %s since %s label %s\n' "$$" "$(id -un)" "$(date '+%F %T')" "$label" >"$HOLDER"
+  log "LOCK  $label"
+
+  if [ $card -eq 1 ]; then
+    local u; u=$(card_users)
+    if [ -n "$u" ]; then
+      log "refusing: the card is open elsewhere:"$'\n'"$u"
+      : >"$HOLDER"; exit 3
+    fi
+  fi
+
+  local was_active=0
+  [ "$(serve_state)" = active ] && was_active=1
+  if [ $keep_serve -eq 0 ]; then
+    log "stopping $UNIT"
+    sudo systemctl stop "$UNIT"
+    # Give the GPU driver a moment to release VRAM.
+    sleep 3
+  fi
+
+  local rc
+  "$@"; rc=$?
+  log "command exited $rc: $label"
+
+  if [ $restore -eq 1 ] && { [ $keep_serve -eq 0 ] || [ $was_active -eq 1 ]; }; then
+    restore_serve || rc=$(( rc == 0 ? 4 : rc ))
+  fi
+  : >"$HOLDER"
+  log "FREE  $label (exit $rc)"
+  exit "$rc"
+}
+
+cmd_reprogram() {
+  # Program the card through the boot unit and check that the engine answers.
+  local prog=${FWE_BOX_PROGRAM_UNIT:-fwe-fpga-up}
+  cmd_run -l "reprogram ($prog)" --card -- bash -c '
+    set -e
+    sudo systemctl restart '"$prog"'
+    sleep 2
+    out=$(timeout 10 python3 -I - /dev/xdma0_user <<"PY"
+import mmap, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_SYNC)
+mm = mmap.mmap(fd, 0x7000, mmap.MAP_SHARED, mmap.PROT_READ)
+regs = memoryview(mm).cast("I")
+ident, params2 = regs[0x6000 // 4], regs[0x603C // 4]
+regs.release(); mm.close(); os.close(fd)
+print(f"id {ident:08x} k_max {params2 & 0xFF}")
+PY
+)
+    echo "$out"
+    case "$out" in "id 46574531"*) ;; *) echo "engine ID is not FWE1" >&2; exit 5;; esac
+  '
+}
+
+case ${1:-} in
+  status) shift; cmd_status "$@";;
+  wait) shift; cmd_wait "$@";;
+  run) shift; cmd_run "$@";;
+  card-check) shift; cmd_card_check "$@";;
+  reprogram) shift; cmd_reprogram "$@";;
+  -h|--help|help|"") usage 0;;
+  *) die "unknown command: $1";;
+esac
