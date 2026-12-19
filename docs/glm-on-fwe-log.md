@@ -2,10 +2,10 @@
 
 ## HANDOFF (updated after each merge; engineer 2)
 
-- Merged: #35 G1 eef02ef2, #36 B1 2b806811, #38 B2 92785f0.
-- In flight: **B3 image** on branch `container-image` in `~/repos/fwe-glm-wt` (Dockerfile `docker/fwe.Dockerfile`, workflow `.github/workflows/image.yml`, README section). Rebase on main (needs `verify-nvrtc` from #38).
-  Gate: the final arm64 image runs `fwe verify-nvrtc --arch 86,90,121` in CI before push.
-- Then M0: SV01, SV02 (Copilot), ES1, ES2. Then M1 G2..G9 (G2 adds IQ2_XS + x86 vs NEON ISA check).
+- Merged: #35 G1 eef02ef2, #36 B1 2b806811, #38 B2 92785f0, #39 B3 9f77f2b.
+- In flight: **SV01** PR #40 branch `serve-split` in `~/repos/fwe-glm-wt` (server.rs -> serve/, SlotEngine, FakeEngine, loopback tests). Round 1 fixed; round 2 running.
+- GHCR package `fwe-engine` is private by default: making it public is an owner setting (https://github.com/users/xerootg/packages/container/fwe-engine/settings).
+- Then M0: SV02 (Copilot; gate needs a Qwen4 model + CUDA + 17.8 tok/s baseline, none reachable: ask main agent), ES1, ES2. Then M1 G2..G9 (G2 adds IQ2_XS + x86 vs NEON ISA check).
 - Worktrees: `~/repos/fwe-b1-wt` and `~/repos/fwe-glm-wt` (both rsync to `/home/ubuntu/repos/<same>` on the GH200; gate script `/home/ubuntu/fwe-runs/fwe-gates.sh <dir>`, run under tmux + flock + nice).
 - GH200 NVRTC is 12.8 (no 121: clamps to 120); CI image NVRTC 13.0 lists 75..121.
 
@@ -20,3 +20,4 @@ GH200 dirs: `/home/ubuntu/repos/llama-fork` (fork 028082ef8, `build-cpu`, flags 
 - Note: GH200 had 147 GB RAM available on 2026-12-18 (production holds ~377 GB); the 188 GB Q4 mmap for G8 will page. Raise before G8.
 - 2026-12-18 B1 MERGED #36 2b806811. aarch64 + x86_64 CI legs green; local aarch64 five gates PASS on GH200. Two subagent rounds (round 2 approve; nits left: model_bundle.rs:4,6 doc lines >100 chars, no pack-and-read padding test). ~0.75 h.
 - 2026-12-18 B2 MERGED #38 92785f0. `verify-nvrtc --arch 86,90,121` green in CI (NVRTC 13.0, x86_64 + aarch64, no GPU); GH200 NVRTC 12.8 compiles all, 121 clamped to 120; five gates PASS x86 + aarch64. Two subagent rounds (fmad doc fixed, options private, Option sentinel). ~1.0 h.
+- 2026-12-18 B3 MERGED #39 9f77f2b. Image job green: arm64 + amd64 final images (CUDA 13.0.1 base + cuda-nvrtc 13.0.88-1, uid 10001) run `verify-nvrtc --arch 86,90,121` -> NVRTC 13.0, all units compiled; publish on main only. Two subagent rounds. ~0.75 h.
