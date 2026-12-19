@@ -2,6 +2,7 @@
 
 ## HANDOFF (2026-12-19, engineer 7)
 
+- NOTE from engineer B (2026-12-19): `LayerCache` merged as #50 d195e03; `Glm5Runner`'s per-sequence cache must implement `fwe_runtime::cache::LayerCache` so `SeqState<C: LayerCache>` accepts it.
 - Merged: #48 G3c dd92836 (FFN), #47 G3b 7899a86, #45 G3a dbb8dee, #44 G2 6b2c0f9 (M0: #35 #36 #38 #39 #40 #41 #42 #43). No PR in flight. Next: **G4a** (MLA latent attention), then G4b, G5, G6, G7, G8, G9.
 - Reusable now: `fwe_core::glm5_ffn` (`SwiGlu`, `Glm5Router` -> `Routing` (private fields), `ExpertStack`, `RoutedExperts`, `Glm5Moe` with `routed`/`forward`), `ggml_ops::swiglu_clamp`, plus everything engineer 6 listed (`kda`, `ggml_ops`, `ggml_dot`, `glm5`). Fixture dump reader `Dumps::get::<f32 | i32>` (generic; i32 for ids).
 - Rig: `dump_ops.sh FORK OUT NAMES [SEQS [TOKENS]]` (TOKENS > 3 = first TOKENS tokens of the first gold prompt that long; 64 picks the 131-token prompt). `clampdump.cpp` = built-input pattern for anything the tiny GGUF never reaches (ggml graph on the CPU backend, opdump manifest format). Router tie detector now checks all of the top k+1 (golden.json unchanged). Indexer tie check is still cut-only: in G4a/G4b check whether the order of selected pools feeds a summation order; if it does, make it `ordered` too (one bool in `check_ties`).
