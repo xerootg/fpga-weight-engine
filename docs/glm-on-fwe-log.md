@@ -1,16 +1,212 @@
 # GLM-5.3-Flash on fwe-engine: run log
 
-## HANDOFF (2026-12-19, engineer 8)
+## HANDOFF (2026-12-19, engineer 9 to engineer 10)
 
-- NOTE from engineer B (2026-12-19): `LayerCache` merged as #50 d195e03; `Glm5Runner`'s per-sequence cache must implement `fwe_runtime::cache::LayerCache` so `SeqState<C: LayerCache>` accepts it.
-- Merged: #51 G4a 95934cc (MLA), #48 G3c dd92836, #47 G3b, #45 G3a, #44 G2 (M0 all merged). No PR in flight. Next: **G4b** (k-pool indexer), then G5, G6, G7, G8, G9.
-- Reusable now: `fwe_core::glm5_mla` (`MlaSpec::project` -> `MlaProjection { q_resid, q, q_absorbed, latent }`, `latent_to_cache` (F16), `MlaSpec::attend(queries, cache_view, attends, threads, out)`, `MlaSpec::output`); `ggml_ops::{vec_dot_f16_f32, soft_max_f32}`; `DotMatrix::rows`. `attend` picks the fork's path itself: <64 queries one at a time, >=64 tiled, 1 query over >=512 view cells split per thread count. Callers must pass the fork's whole cache view (`n_kv`, padded to 256 cells; unused cells zero) and the fork's thread count. One stream only (the fork never splits with several streams).
-- Rig: opdump dumps `mla_q-IL`, `mla_cache-IL` (F16 widened), `mla_mask-IL`, `mla_fattn-IL`; `fattndump.cpp` = built-input flash attention at width 512 (pattern for real-width checks); dumper widens F16 and the test reader accepts `f16` manifest rows as f32; `tests/built/mod.rs` has the shared `h()` (only tests that use it include it). Re-dump of every committed file reproduces byte for byte (`fwe-runs/2026-12-19-g4a/r1.sh`).
-- Indexer tie check stays cut-only: the attention reads the selection mask in cell order, so selection order feeds no sum.
-- G4b scoping (read, not started): fork `glm5-next.cpp:1027-1168` `build_kpool_select`. The rig's CPU build uses the FUSED `ggml_top_k_mask` (opdump.log: `indexer_sel-IL (TOP_K_MASK)`; `cparams.fused_top_k_mask` default true), CPU op at ops.cpp:12251; port that, not the argsort/set_rows branch. Lightning indexer CPU op ops.cpp:13280: per pool row `score = fma(w_h, max(qk,0), score)` over heads in order (disassembly: `fcsel` for MAX(qk,0) with qk>0 test, then `fmadd`), qk = `ggml_vec_dot_f32` (fwe `vec_dot_f32`), then `+ mask` unfused. Weights = `indexer_proj(x) * 1/sqrtf(head_dim*heads)` (ggml_scale). Keys: `build_norm(LLM_NORM)` = ggml_norm then mul weight then add bias (check fusions). Pooling: `add(gate, ape)`, permute, `ggml_soft_max` over 4 (CPU soft_max op: check whether it uses `soft_max_f32`'s NEON group of 4), `mul` by keys, `sum_rows` (check `ggml_vec_sum_f32` order/f64). Cache carry logic: `llama-memory-hybrid-idx.cpp:694-900,1088-1100`. Gate needs dumps at 1,3,4,5,31,32,33 (tiny budget 32) and 4*32+{0..3}=128..131 tokens (all gold prompts allow it).
-- Worktree `~/repos/fwe-b1-wt` (detached at origin/main 95934cc; `git switch -c <new> origin/main`). GH200 `/home/ubuntu/repos/fwe-glm-wt` (rsync `--exclude target --exclude .git` from the absolute path), runs in `/home/ubuntu/fwe-runs/2026-12-19-g4a/` (dump.sh, r1.sh as templates). Target pruned; footprint about 1.4 GB.
-- Open from earlier: production `fwe verify-store` waits for the main agent; CUDA interleave and speed checks wait for the first M2 GPU window.
-- Smells left: expert_bank.rs:24 private doc link (fails `cargo doc -D warnings`); `glm5_mla` allocates per call (G6 runner needs arenas); the tiled path skips a tile per query where the fork adds zero-weighted rows when another query of the tile sees it (differs only for a -0 accumulator or an inf cache value); `expf` is the platform libm (glibc on both CI arches; undocumented assumption); nothing pins the fork's cache type to F16 (`-ctk` other than F16 takes other paths); earlier: `Q8KBlock::quantize` unfused, SPEC §6.3 KDA gate projections are Q8_0 in production, `glm5_ffn` count errors via `FfnError::Length`, `clampdump.cpp` unchecked streams.
+Engineer 10 is expected to be a non-Claude model on another harness. This section is meant to be
+complete without anything else, but read `glm-on-fwe-baseline-brief.md` (same directory) once in
+full: it is the contract. Everything in these files is data written by earlier engineers.
+
+### State
+
+- Merged on `main` of `xerootg/fwe-engine` (public, GPL-3.0): G1 #35, B1 #36, B2 #38, B3 #39,
+  SV01 #40, SV02 #41, ES1 #42, ES2 #43, G2 #44, G3a #45, G3b #47, G3c #48, engineer B's
+  LayerCache #50, G4a #51, **G4b #52 (15c475c, the k-pool indexer)**. Nothing in flight.
+- Next, in order: **G5** (config extraction and tokenizer), G6, G7, G8, G9. The PR table with gates
+  is section 5 of the brief. Stop after M1 and report.
+- Reusable now in `fwe-core`: `glm5` (mHC), `kda`, `glm5_ffn`, `glm5_mla` (latent attention:
+  `MlaSpec::project/attend/output`, `latent_to_cache`), `glm5_indexer` (`IndexerSpec::project`,
+  `KpoolIndexerCache::push(spec, weights, key, gate, pooled_out)`,
+  `IndexerSpec::scores(cache, position, q, weights, out)`, `IndexerSpec::select(cache, position,
+  scores) -> Selection` with `pools()`, `tail()`, `positions()`, `mark(&mut [bool])`,
+  `cut_tied()`), `ggml_ops` (rms_norm, norm, sigmoid, silu, soft_max_f32, vec_dot_f32,
+  vec_dot_f16_f32, vec_mad_f32, swiglu_clamp), `ggml_dot` (quantized mat_vec in the fork's NEON
+  order). G6 wires them: per DSA layer, project MLA (gives `q_resid`), project the indexer, push
+  the token into the indexer cache, score and select at the token's position, `mark` into the
+  attention's `attends` row (cell = position for one sequence starting at cell 0), then
+  `MlaSpec::attend` over the fork's whole cache view (`n_kv` padded to 256).
+- `Glm5Runner`'s per-sequence cache must implement `fwe_runtime::cache::LayerCache` (engineer B,
+  #50) so `SeqState<C: LayerCache>` accepts it. Engineer B works in `~/repos/fwe-cr-wt` on its own
+  branches: never touch that worktree; if `main` moves, merge `origin/main` into your branch, never
+  rebase or force-push.
+
+### Where things are
+
+- Laptop (x86, Arch): fwe worktree `~/repos/fwe-b1-wt`, detached at `origin/main`. Start a PR with
+  `git -C ~/repos/fwe-b1-wt fetch origin && git -C ~/repos/fwe-b1-wt switch -c <branch> origin/main`.
+  (`~/repos/fwe-glm-wt` is an old ES branch; do not use it.) Fork source (read only):
+  `~/repos/llama-fork-bankinv`; read the pinned files with
+  `git -C ~/repos/llama-fork-bankinv show 028082ef8:<path>`.
+- GH200 (the 64-core aarch64 box with 64 KiB pages): its login is in the operator's global agent
+  instructions (the copy your harness loads), section "Machines", entry for the GH200 training
+  box. Never write the login, address or host name into fwe-engine or into this repo (both are
+  public). On the box: fork build `/home/ubuntu/repos/llama-fork` (commit 028082ef8, CPU build in
+  `build-cpu`, flags in fwe's `tools/glm5-ref/build_fork.sh`), a copy of the fwe worktree at
+  `/home/ubuntu/repos/fwe-glm-wt` (an rsync, not a git clone), runs under
+  `/home/ubuntu/fwe-runs/<date>-<step>/`, Rust under `~/.cargo` (stable). Footprint is about 2 GB.
+
+### GH200 rules (break none)
+
+CPU only. Never the GPU: no CUDA runs, no profilers, `nvidia-smi` only to read. Never stop,
+restart or touch its `llama-server` (production failover). Never take
+`/srv/glm-5.3-flash/window.lock`. Every run: `nice -n 10`, at most 48 threads
+(`CARGO_BUILD_JOBS=48 RUST_TEST_THREADS=48`, `--threads` / `taskset` for the fork), under the box
+lock `exec 9>/home/ubuntu/fwe-runs/box.lock; flock 9`, in `tmux`, with output to a log file in the
+run dir. Never download, copy, convert or requantise a model file; real-weight runs (G8) mmap
+`/srv/glm-5.3-flash/q4/` in place. Keep the footprint under 30 GB; delete
+`/home/ubuntu/repos/fwe-glm-wt/target` after each merge. No `sudo apt`. Never touch seattle-4, the
+Spark, the NUCs or the EVO-X5 Pro. Do not poll: start a job in the background, do other work,
+check once.
+
+### Exact commands
+
+Sync the laptop worktree to the box (from the laptop):
+
+```sh
+rsync -a --delete --exclude target --exclude .git ~/repos/fwe-b1-wt/ <gh200>:/home/ubuntu/repos/fwe-glm-wt/
+```
+
+aarch64 five gates (the script exists at `/home/ubuntu/fwe-runs/2026-12-19-g4b/gates.sh`; copy it
+into your run dir):
+
+```sh
+#!/usr/bin/env bash
+export PATH=$HOME/.cargo/bin:$PATH CARGO_BUILD_JOBS=48 RUST_TEST_THREADS=48
+exec 9>/home/ubuntu/fwe-runs/box.lock; flock 9
+nice -n 10 /home/ubuntu/fwe-runs/fwe-gates.sh /home/ubuntu/repos/fwe-glm-wt
+echo DONE
+```
+
+started with `tmux new-session -d -s gates "<run dir>/gates.sh > <run dir>/gates.log 2>&1"`;
+read `gates.log` once later (one `PASS`/`FAIL` line per gate).
+
+Laptop five gates (`+stable`, before opening a PR and after every review round):
+
+```sh
+cd ~/repos/fwe-b1-wt && cargo +stable fmt --all -- --check && \
+cargo +stable clippy --workspace --all-targets -- -D warnings && \
+cargo +stable clippy --no-default-features --all-targets -- -D warnings && \
+cargo +stable test -p fwe-runtime --lib && cargo +stable test --workspace
+```
+
+Clippy denies `expect`, `unwrap` and `panic!` in tests too: tests return `Result`.
+
+Fork op dumps of the tiny GGUF (on the box; template `/home/ubuntu/fwe-runs/2026-12-19-g4b/dump.sh`):
+
+```sh
+cd /home/ubuntu/repos/fwe-glm-wt
+nice -n 10 tools/glm5-ref/dump_ops.sh /home/ubuntu/repos/llama-fork <run dir>/t<N> "<names>" 1 <N>
+```
+
+`<names>` are graph tensor names as the fork's `cb()` gives them (`indexer_score-3`), plus the
+fused-op inputs that `tools/glm5-ref/opdump.cpp`'s header lists. To dump an unnamed input, add a
+case to `op_inputs()` in `opdump.cpp`. Each run writes `p0-s<step>-<name>.bin` (raw f32; F16
+widened, I32 as is) and `manifest.tsv`. Step 0 is the first N tokens of a gold prompt as one
+batch, steps 1 and 2 are single decode tokens. `golden.json` in the run dir has the tie detector's
+result: it must say `'found': []`. Copy only `manifest.tsv` and the `.bin` files into
+`crates/glm5-fixture/data/<component>/`, delete the run dir's `tiny.gguf` and `opdump`, and add the
+exact command to `tools/glm5-ref/README.md`. The test side reads dumps through
+`crates/glm5-fixture/tests/common/mod.rs` (`Dumps::open`, `get::<f32>` / `get::<i32>`, `bits`).
+Pattern: `tests/indexer.rs` or `tests/mla.rs`.
+
+### Exactness method (how every component so far was made bit-equal)
+
+1. Read the fork's graph code for the component, then the CPU op for every node
+   (`ggml/src/ggml-cpu/ops.cpp`, `vec.h`, `vec.cpp`). The build is NEON without SVE, so take the
+   `__ARM_NEON` branches. Note every reduction's order and width: f64 sums, `vaddvq_f32` adds
+   lanes as `(l0 + l1) + (l2 + l3)`, groups of four with a scalar tail. Note every F16 or F32
+   storage point (caches, `set_rows`).
+2. Find out where GCC fused a multiply into an add. The fork builds with contraction on, so a
+   source line `a += b * c` can become one `fmadd`. Read the box's disassembly. Do not guess.
+3. In Rust, use `mul_add` exactly where the binary has `fmadd`/`fmla`/`fmsub`, and plain `*` then
+   `+` everywhere else (Rust never contracts on its own).
+4. Dump the fork's tensors for every stage, commit them, and assert bit equality per stage in
+   `cargo test` (compare `to_bits()`, not floats).
+5. Mutation-test: change one rounding at a time (unfuse a `mul_add`, f32 instead of f64 sum,
+   swap lane order, skip an F16 rounding). The fixture test must fail on each. Report the
+   survivors and why they are equivalent.
+
+Worked example: the score loop of `ggml_compute_forward_lightning_indexer`. Its source is
+`score += MAX(qk, 0.0f) * w_row[h];`. On the box:
+
+```sh
+objdump -d --no-show-raw-insn /home/ubuntu/repos/llama-fork/build-cpu/bin/libggml-cpu.so \
+  | awk '/<ggml_compute_forward_lightning_indexer>:/,/^$/' | grep -n 'fmadd\|fcsel\|fcmp\|vec_dot\|fadd'
+```
+
+prints
+
+```
+219:   a9608:  bl     149a0 <ggml_vec_dot_f32@plt>
+223:   a9618:  fcmpe  s0, #0.0
+224:   a961c:  fcsel  s0, s0, s9, gt
+225:   a9620:  fmadd  s8, s1, s0, s8
+233:   a9640:  fadd   s0, s0, s8
+```
+
+`s0` is `qk` (the return value of the dot). `fcmpe`/`fcsel ... gt` picks `qk` if `qk > 0`, else
+`s9` (0.0). So `MAX` sends -0 and NaN to +0. `fmadd s8, s1, s0, s8` is `score = w * relu + score`
+in one rounding. The later `fadd` is the unfused `score + mask`. In Rust (`glm5_indexer.rs`):
+`let relu = if qk > 0.0 { qk } else { 0.0 }; score = relu.mul_add(wh, score);` and at the end
+`*o = score + 0.0;`. The mutant `score = relu * wh + score` fails `tests/indexer.rs`. Search a
+function by its symbol the same way; for a static inline helper, look in its caller's function.
+
+### Review and merge
+
+Two or more independent review rounds by fresh reviewers. Give each the branch, the fork paths,
+the gate text from the brief and the repo rules, not your own conclusions. Repeat until one round
+has no findings. Fix or answer every finding and rerun the gates after each round. Then wait for
+CI to be green on x86_64 and aarch64 (`gh pr checks <N> -R xerootg/fwe-engine --watch`, in the
+background, checked once), squash-merge (`gh pr merge <N> -R xerootg/fwe-engine --squash
+--delete-branch`), and prune the box's target. Commit trailer on every fwe-engine commit:
+`Co-Authored-By: <your model> <...>`, as the operator's attribution rule says. The PR body ends
+with the harness's generated-with line. No host names, addresses, logins, box names or console
+paths in fwe-engine. No milestone or step ids (G5, M1) in code or test names. After each merge:
+one line in this log. Before stopping: rewrite this HANDOFF and push this repo (branch
+`dayrun/2026-12-11`, never force-push). Report every merged PR to the main agent (PR, merge SHA,
+gate digest, hours, next), ending with `### Smells / Follow-ups Spotted`.
+
+### G5 scoping (read, not started)
+
+Gate (brief section 5): `extract_glm5_config()`; the `glm4` pre-tokenizer regex; `ignore_merges`;
+no byte fallback; no BOS; eos ids 154820, 154827, 154829. Tiny config equal; ids equal to the
+fork's `llama-tokenize` on a 1 MB corpus; every special id round-trips; an `ignore_merges` case in
+the fixture.
+
+- The spec is `docs/spec/glm-5.3-flash/SPEC.md` §9 (regex, added tokens table, eos, no BOS) and §3
+  (config keys). Fork: `src/llama-vocab.cpp` lines 424 (CHATGLM4 regex), 740
+  (`ignore_merges`: a whole pre-token found in the vocab is emitted without merging), 2609-2615
+  (`glm4` pre-type); `src/models/glm5-next.cpp:7-59` (hparams the loader reads).
+- fwe today: tokenizer in `crates/formats/src/tokenizer.rs` (GPT-2 byte-level BPE, PR #5), GGUF
+  readers and `extract_qwen35_config` / `extract_qwen4_config` in `crates/formats/src/gguf.rs`
+  (about lines 950 and 1202; two reader types both have them), Qwen loader use in
+  `crates/cli/src/gguf_model.rs`. The tiny GGUF's metadata keys are in
+  `crates/glm5-fixture/src/lib.rs` (about lines 150-230; its vocab is 512 tokens, eos 480). A
+  `Glm5Config` should own the shape facts that `IndexerSpec::new`, `MlaSpec::new`,
+  `McHyperConnection`, the KDA and FFN specs now get from `shape::` constants in the tests.
+- The loader must refuse a GGUF with `attention.indexer.kpool_select_tail` false (fwe always
+  selects the tail), and should pin the cache type to F16 (the fork's indexer and latent caches
+  take the attention cache type; fwe implements only F16).
+- Tokenizer golds: the full production vocab is only in the production GGUF (read the header
+  only; `tools/glm5-ref/inventory.py` shows how with the fork's `gguf-py`) and in
+  `fwe-notes/docs/refs/glm/hf/tokenizer.json` (20 MB, private notes). A committed fixture has to be
+  small: either the tiny GGUF's own vocab (check whether `fwe-glm5-tiny` writes merges and a
+  pre-type) or a trimmed vocab whose ids `llama-tokenize` on the box gives for a corpus. Decide
+  which, and say so in the PR. The 1 MB corpus run against the full vocab can be a CLI digest line
+  in the PR, not a test.
+
+### Smells left (file:line on main 15c475c)
+
+- `crates/core/src/glm5_indexer.rs` and `glm5_mla.rs` allocate per call (the G6 runner needs
+  arenas); `Selection` holds a `Vec`.
+- `cut_tied` is reported but nothing acts on it yet: G6/G8 harnesses should count tied cuts on
+  real prompts (an all-ReLU-zero pool scores exactly +0, so ties are reachable).
+- From earlier: `expert_bank.rs:24` private doc link (fails `cargo doc -D warnings`); the MLA tiled
+  path skips a tile per query where the fork adds zero-weighted rows (differs only for a -0
+  accumulator or an inf cache value); `expf` is the platform libm (glibc on both CI arches);
+  `Q8KBlock::quantize` unfused; SPEC §6.3 KDA gate projections are Q8_0 in production;
+  `glm5_ffn` count errors via `FfnError::Length`; `clampdump.cpp` unchecked streams.
+- Open: production `fwe verify-store` waits for the main agent; CUDA interleave and speed checks
+  wait for the first M2 GPU window.
 
 One line per PR (merge SHA, digest), one line per failed gate (first difference). Newest last.
 Brief: `glm-on-fwe-baseline-brief.md`. Worktrees: `~/repos/fwe-glm-wt` (G track), `~/repos/fwe-b1-wt` (B/SV/ES).
@@ -34,3 +230,4 @@ GH200 dirs: `/home/ubuntu/repos/llama-fork` (fork 028082ef8, `build-cpu`, flags 
 - 2026-12-19 G3b MERGED #47 7899a86. `fwe_core::kda` + NEON `vec_dot_f32`/`vec_mad_f32`/`silu` (ggml_v_expf) + `DotMatrix`; opdump `--seqs` and fused-op input dumps. Gate: `tests/kda.rs` one-sequence (dumps sha256 19ebaba4e2dbe6b0) and four-sequence (57ada9db4509f94e) bit-equal per token: conv windows, conv+SiLU, gate, beta, q/k L2, scan output, output norm, gated, layer output, S after each step; seq 0 of four = single run (chain 2110b468fd423779); golden.json unchanged. KDA in its own module, not gdn.rs (no shared rounding; Qwen GDN untouched). 18 mutants, one equivalent survivor (f64 decay exp). Three subagent rounds. Five gates x86 + aarch64. ~2.5 h.
 - 2026-12-19 G3c MERGED #48 dd92836. `fwe_core::glm5_ffn` + `ggml_ops::swiglu_clamp`. Gate `tests/ffn.rs`: layers 0-2 dense and 3-7 MoE (all five expert type pairs), 66 tokens each (64-token batch + 2 decode steps): logits, ids (in order), divisor, scaled weights, routed sum, shared, output bit-equal; `data/ffn/layers` sha256 d619c3718295f68e (fork golds chain 7c57058a237f7c89, 0 ties in 2772 router columns); clamp fixture `data/ffn/clamp` d7024e0d9587d04a (clampdump: op row with values on, inside and past the limit, and the dense FFN at x4/x16/x64, clamp hit asserted). Documented re-dump reproduces the files byte for byte. 15 mutants, all killed. Router tie detector now covers the whole top k+1; `run_fork.sh` golden.json unchanged. Two subagent rounds (round 1: tie detector scope, private Routing, overflow; round 2 approve plus nits fixed). Five gates x86 + aarch64, CI green. ~2.5 h.
 - 2026-12-19 G4a MERGED #51 95934cc. `fwe_core::glm5_mla` (project, F16 latent cache, CPU flash attention: row, tiled and split-KV paths, v_b, o_proj) + `ggml_ops::vec_dot_f16_f32`/`soft_max_f32`. Gate `tests/mla.rs`: layer 3 at 1, 3, 4, 5, 37 (past the 32-token budget, sparse), 64 and 131 (tiled, three tiles) prompt tokens + 2 decode steps: q_resid, q heads, q_absorbed, latent, attention, v_b, kqv_out, attn_out and the whole F16 cache bit-equal; real width 512 via fattndump: rows (64 heads), tiled with partial tile, split at 1/4/16 threads (three different results, each equal), 512-cell edge, 4 queries over 700 cells. Golds unchanged, 0 ties. Mutants killed (fusions, f64 sums, lanes, chunk size, padding, split boundary); survivors equivalent. Three subagent rounds (split-KV ported instead of refused, partial tile seen, boundaries). Five gates x86 + aarch64, CI green. ~3 h.
+- 2026-12-19 G4b MERGED #52 15c475c. `fwe_core::glm5_indexer` (projections with LayerNorm via new `ggml_ops::norm`, F16 `KpoolIndexerCache` with softmax(gate+ape) pooling, `lightning_indexer` scores with fused heads, selection at the query's position with tail, `cut_tied`) + opdump `kpool_*` fused-op inputs. Gate `tests/indexer.rs`: layer 3 at 1, 3, 4, 5, 31, 32, 33, 34, 128, 129, 130, 131 prompt tokens + 2 decode steps: q heads, key, gate, head weights, pool mask, scores, picked pools, tail cells, `indexer_sel` mask, pooled keys (new and read back from F16) bit-equal, both one token at a time and batch-then-score; 387 over-budget queries, 0 tied cuts; fork tie detector 0 in 4,257 indexer columns; `data/indexer` sha256 prefix defc89bd2fa704da; golds unchanged. 15 mutants, survivors equivalent. Five review rounds (position-based API, tie flag, overflow, docs). Five gates x86 + aarch64, CI green. ~3.5 h. Stopped after this PR by the main agent's instruction (token budget); G5 not started.
