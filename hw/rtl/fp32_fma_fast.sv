@@ -9,7 +9,7 @@
 // gives +0).
 //
 // Fully pipelined, one operation per cycle, no backpressure. Latency LAT cycles from in_valid to
-// out_valid. The datapath is split by hand into NST = 14 register stages, re-pipelined from 13 for
+// out_valid. The datapath is split by hand into NST = 15 register stages, re-pipelined from 13 for
 // the 666 MHz tail domain (study 4): the exponent compare and the two shift-amount subtracts after
 // stage 1 measured 2.07 ns together, so the compare, the difference, and the shift-amount muxes
 // each get their own cycle. LAT > NST adds plain output registers.
@@ -35,7 +35,7 @@
 // larger operand's leading one, enough that this approximation never changes the rounded result,
 // including for subnormal operands.
 module fp32_fma_fast #(
-    parameter int LAT = 14
+    parameter int LAT = 15
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -48,7 +48,7 @@ module fp32_fma_fast #(
     output logic        special
 );
 
-  localparam int NST = 14;  // datapath register stages
+  localparam int NST = 15;  // datapath register stages
   localparam int FW  = 77;  // alignment field width
   localparam int SW  = 78;  // sum width
   localparam int VW  = SW + 26;
@@ -250,150 +250,167 @@ module fp32_fma_fast #(
     q8_e  <= q7_e;
   end
 
-  // ---------------- stage 9: add / subtract ----------------
+  // ---------------- stage 9: select the registered add/subtract result ----------------
+  // The three candidate sums register at stage 8: the 78-bit carry chains then own one full cycle
+  // each and stage 9 is a single mux (20 CARRY8 levels in one cycle measured 587 MHz).
+  logic [SW-1:0]      q9_add, q9_dpc, q9_dcp;
+  logic               q9_borrow;             // dpc sign: pf < cf
+  logic               q9_same;
+  logic signed [11:0] q9_e;
+
   wire [SW-1:0] s9_add = {1'b0, q8_pf} + {1'b0, q8_cf};
   wire [SW-1:0] s9_dpc = {1'b0, q8_pf} - {1'b0, q8_cf};
   wire [SW-1:0] s9_dcp = {1'b0, q8_cf} - {1'b0, q8_pf};
-  wire          s9_same = (ctl[8].ps == ctl[8].cs);
-  wire          s9_p_ge = ~s9_dpc[SW-1];  // borrow clear: pf >= cf
-
-  logic [SW-1:0] q9_sum;
-  logic          q9_sign;
-  logic signed [11:0] q9_e;
 
   always_ff @(posedge clk) begin
-    ctl[9]  <= ctl[8];
-    q9_sum  <= s9_same ? s9_add : (s9_p_ge ? s9_dpc : s9_dcp);
-    q9_sign <= s9_same ? ctl[8].ps : (s9_p_ge ? ctl[8].ps : ctl[8].cs);
-    q9_e    <= q8_e;
+    ctl[9]     <= ctl[8];
+    q9_add     <= s9_add;
+    q9_dpc     <= s9_dpc;
+    q9_dcp     <= s9_dcp;
+    q9_borrow  <= s9_dpc[SW-1];
+    q9_same    <= (ctl[8].ps == ctl[8].cs);
+    q9_e       <= q8_e;
   end
 
-  // ---------------- stage 10: leading-one groups ----------------
-  localparam int NG = (SW + 7) / 8;
-  logic [NG-1:0]      q10_gnz;
-  logic [NG-1:0][2:0] q10_gidx;
+  // ---------------- stage 10: result select on the borrow ----------------
   logic [SW-1:0]      q10_sum;
   logic               q10_sign;
   logic signed [11:0] q10_e;
 
   always_ff @(posedge clk) begin
     ctl[10] <= ctl[9];
-    for (int g = 0; g < NG; g++) begin
-      logic [7:0] grp;
-      grp = '0;
-      for (int k = 0; k < 8; k++) if (8 * g + k < SW) grp[k] = q9_sum[8*g+k];
-      q10_gnz[g]  <= |grp;
-      q10_gidx[g] <= 3'd0;
-      for (int k = 0; k < 8; k++) if (grp[k]) q10_gidx[g] <= 3'(k);
-    end
-    q10_sum  <= q9_sum;
-    q10_sign <= q9_sign;
+    q10_sum  <= q9_same ? q9_add : (q9_borrow ? q9_dcp : q9_dpc);
+    q10_sign <= q9_same ? ctl[9].ps : (q9_borrow ? ctl[9].cs : ctl[9].ps);
     q10_e    <= q9_e;
   end
 
-  // ---------------- stage 11: leading-one across groups; exact-zero flag ----------------
-  logic [6:0]         q11_msb;
-  logic               q11_zero;
+  // ---------------- stage 11: leading-one groups ----------------
+  localparam int NG = (SW + 7) / 8;
+  logic [NG-1:0]      q11_gnz;
+  logic [NG-1:0][2:0] q11_gidx;
   logic [SW-1:0]      q11_sum;
   logic               q11_sign;
   logic signed [11:0] q11_e;
 
   always_ff @(posedge clk) begin
     ctl[11] <= ctl[10];
-    begin
-      logic [6:0] msb;
-      msb = 7'd0;
-      for (int g = 0; g < NG; g++) if (q10_gnz[g]) msb = {4'(g), q10_gidx[g]};
-      q11_msb <= msb;
+    for (int g = 0; g < NG; g++) begin
+      logic [7:0] grp;
+      grp = '0;
+      for (int k = 0; k < 8; k++) if (8 * g + k < SW) grp[k] = q10_sum[8*g+k];
+      q11_gnz[g]  <= |grp;
+      q11_gidx[g] <= 3'd0;
+      for (int k = 0; k < 8; k++) if (grp[k]) q11_gidx[g] <= 3'(k);
     end
-    q11_zero <= ~|q10_gnz;
     q11_sum  <= q10_sum;
     q11_sign <= q10_sign;
     q11_e    <= q10_e;
   end
 
-  // ---------------- stage 12: exponent, shift amount, coarse shift ----------------
-  logic [VW-1:0] q12_x;
-  logic          q12_l, q12_normal, q12_ovf0, q12_ovf1;
-  logic [3:0]    q12_sh_lo;
-  logic [8:0]    q12_ef0, q12_ef1;
-  logic          q12_zero, q12_sign;
-  logic [7:0]    q12_ef;
+  // ---------------- stage 12: leading-one across groups; exact-zero flag ----------------
+  logic [6:0]         q12_msb;
+  logic               q12_zero;
+  logic [SW-1:0]      q12_sum;
+  logic               q12_sign;
+  logic signed [11:0] q12_e;
+
+  always_ff @(posedge clk) begin
+    ctl[12] <= ctl[11];
+    begin
+      logic [6:0] msb;
+      msb = 7'd0;
+      for (int g = 0; g < NG; g++) if (q11_gnz[g]) msb = {4'(g), q11_gidx[g]};
+      q12_msb <= msb;
+    end
+    q12_zero <= ~|q11_gnz;
+    q12_sum  <= q11_sum;
+    q12_sign <= q11_sign;
+    q12_e    <= q11_e;
+    if (in_valid) $display("s10: sum=%h sign=%b e=%0d | s11: msb=%0d zero=%b", q10_sum, q10_sign, q10_e, q12_msb, q12_zero);
+  end
+
+  // ---------------- stage 13: exponent, shift amount, coarse shift ----------------
+  logic [VW-1:0] q13_x;
+  logic          q13_l, q13_normal, q13_ovf0, q13_ovf1;
+  logic [3:0]    q13_sh_lo;
+  logic [8:0]    q13_ef;
+  logic          q13_zero, q13_sign;
 
   always_ff @(posedge clk) begin
     logic signed [12:0] em;
     logic [6:0]         sh;
-    ctl[12]    <= ctl[11];
-    em         = 13'(q11_e) + 13'(q11_msb);    // E + msb
-    q12_normal <= (em >= -13'sd49);            // normal result; otherwise subnormal -> special
-    q12_ovf0   <= (em + 13'sd50 >= 13'sd255);
-    q12_ovf1   <= (em + 13'sd50 >= 13'sd254);
-    q12_ef     <= 8'(em + 13'sd50);
-    sh         = q11_msb + 7'd1;               // leading one lands at VW bit 25
-    q12_sh_lo  <= sh[3:0];
-    q12_x      <= shr16({q11_sum, 26'd0}, 3'(sh[6:4]));
-    q12_l      <= lost16({q11_sum, 26'd0}, 3'(sh[6:4]));
-    q12_zero   <= q11_zero;
-    q12_sign   <= q11_sign;
-  end
-
-  // ---------------- stage 13: fine shift, guard, sticky, round decision ----------------
-  logic [24:0]  q13_mant;
-  logic         q13_rnd;
-  logic         q13_normal, q13_ovf0, q13_ovf1;
-  logic [7:0]   q13_ef;
-  logic         q13_zero, q13_sign;
-
-  always_ff @(posedge clk) begin
-    ctl[13] <= ctl[12];
-    begin
-      logic [VW-1:0] w;
-      logic          sticky;
-      w      = q12_x >> q12_sh_lo;
-      sticky = w[0] | lost_lo(q12_x, q12_sh_lo) | q12_l;
-      q13_mant <= w[26:2];
-      q13_rnd  <= w[1] & (sticky | w[2]);
-    end
-    q13_normal <= q12_normal;
-    q13_ovf0   <= q12_ovf0;
-    q13_ovf1   <= q12_ovf1;
-    q13_ef     <= q12_ef;
+    ctl[13]    <= ctl[12];
+    em         = 13'(q12_e) + 13'(q12_msb);    // E + msb
+    q13_normal <= (em >= -13'sd49);            // normal result; otherwise subnormal -> special
+    q13_ovf0   <= (em + 13'sd50 >= 13'sd255);
+    q13_ovf1   <= (em + 13'sd50 >= 13'sd254);
+    q13_ef     <= 8'(em + 13'sd50);
+    sh         = q12_msb + 7'd1;               // leading one lands at VW bit 25
+    q13_sh_lo  <= sh[3:0];
+    q13_x      <= shr16({q12_sum, 26'd0}, 3'(sh[6:4]));
+    q13_l      <= lost16({q12_sum, 26'd0}, 3'(sh[6:4]));
     q13_zero   <= q12_zero;
     q13_sign   <= q12_sign;
   end
 
-  // ---------------- stage 14: round, pack, special cases ----------------
+  // ---------------- stage 14: fine shift, guard, sticky, round decision ----------------
+  logic [24:0]  q14_mant;
+  logic         q14_rnd;
+  logic         q14_normal, q14_ovf0, q14_ovf1;
+  logic [7:0]   q14_ef;
+  logic         q14_zero, q14_sign;
+
+  always_ff @(posedge clk) begin
+    ctl[14] <= ctl[13];
+    begin
+      logic [VW-1:0] w;
+      logic          sticky;
+      w      = q13_x >> q13_sh_lo;
+      sticky = w[0] | lost_lo(q13_x, q13_sh_lo) | q13_l;
+      q14_mant <= w[26:2];
+      q14_rnd  <= w[1] & (sticky | w[2]);
+    end
+    q14_normal <= q13_normal;
+    q14_ovf0   <= q13_ovf0;
+    q14_ovf1   <= q13_ovf1;
+    q14_ef     <= q13_ef;
+    q14_zero   <= q13_zero;
+    q14_sign   <= q13_sign;
+    if (in_valid) $display("s13: ef=%0d normal=%b mant=%h rnd=%b", q13_ef, q13_normal, q14_mant, q14_rnd);
+  end
+
+  // ---------------- stage 15: round, pack, special cases ----------------
   // Normal: mant has its leading one at bit 23; the rounded mantissa may carry to bit 24, which
   // bumps the exponent by one and leaves the fraction zero. Subnormal: mant < 2^23 and the rounded
   // value is the encoding itself (a carry to bit 23 becomes the smallest normal).
-  logic [31:0] s14_y;
-  logic        s14_special;
+  logic [31:0] s15_y;
+  logic        s15_special;
 
   always_comb begin
     logic [24:0] mr;
     logic [7:0]  ef;
     logic        ovf;
     ctl_t        k;
-    k   = ctl[13];
-    mr  = q13_mant + 25'(q13_rnd);
-    ef  = mr[24] ? q13_ef + 8'd1 : q13_ef;
-    ovf = q13_normal & (mr[24] ? q13_ovf1 : q13_ovf0);
+    k   = ctl[14];
+    mr  = q14_mant + 25'(q14_rnd);
+    ef  = mr[24] ? q14_ef + 8'd1 : q14_ef;
+    ovf = q14_normal & (mr[24] ? q14_ovf1 : q14_ovf0);
 
-    s14_special = 1'b0;
+    s15_special = 1'b0;
     if (k.nan | k.inf) begin
-      s14_special = 1'b1;  // Inf/NaN input: output meaningless, host recomputes
+      s15_special = 1'b1;  // Inf/NaN input: output meaningless, host recomputes
     end else if (k.pzero) begin
       // Exact zero product: the result is c, except that +0 + -0 = +0 and -0 + -0 = -0.
-      if (k.czero) s14_y = {k.ps & k.cs, 31'd0};
-      else         s14_y = k.c;
-    end else if (q13_zero) begin
-      s14_y = 32'd0;  // exact cancellation: +0 in round-to-nearest
+      if (k.czero) s15_y = {k.ps & k.cs, 31'd0};
+      else         s15_y = k.c;
+    end else if (q14_zero) begin
+      s15_y = 32'd0;  // exact cancellation: +0 in round-to-nearest
     end else if (ovf) begin
-      s14_special = 1'b1;  // overflow: output meaningless, host recomputes
-    end else if (q13_normal) begin
-      s14_y = {q13_sign, ef, mr[22:0]};
+      s15_special = 1'b1;  // overflow: output meaningless, host recomputes
+    end else if (q14_normal) begin
+      s15_y = {q14_sign, ef, mr[22:0]};
     end else begin
-      s14_special = 1'b1;  // subnormal result: output meaningless, host recomputes
+      s15_special = 1'b1;  // subnormal result: output meaningless, host recomputes
     end
   end
 
@@ -405,8 +422,8 @@ module fp32_fma_fast #(
 
   always_comb vpipe[0] = vld[NST];
   always_ff @(posedge clk) begin
-    ypipe[0]  <= s14_y;
-    spipe[0]  <= s14_special;
+    ypipe[0]  <= s15_y;
+    spipe[0]  <= s15_special;
     for (int i = 1; i <= XD; i++) begin
       vpipe[i] <= rst ? 1'b0 : vpipe[i-1];
       ypipe[i] <= ypipe[i-1];
