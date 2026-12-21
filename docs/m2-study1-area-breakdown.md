@@ -53,6 +53,6 @@ today's 75% sites (~30-40k LUT at good packing, fragmented). Budget against stud
 | **core total** | **~115-125k vs ~86-96k available** |
 
 Gap ~25-35k. Closing levers, in the order of the study: cheaper tail units (study 2/3), the tail at twice
-the clock (study 4), and the discovery that the K=64 core can serve decode jobs too at full stream rate —
-256 of 2,048 MAC lanes and ~8 of 72 tail ops per cycle at K=4 — so there is no prefill-only tradeoff to make
-(study 5).
+the clock (study 4), and dropping the decode path entirely - study 5 verifies the K=64 core serves decode
+jobs at full stream rate (at K=4: 128 of 2,048 MAC lanes, 4.7 of ~75 tail units, row time = pure stream
+time), so there is no prefill-only tradeoff to make.
