@@ -142,31 +142,31 @@ module fwe_tail_skel (
   );
 
   // ---- CDC FIFOs: operands in at 333.25 MHz, results out ----
-  logic [255:0] ui_cnt;
-  logic [255:0] cdc_in_rdata;
+  logic [1023:0] ui_cnt;
+  logic [1023:0] cdc_in_rdata;
   logic cdc_in_rvalid, cdc_in_wready;
-  logic [255:0] cdc_out_wdata;
+  logic [1023:0] cdc_out_wdata;
   logic cdc_out_wready, cdc_out_rvalid;
   always_ff @(posedge ui_clk) begin
     if (!ui_rstn) ui_cnt <= '0;
     else          ui_cnt <= ui_cnt + 1'b1;
   end
-  fwe_cdc_fifo #(.W(256), .D(16)) u_cdc_in (
+  fwe_cdc_fifo #(.W(1024), .D(16)) u_cdc_in (
     .wclk(ui_clk), .wrst(!ui_rstn), .wvalid(1'b1), .wready(cdc_in_wready), .wdata(ui_cnt),
     .rclk(tail_clk), .rrst(!tail_rstn), .rready(1'b1), .rvalid(cdc_in_rvalid), .rdata(cdc_in_rdata)
   );
-  fwe_cdc_fifo #(.W(256), .D(16)) u_cdc_out (
+  fwe_cdc_fifo #(.W(1024), .D(16)) u_cdc_out (
     .wclk(tail_clk), .wrst(!tail_rstn), .wvalid(tail_rstn), .wready(cdc_out_wready),
     .wdata(cdc_out_wdata),
     .rclk(ui_clk), .rrst(!ui_rstn), .rready(1'b1), .rvalid(cdc_out_rvalid), .rdata(cdc_out_wdata)
   );
-  logic [255:0] cdc_out;
+  logic [1023:0] cdc_out;
   always_comb begin
-    cdc_out = 256'd0;
-    cdc_out[255:192] = {rr_res[1], rr_res[0]};
-    for (int k = 0; k < 4; k++) cdc_out[191 - 32*k -: 32] = mul_y[k];
-    for (int k = 0; k < 16; k++) cdc_out[127 - 32*k -: 32] = fma_y[16 + k];
-    for (int k = 0; k < 16; k++) cdc_out[127 - 32*k -: 32] ^= fma_y[k];
+    cdc_out = 1024'd0;
+    cdc_out[1023:960] = rr_res[1];
+    cdc_out[959:896]  = rr_res[0];
+    for (int k = 0; k < 4; k++) cdc_out[895 - 32*k -: 32] = mul_y[k];
+    for (int k = 0; k < 16; k++) cdc_out[767 - 32*k -: 32] = fma_y[31 - k];
   end
   assign cdc_out_wdata = cdc_out;
 
