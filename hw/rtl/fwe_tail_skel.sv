@@ -129,7 +129,7 @@ module fwe_tail_skel (
         .clk(tail_clk), .rst(!tail_rstn),
         .col_valid(tail_rstn && (rr_seq[0] == PAR)),
         .col_tag(rr_seq[4:0]),
-        .lanes(acc[gi*16+15 -: 256]),
+        .lanes(acc[512*gi +: 256]),
         .res_valid(rr_valid[gi]), .res_tag(), .res(rr_res[gi]),
         .special(rr_sp[gi]), .col_ovr(rr_ovr[gi])
       );
