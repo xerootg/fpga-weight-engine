@@ -122,19 +122,24 @@ module fwe_tail_skel (
     if (!tail_rstn) rr_seq <= 5'd0;
     else            rr_seq <= rr_seq + 1'b1;
   end
-  generate
-    for (gi = 0; gi < 2; gi++) begin : g_rr
-      localparam bit PAR = (gi % 2) == 1;
-      row_reduce16 u_rr (
-        .clk(tail_clk), .rst(!tail_rstn),
-        .col_valid(tail_rstn && (rr_seq[0] == PAR)),
-        .col_tag(rr_seq[4:0]),
-        .lanes(acc[256*gi +: 256]),
-        .res_valid(rr_valid[gi]), .res_tag(), .res(rr_res[gi]),
-        .special(rr_sp[gi]), .col_ovr(rr_ovr[gi])
-      );
-    end
-  endgenerate
+  // two instances, written out: Vivado's elaborator chokes on genvar indexing into packed
+  // 2-D arrays inside BD module-reference cells (8-647 / 8-196 on the generate form)
+  row_reduce16 u_rr0 (
+    .clk(tail_clk), .rst(!tail_rstn),
+    .col_valid(tail_rstn && !rr_seq[0]),
+    .col_tag(rr_seq[4:0]),
+    .lanes(acc[255:0]),
+    .res_valid(rr_valid[0]), .res_tag(), .res(rr_res[0]),
+    .special(rr_sp[0]), .col_ovr(rr_ovr[0])
+  );
+  row_reduce16 u_rr1 (
+    .clk(tail_clk), .rst(!tail_rstn),
+    .col_valid(tail_rstn && rr_seq[0]),
+    .col_tag(rr_seq[4:0]),
+    .lanes(acc[511:256]),
+    .res_valid(rr_valid[1]), .res_tag(), .res(rr_res[1]),
+    .special(rr_sp[1]), .col_ovr(rr_ovr[1])
+  );
 
   // ---- CDC FIFOs: operands in at 333.25 MHz, results out ----
   logic [255:0] ui_cnt;
