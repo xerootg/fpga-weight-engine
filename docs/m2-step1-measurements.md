@@ -48,12 +48,19 @@ leaves.
 
 ## 3. Anchors the M2 cycle model must reproduce
 
-- Current engine, K=4 tiles: 0.686 effective beats/cycle (117 GFLOP/s / 512 FLOP per
-  32 B beat / 333 MHz) on the 7.8 GB/s bitstream; pure M4 stream = 0.925 beats/cycle
-  (9.86 GB/s). The model must explain the 0.24 gap (result writes, K switch, tile
-  overhead) before it predicts anything new.
+- Current engine, K=4 tiles, pre-M4 bitstream: 117 GFLOP/s (0.686 effective beats/cycle,
+  7.39 GB/s effective weight read; `calls/bench-calls-share-0.12.csv`). On the M4
+  bitstream the same FFN-shaped K=4 call runs at 0.907 beats/cycle (9.67 GB/s,
+  `m4-mig-efficiency.md` H4) = 145.6 GFLOP/s at K=4 — the old gap was the 250 MHz
+  SmartConnect clock, not the dot path. The system-level share-0.12 rate (13% of the
+  CPU's per-row rate) sits below the pure-engine number because of per-tile DMA and job
+  overhead; the cycle model must account for that difference.
+- Current engine, K=1..4: stream-bound (0.907-0.925 beats/cycle); the 256 MAC/cycle dot
+  path exactly covers 64 weights x 4 columns per beat. K > 4 is impossible on it — the
+  reason M2 exists.
 - CPU kernel: 0.92 TFLOP/s flat for K >= 8.
-- M4 stream: 9.86 GB/s = 92.5% of the 10.66 GB/s DDR4 peak.
+- M4 stream: 9.86 GB/s = 92.5% of the 10.66 GB/s DDR4 peak; the 7.5% residual is the
+  measured physical DRAM floor (5.43% refresh, 0.28% DQS tracking, ~1.8% other).
 
 ## 4. First check of the M2 target against these numbers
 
