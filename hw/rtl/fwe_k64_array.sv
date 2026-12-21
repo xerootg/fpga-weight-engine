@@ -95,11 +95,11 @@ module fwe_k64_array (
             ) u_dsp (
               .A(a_port), .B(b_port), .C(48'd0), .PCIN(48'd0),
               .P(p[j]), .PCOUT(pc[j]), .CARRYIN(1'b0), .CARRYOUT(),
-              .CLK(clk), .CE(rstn), .RST(!rstn),
+              .CLK(clk),
               .ALUMODE(4'b0000), .OPMODE(7'b0000100),  // P = M
               .D(24'd0), .CARRYINSEL(3'd0),
               .INMODE(5'b00000), .RSTD(1'b0), .RSTC(1'b0), .RSTM(1'b0), .RSTP(1'b0),
-              .RSTA(1'b0), .RSTB(1'b0), .RSTCARRYIN(1'b0),
+              .RSTA(!rstn), .RSTB(!rstn), .RSTCARRYIN(!rstn), .RSTCTRL(!rstn), .RSTD(!rstn), .RSTINMODE(1'b0),
               .CEA1(1'b0), .CEA2(1'b1), .CEB1(1'b0), .CEB2(1'b1), .CED(1'b0),
               .CEC(1'b0), .CEM(1'b1), .CEP(1'b1), .CECARRYIN(1'b0), .CECTRL(1'b1),
               .RSTALLCARRYIN(1'b0), .MULTSIGNIN(1'b0), .MULTSIGNOUT()
@@ -111,11 +111,11 @@ module fwe_k64_array (
             ) u_dsp (
               .A(a_port), .B(b_port), .C(48'd0), .PCIN(pc[j-1]),
               .P(p[j]), .PCOUT(pc[j]), .CARRYIN(1'b0), .CARRYOUT(),
-              .CLK(clk), .CE(rstn), .RST(!rstn),
+              .CLK(clk),
               .ALUMODE(4'b0000), .OPMODE(7'b0010100),  // P = M + PCIN
               .D(24'd0), .CARRYINSEL(3'd0),
               .INMODE(5'b00000), .RSTD(1'b0), .RSTC(1'b0), .RSTM(1'b0), .RSTP(1'b0),
-              .RSTA(1'b0), .RSTB(1'b0), .RSTCARRYIN(1'b0),
+              .RSTA(!rstn), .RSTB(!rstn), .RSTCARRYIN(!rstn), .RSTCTRL(!rstn), .RSTD(!rstn), .RSTINMODE(1'b0),
               .CEA1(1'b0), .CEA2(1'b1), .CEB1(1'b0), .CEB2(1'b1), .CED(1'b0),
               .CEC(1'b0), .CEM(1'b1), .CEP(1'b1), .CECARRYIN(1'b0), .CECTRL(1'b1),
               .RSTALLCARRYIN(1'b0), .MULTSIGNIN(1'b0), .MULTSIGNOUT()
