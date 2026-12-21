@@ -20,13 +20,13 @@ module tb_fp32_fast;
   logic        fma_outv, fma_sp, add_outv, add_sp, mul_outv, mul_sp;
   logic [31:0] fma_y, add_y, mul_y;
 
-  fp32_fma_fast #(.LAT(13)) u_fma (
+  fp32_fma_fast #(.LAT(14)) u_fma (
     .clk(clk), .rst(rst), .in_valid(fma_v), .a(fma_a), .b(fma_b), .c(fma_c),
     .out_valid(fma_outv), .y(fma_y), .special(fma_sp));
-  fp32_add_fast #(.LAT(13)) u_add (
+  fp32_add_fast #(.LAT(10)) u_add (
     .clk(clk), .rst(rst), .in_valid(add_v), .a(add_a), .b(add_b),
     .out_valid(add_outv), .y(add_y), .special(add_sp));
-  fp32_mul_fast #(.LAT(6)) u_mul (
+  fp32_mul_fast #(.LAT(7)) u_mul (
     .clk(clk), .rst(rst), .in_valid(mul_v), .a(mul_a), .b(mul_b),
     .out_valid(mul_outv), .y(mul_y), .special(mul_sp));
 

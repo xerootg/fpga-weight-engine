@@ -9,22 +9,24 @@
 // keeps the multiply a 24x11 -- ONE DSP48E2 -- instead of a 24x24); or when the result would be
 // subnormal or overflow.
 //
-// Fully pipelined, one op per cycle, no backpressure. NST = 6 register stages; LAT >= NST, extra
-// latency is plain output registers.
+// Fully pipelined, one op per cycle, no backpressure. NST = 7 register stages, re-pipelined from
+// 6 for the 666 MHz tail domain (study 4): the 10-bit exponent adders after the leading-one scan
+// and the DSP cascade output both measured over 1.5 ns at the old depth.
 //
 //   1  unpack, flags; mantissas registered (DSP A/B)
 //   2  24x11 multiply (exact 35-bit product, single DSP)
-//   3  leading-one groups
-//   4  msb, biased exponent, shift amount
-//   5  normalize shift (implicit to bit 24), guard, exact sticky
-//   6  round increment, carry, pack
+//   3  product register hop
+//   4  leading-one groups
+//   5  msb, biased exponent, shift amount
+//   6  normalize shift (implicit to bit 24), guard, exact sticky, round decision
+//   7  round increment, carry, pack
 //
 // Method: a = am * 2^(ae-150) with am = {1, a_f}; b = bm * 2^(be-137) with bm = {1, b_f[22:13]}
 // (equal to {1, b_f} for an fp16-exact b, since b_f[12:0] is zero). P = am*bm is exact; its leading
 // one sits at bit 33 or 34, so the result biased exponent is (ae+be-160) + msb - 33 and one shift by
 // 9 or 10 places puts implicit/fraction/guard in a 25-bit window with an exact sticky.
 module fp32_mul_fast #(
-    parameter int LAT = 6
+    parameter int LAT = 7
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -36,7 +38,7 @@ module fp32_mul_fast #(
     output logic        special
 );
 
-  localparam int NST = 6;
+  localparam int NST = 7;
 
   logic [NST:1] vld;
   always_ff @(posedge clk) begin
@@ -79,83 +81,92 @@ module fp32_mul_fast #(
     q2_esum <= q1_esum;
   end
 
-  // ---------------- stage 3: leading-one groups (and the stage's copy of the product) ----------------
+  // ---------------- stage 3: product register hop ----------------
+  logic [34:0]       q3_p;
+  logic              q3_sp, q3_sgn;
+  logic signed [9:0] q3_esum;
+
+  always_ff @(posedge clk) begin
+    q3_p    <= q2_p;
+    q3_sp   <= q2_sp;
+    q3_sgn  <= q2_sgn;
+    q3_esum <= q2_esum;
+  end
+
+  // ---------------- stage 4: leading-one groups ----------------
   localparam int NG = 5;  // 40 >= 35
-  logic [NG-1:0]      q3_gnz;
-  logic [NG-1:0][2:0] q3_gidx;
-  logic               q3_sp, q3_sgn;
-  logic signed [9:0]  q3_esum;
-  logic [34:0]        q3_p;
+  logic [NG-1:0]      q4_gnz;
+  logic [NG-1:0][2:0] q4_gidx;
+  logic               q4_sp, q4_sgn;
+  logic signed [9:0]  q4_esum;
+  logic [34:0]        q4_p;
 
   always_ff @(posedge clk) begin
     for (int g = 0; g < NG; g++) begin
       logic [7:0] grp;
       grp = '0;
-      for (int k = 0; k < 8; k++) if (8 * g + k < 35) grp[k] = q2_p[8*g+k];
-      q3_gnz[g]  <= |grp;
-      q3_gidx[g] <= 3'd0;
-      for (int k = 0; k < 8; k++) if (grp[k]) q3_gidx[g] <= 3'(k);
+      for (int k = 0; k < 8; k++) if (8 * g + k < 35) grp[k] = q3_p[8*g+k];
+      q4_gnz[g]  <= |grp;
+      q4_gidx[g] <= 3'd0;
+      for (int k = 0; k < 8; k++) if (grp[k]) q4_gidx[g] <= 3'(k);
     end
-    q3_sp   <= q2_sp;
-    q3_sgn  <= q2_sgn;
-    q3_esum <= q2_esum;
-    q3_p    <= q2_p;   // the product must re-register EVERY stage, or its path runs one op ahead
-                       // of the exponent path in back-to-back streams (the FMA re-registers m2-m4)
+    q4_sp   <= q3_sp;
+    q4_sgn  <= q3_sgn;
+    q4_esum <= q3_esum;
+    q4_p    <= q3_p;
   end
 
-  // ---------------- stage 4: msb, exponent, shift amount ----------------
-  logic [5:0]         q4_msb;   // 33 or 34 for unflagged ops
-  logic [3:0]         q4_sh;    // msb - 24
-  logic signed [9:0]  q4_bexp;  // esum + msb[0]; result biased exponent before carry
-  logic               q4_normal;
-  logic               q4_sp, q4_sgn;
-  logic [34:0]        q4_p;
+  // ---------------- stage 5: msb, exponent, shift amount ----------------
+  logic [5:0]         q5_msb;   // 33 or 34 for unflagged ops
+  logic [3:0]         q5_sh;    // msb - 24
+  logic signed [9:0]  q5_bexp;  // esum + msb - 33; result biased exponent before carry
+  logic               q5_normal;
+  logic               q5_sp, q5_sgn;
+  logic [34:0]        q5_p;
 
   always_ff @(posedge clk) begin
     logic [5:0] msb;
     msb = 6'd0;
-    for (int g = 0; g < NG; g++) if (q3_gnz[g]) msb = {3'(g), q3_gidx[g]};
-    q4_msb    <= msb;
-    q4_sh     <= 4'(msb - 6'd24);
-    q4_bexp   <= q3_esum + 10'(msb) - 10'sd33;
-    q4_normal <= (q3_esum + 10'(msb) - 10'sd33 >= 10'sd1) &&
-                 (q3_esum + 10'(msb) - 10'sd33 <= 10'sd254);
-    q4_sp     <= q3_sp;
-    q4_sgn    <= q3_sgn;
-    q4_p      <= q3_p;
+    for (int g = 0; g < NG; g++) if (q4_gnz[g]) msb = {3'(g), q4_gidx[g]};
+    q5_msb    <= msb;
+    q5_sh     <= 4'(msb - 6'd24);
+    q5_bexp   <= q4_esum + 10'(msb) - 10'sd33;
+    q5_normal <= (q4_esum + 10'(msb) - 10'sd33 >= 10'sd1) &&
+                 (q4_esum + 10'(msb) - 10'sd33 <= 10'sd254);
+    q5_sp     <= q4_sp;
+    q5_sgn    <= q4_sgn;
+    q5_p      <= q4_p;
   end
 
-  // ---------------- stage 5: normalize shift, guard, exact sticky ----------------
-  logic [24:0]  q5_w;      // {implicit, fraction[22:1], guard}
-  logic         q5_sticky;
-  logic         q5_rnd;    // guard & (sticky | fraction lsb)
-  logic         q5_normal, q5_sp, q5_sgn;
-  logic signed [9:0] q5_bexp;
+  // ---------------- stage 6: normalize shift, guard, exact sticky ----------------
+  logic [24:0]  q6_w;      // {implicit, fraction[22:1], guard}
+  logic         q6_rnd;    // guard & (sticky | fraction lsb)
+  logic         q6_normal, q6_sp, q6_sgn;
+  logic signed [9:0] q6_bexp;
 
   always_ff @(posedge clk) begin
     logic [34:0] w;
-    w        = q4_p >> q4_sh;
-    q5_w     <= w[24:0];
-    q5_sticky <= |(q4_p & ((36'd1 << q4_sh) - 36'd1));
-    q5_rnd   <= w[0] & (|(q4_p & ((36'd1 << q4_sh) - 36'd1)) | w[1]);
-    q5_normal <= q4_normal;
-    q5_sp    <= q4_sp;
-    q5_sgn   <= q4_sgn;
-    q5_bexp  <= q4_bexp;
+    w        = q5_p >> q5_sh;
+    q6_w     <= w[24:0];
+    q6_rnd   <= w[0] & (|(q5_p & ((36'd1 << q5_sh) - 36'd1)) | w[1]);
+    q6_normal <= q5_normal;
+    q6_sp    <= q5_sp;
+    q6_sgn   <= q5_sgn;
+    q6_bexp  <= q5_bexp;
   end
 
-  // ---------------- stage 6: round, carry, pack ----------------
-  logic [31:0] s6_y;
-  logic        s6_special;
+  // ---------------- stage 7: round, carry, pack ----------------
+  logic [31:0] s7_y;
+  logic        s7_special;
 
   always_comb begin
     logic [24:0] mr;
     logic [8:0]  ef;
-    mr = {1'b0, q5_w[24:1]} + 25'(q5_rnd);
-    ef = 9'(q5_bexp[7:0]) + 9'(mr[24]);
-    s6_special = q5_sp || !q5_normal || (q5_normal && (q5_bexp >= 10'sd254) && mr[24]) ||
-                 (q5_normal && (q5_bexp >= 10'sd255));
-    s6_y = s6_special ? 32'd0 : {q5_sgn, ef[7:0], mr[22:0]};
+    mr = {1'b0, q6_w[24:1]} + 25'(q6_rnd);
+    ef = 9'(q6_bexp[7:0]) + 9'(mr[24]);
+    s7_special = q6_sp || !q6_normal || (q6_normal && (q6_bexp >= 10'sd254) && mr[24]) ||
+                 (q6_normal && (q6_bexp >= 10'sd255));
+    s7_y = s7_special ? 32'd0 : {q6_sgn, ef[7:0], mr[22:0]};
   end
 
   // ---------------- output delay to LAT ----------------
@@ -166,8 +177,8 @@ module fp32_mul_fast #(
 
   always_comb vpipe[0] = vld[NST];
   always_ff @(posedge clk) begin
-    ypipe[0]  <= s6_y;
-    spipe[0]  <= s6_special;
+    ypipe[0]  <= s7_y;
+    spipe[0]  <= s7_special;
     for (int i = 1; i <= XD; i++) begin
       vpipe[i] <= rst ? 1'b0 : vpipe[i-1];
       ypipe[i] <= ypipe[i-1];
