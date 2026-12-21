@@ -98,32 +98,46 @@ def validate():
 K4_COLS = 4  # tile K of the M1 engine
 
 
-def m2_card_chunk_ms(share, n_dsp, eta, k_cols=64, passes=1):
-    """Card time per 64-token chunk for its resident slice; returns (total, parts)."""
+def m2_card_chunk_ms(share, n_dsp, eta, k_cols=64, passes=1, n_tail=None):
+    """Card time per 64-token chunk for its resident slice; returns (total, parts).
+
+    n_tail (fp32 tail units) caps the card rate: the AVX2 bit-exact tail costs
+    20 D-mults + 160 lane FMAs + 7 reduce = 187 fp32 ops per (row, column),
+    so the array can only consume 5120*2/187 = 54.8 x n_tail MACs/s.
+    """
     dsp_ms = 0.0
     feed_ms = 0.0
+    tail_ms = 0.0
     act_ms = 0.0
     res_ms = 0.0
+    tail_cap = (n_tail is not None)
     for in_dim, out_dim, n_mat in ((IN_FFN, OUT_FFN, 2), (OUT_FFN, IN_FFN, 1)):
         rows = share * out_dim
         wb = rows * in_dim * 136 / 256 * n_mat * passes
         feed_ms += wb / (STREAM_GBS * 1e9) * 1e3
         macs = rows * in_dim * k_cols * n_mat
-        dsp_ms += macs / (2 * n_dsp * eta * F_CLK) * 1e3
+        if tail_cap:
+            tail_ms += macs / (54.8 * n_tail * F_CLK) * 1e3
+            dsp_ms += macs / (2 * n_dsp * eta * F_CLK) * 1e3
+        else:
+            dsp_ms += macs / (2 * n_dsp * eta * F_CLK) * 1e3
         act_ms += k_cols * in_dim * ACT_BPW * n_mat / (H2C_GBS * 1e9) * 1e3
         res_ms += rows * k_cols * 4 * n_mat / (C2H_GBS * 1e9) * 1e3
-    core = max(dsp_ms, feed_ms)
+    core = max(dsp_ms, feed_ms, tail_ms) if tail_cap else max(dsp_ms, feed_ms)
     total = LAYERS * (core + act_ms + res_ms) + 0.33  # +3 jobs/chunk overhead
+    bind = "feed"
+    if tail_cap and tail_ms >= feed_ms and tail_ms >= dsp_ms: bind = "tail"
+    elif not tail_cap or dsp_ms >= feed_ms: bind = "DSP"
     return total, {"dsp": LAYERS * core, "act": LAYERS * act_ms, "res": LAYERS * res_ms,
-                   "ovh": 0.33, "bind": "DSP" if dsp_ms >= feed_ms else "feed"}
+                   "ovh": 0.33, "bind": bind}
 
 
 def m2_card_ms(share, n_dsp, eta, k_cols=64, passes=1):
     return m2_card_chunk_ms(share, n_dsp, eta, k_cols, passes)[0]
 
 
-def m2_predict(share, n_dsp, eta, passes=1, k_cols=64, verbose=False):
-    total, parts = m2_card_chunk_ms(share, n_dsp, eta, k_cols, passes)
+def m2_predict(share, n_dsp, eta, passes=1, k_cols=64, verbose=False, n_tail=None):
+    total, parts = m2_card_chunk_ms(share, n_dsp, eta, k_cols, passes, n_tail)
     card_tok = total / k_cols
     cpu_tok = (1 - share) * FFN_MS_TOK
     wall = max(card_tok, cpu_tok) + JOIN_MS_TOK
@@ -170,6 +184,18 @@ def main():
         print(f"  N={n_dsp}: system stays CPU-bound down to eta ~ {hi:.2f} "
               f"({2 * n_dsp * hi * F_CLK * 2 / 1e12:.2f} TFLOP/s peak)")
 
+    print("\n== fp32 tail sizing (the AVX2 tail costs 187 fp32 ops per row-column; " +
+          "the array consumes 54.8 x n_tail MAC/s) ==")
+    for n_tail in (8, 16, 24, 32, 48, 75):
+        n_dsp = max(1, round(13.7 * n_tail))   # array sized to match the tail
+        card_ms = m2_card_chunk_ms(share_cap, n_dsp, 1.0, n_tail=n_tail)[0] / 64
+        cpu = (1 - share_cap) * FFN_MS_TOK
+        wall = max(card_ms, cpu) + JOIN_MS_TOK
+        chat = 1000 / (TOTAL_MS_TOK - FFN_MS_TOK + wall)
+        print(f"  n_tail={n_tail:2d}: card {card_ms:6.2f} cpu {cpu:5.2f} wall {wall:6.2f} ms/tok "
+              f"-> chat {chat:5.2f} tok/s; array at {27.4 * n_tail:5.0f} MAC/cycle "
+              f"({54.8 * n_tail * F_CLK / 2e12:.2f} TFLOP/s)")
+
     print("\n== budgets (XCKU5P: 1824 DSP, 64 URAM, ~217k CLB LUT; M4 build 106,061 LUT, 118 DSP) ==")
     for n_dsp in (1024, 1408):
         tail_dsp = 60
@@ -182,11 +208,10 @@ def main():
           f"down K=64 ~{2 * down_tile / 36:.0f} URAM or K=32 sub-tiles)")
     act_port = 32 * 64  # B/cycle for 32 weights x 64 cols per cycle
     uram_port = 64 * 2 * 72 / 8
-    row_len = IN_FFN  # gate/up row length in weights
-    row_cyc = row_len * 64 / (2 * 1024 * 0.83)  # cycles per row at eta 0.83
-    fma_cyc = 64 * (row_len / 256) / row_cyc    # tail FMAs per cycle (20 blocks/row/col)
-    print(f"  fp32 tail: row takes {row_cyc:.0f} cycles at N=1024 eta=0.83 -> "
-          f"{fma_cyc:.1f} FMA/cycle demand (pool of 8-10 + shared row_reduce matches)")
+    print("  fp32 tail (corrected): per row-column 20 D-mults + 160 lane FMAs + 7 reduce = 187 ops;"
+          " at 64 columns per row-pass the tail needs ~75 ops/cycle at the 160-cycle array rate -"
+          " ~830 LUT + 2 DSP per unit means the tail, not the DSP array, sizes the fabric. "
+          "The card rate is 54.8 x n_tail MAC/s (27.4 MAC per tail op).")
     print(f"  activation read port: {act_port} B/cycle needed at full array rate; "
           f"URAM dual-port total {uram_port:.0f} B/cycle -> "
           f"{'32-col sub-tiles (passes=2) or BRAM assist required' if uram_port < act_port else 'fits'}")
