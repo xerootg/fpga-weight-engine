@@ -160,8 +160,15 @@ module fwe_tail_skel (
     .wdata(cdc_out_wdata),
     .rclk(ui_clk), .rrst(!ui_rstn), .rready(1'b1), .rvalid(cdc_out_rvalid), .rdata(cdc_out_wdata)
   );
-  assign cdc_out_wdata = {rr_res[1], rr_res[0], mul_y[3:0], fma_y[31:16]}
-                         ^ {fma_y[15:0], 224'd0};
+  logic [255:0] cdc_out;
+  always_comb begin
+    cdc_out = 256'd0;
+    cdc_out[255:192] = {rr_res[1], rr_res[0]};
+    for (int k = 0; k < 4; k++) cdc_out[191 - 32*k -: 32] = mul_y[k];
+    for (int k = 0; k < 16; k++) cdc_out[127 - 32*k -: 32] = fma_y[16 + k];
+    for (int k = 0; k < 16; k++) cdc_out[127 - 32*k -: 32] ^= fma_y[k];
+  end
+  assign cdc_out_wdata = cdc_out;
 
   assign status = {locked, tail_rstn, cdc_in_rvalid, cdc_out_rvalid,
                    acc[0][22:16] == 7'd0, 4'd0};
