@@ -194,7 +194,7 @@ def main():
         chat = 1000 / (TOTAL_MS_TOK - FFN_MS_TOK + wall)
         print(f"  n_tail={n_tail:2d}: card {card_ms:6.2f} cpu {cpu:5.2f} wall {wall:6.2f} ms/tok "
               f"-> chat {chat:5.2f} tok/s; array at {27.4 * n_tail:5.0f} MAC/cycle "
-              f"({54.8 * n_tail * F_CLK / 2e12:.2f} TFLOP/s)")
+              f"({54.8 * n_tail * F_CLK / 1e9:.0f} GMAC/s = {108.0 * n_tail * F_CLK / 1e12:.2f} TFLOP/s)")
 
     print("\n== budgets (XCKU5P: 1824 DSP, 64 URAM, ~217k CLB LUT; M4 build 106,061 LUT, 118 DSP) ==")
     for n_dsp in (1024, 1408):
