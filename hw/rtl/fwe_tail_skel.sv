@@ -124,9 +124,10 @@ module fwe_tail_skel (
   end
   generate
     for (gi = 0; gi < 2; gi++) begin : g_rr
-      row_reduce16 #(.LAT(10), .NC(16), .DW(5)) u_rr (
+      localparam bit PAR = (gi % 2) == 1;
+      row_reduce16 u_rr (
         .clk(tail_clk), .rst(!tail_rstn),
-        .col_valid(tail_rstn && (rr_seq[0] == gi[0])),
+        .col_valid(tail_rstn && (rr_seq[0] == PAR)),
         .col_tag(rr_seq[4:0]),
         .lanes(acc[gi*16+15 -: 256]),
         .res_valid(rr_valid[gi]), .res_tag(), .res(rr_res[gi]),
