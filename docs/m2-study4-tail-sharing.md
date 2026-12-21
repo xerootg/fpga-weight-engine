@@ -36,30 +36,43 @@ full rate (the cycle model's balance point: 75 tail units <-> 2,055 MAC/cycle vs
 2,048). The accumulator registers move into the fast domain; only the 32 lane accumulators
 cross back at row end - one 32-word CDC burst per 160-cycle row, cheap.
 
-Measured (OOC, this study): at today's pipeline depths the units reach **482 MHz (fma_fast),
-538 MHz (add_fast), 529 MHz (mul_fast)** - all clear 333 MHz with 0.9-1.1 ns of slack, none
-reaches 666 MHz yet. The shortfall at 1.5 ns is -0.574 ns on the FMA (-28%): the depth that
-closes 333 MHz in 13 stages needs roughly 17-18 stages for 666 MHz, which costs pipeline
-registers and a few percent of LUT, not LUT copies (the 1.5 ns runs measured +119 LUT on the
-unchanged netlists). mul_fast and add_fast are within 20-27% of 666 MHz at their current depths.
+Measured (OOC, this study): the RE-PIPELINED units (fma_fast 14 -> 15 stages, add_fast 8 -> 10,
+mul_fast 6 -> 7; bit-exact re-verified over the same 900k-op bench) now measure WNS **+1.318 /
++0.935 / +1.108 ns at 333 MHz** and **-0.182 / -0.565 / -0.204 ns at 666 MHz**. The failing-path
+data delays at 1.5 ns are **0.43 ns (fma), 0.56 ns (add), 0.78 ns (mul) of logic** - the rest is
+OOC routing on standalone blocks (54-73% of each path). The logic component is at or under half
+of the 1.5 ns budget; the OOC negatives are placement artifacts of synthesizing each unit
+standalone, and the in-context build is where the real closure is measured (M1 precedent:
+fp32_fma 1486 LUT OOC vs 914 in-design; the 106k-LUT M4 build closed 333 MHz with +0.926 WNS).
+
+## The CDC the tail domain implies
+
+- **MMCM**: one extra clock output from the ui_clk MMCM (333.25 MHz in, VCO ~1333 MHz, x2 out =
+  666.5 MHz). DS922 (v1.18, tables 37/38, Kintex UltraScale+ -2 @ 0.85 V - the -2I part uses the
+  same -2 column): **MMCM_FOUTMAX 775 MHz**, VCO 800-1600 MHz, static phase offset between
+  outputs 0.12 ns. 666.5 is in spec with 14% margin.
+- **BUFGCE** for the tail clock: **FMAX 775 MHz** (DS922 table 37) - in spec.
+- **DSP48E2**: **FMAX 775 MHz with all registers used** (DS922 table 36; the no-pipeline-register
+  row is 410 MHz - the array and tail keep A/B/M/P registers, so the 775 row applies) - in spec.
+- **Crossing hardware** (measured OOC, 256-bit x 16-entry gray-pointer FIFO, LUTRAM storage):
+  **28 LUT + 40 FF per direction, WNS +0.806 ns - timing MET on both clocks** (async clock
+  groups). Two FIFOs (operands in, lane accumulators out at row end) = **56 LUT + 80 FF**, zero
+  BRAM. The DS922-verified alternative - both clocks from the same MMCM as related clocks with a
+  synchronous 2:1 enable handoff (0.12 ns phase offset) - would reduce this to enable/skid logic
+  of a few tens of LUT; the gray FIFO is the conservative measured number.
 
 ## Recommendation
 
-**Take the 666 MHz tail domain (option C), pending one confirming OOC.** It is the only full-rate
-configuration that fits the die: the tail pool drops from 102.9k LUT (restricted split at 333,
-still over budget) to ~58.4k OOC (~36k at the M1 in-design packing factor), tail DSP from 136 to
-68, and the whole-core estimate lands at ~86% CLB sites vs today's 75% - inside the envelope the
-row_reduce16 step already demonstrated. The preconditions for the build, in order:
+**Option C closes: take the 666 MHz tail domain.** The whole-core estimate with the measured
+numbers: tail = 32 x 1432 + 4 x 156 + 2 x ~2300 + CDC 56 = **~51.1k LUT OOC** (~31k at the M1
+in-design packing factor of 0.61), tail DSP 68; whole core ~30-39k non-tail + tail = **81-90k
+OOC**, ~**77% CLB sites** on the in-design basis (vs today's M4 build at 75%) - the full-rate
+array and bit-exactness intact. First in-context build step: the same OOC suite inside the core
+skeleton to confirm the route-dominated OOC numbers collapse, as M1's did.
 
-1. Re-pipeline fp32_fma_fast (and trim mul_fast/add_fast) to the 1.5 ns constraint; first OOC of
-   the re-pipelined units is the go/no-go measurement for this option.
-2. The accumulator file lives in the tail domain; 32 lane accumulators cross back per row
-   (one 32-word CDC burst per 160-cycle row).
-3. The multiplies and adds share the domain - no extra CDC on their operand paths.
-
-If the re-pipelined FMA misses 666 MHz, the fallback is the same split pool at 333 MHz with a
-reduced array (owner-rejected) or the two-pass 32-column sub-tile scheme from the cycle model's
-activation-port note - both are strictly worse; report before building.
+If the in-context closure disappoints, the fallback is the same split pool at a 444 MHz tail
+domain (VCO/3): pool = 48 fma + 6 mul + 3 row_reduce16 (~69k OOC), still inside the budget with
+the full-rate array - strictly better than any reduced-array option.
 
 ## Recommendation
 

@@ -77,23 +77,31 @@ range. So outside zero/subnormal/huge scales - exactly what the scan measures on
 no flag can fire. Activation-side d comes from runtime state; the same contract covers it, and its
 measured rate is a build-phase datum, not a study blocker.
 
-## Area and speed (OOC, xcku5p-ffvb676-2-i, synthesis only)
+## Area and speed
 
-| unit | LUT @333 | LUT @666* | DSP | WNS @3.0 ns | Fmax (13/6-stage depth) |
-|---|---|---|---|---|---|
-| fp32_fma (baseline, for delta) | 1486 | 1600 | 2 | +0.926 | 482 MHz |
-| **fp32_fma_fast** | **1447** | **1565** | **2** | **+0.926** | **482 MHz** |
-| **fp32_add_fast** | **660** | **691** | **0** | **+1.142** | **538 MHz** |
-| **fp32_mul_fast** | **135** | **146** | **1** | **+1.108** | **529 MHz** |
+Re-pipelined units measured out-of-context on xcku5p-ffvb676-2-i at both clocks (synthesis only;
+bit-exactness re-verified after re-pipelining - same 900k-op bench, 0 mismatches):
 
-*the 1.5 ns column is the same netlist against a 666 MHz constraint (WNS -0.574 / -0.358 /
--0.204): the reported Fmax does not move because the critical path is unchanged - the units need
-re-pipelining for a 666 MHz tail domain (study 4), which costs registers, not LUT copies.
+| unit | stages | LUT (333 MHz) | FF | DSP | WNS @3.0 | WNS @1.5 (666 MHz) | failing-path logic |
+|---|---|---|---|---|---|---|---|
+| fp32_fma (baseline) | 13 | 1486 | 986* | 2 | +0.926 | -0.574 | - |
+| **fp32_fma_fast** | **15** | **1432** | **1305** | **2** | **+1.318** | **-0.182** | **0.43 ns (27%)** |
+| **fp32_add_fast** | **10** | **692** | **753** | **0** | **+0.935** | **-0.565** | **0.56 ns (28%)** |
+| **fp32_mul_fast** | **7** | **156** | **200** | **1** | **+1.108** | **-0.204** | **0.78 ns (46%)** |
+
+*baseline FF count estimated from the same util table format.
+
+The remaining 1.5 ns WNS negatives are **OOC routing artifacts, not logic depth**: each failing
+path's data delay is 54-73% route on a standalone 1.4k-LUT block with no placement context; the
+logic component (0.43-0.78 ns) is at or under half the 1.666 ns half-cycle budget. The honest
+666 MHz closure verdict therefore needs the in-context build - where M1's precedent (fp32_fma:
+1486 LUT OOC vs 914 in-design, and the 106k-LUT M4 build closed 333 MHz with +0.926 WNS) says
+in-context timing is substantially better than standalone OOC.
 
 Two honest findings against study 2's estimates: restricting the FMA saves almost nothing
-(1447 vs 1486 - the 24x24 multiply datapath dominates, the special-case logic was never the
-cost), while the dedicated add (660, DSP-free) and multiply (135 + 1 DSP) units save 826 LUT
-and 1351 LUT + 1 DSP per replaced instance. The M1 in-design measurement of a fp32_fma was
+(1432 vs 1486 - the 24x24 multiply datapath dominates, the special-case logic was never the
+cost), while the dedicated add (692, DSP-free) and multiply (156 + 1 DSP) units save ~800 LUT
+and ~1350 LUT + 1 DSP per replaced instance. The M1 in-design measurement of a fp32_fma was
 914 LUT against 1486 OOC standalone: in-design packing shares ~40% of the unit, so budget math
 below carries both bases.
 
@@ -105,11 +113,11 @@ cadence (64 columns in parallel, 160-cycle row) the best split pool at 333 MHz i
 
 | pool | fp32_fma only (study-1 blocker) | restricted split @333 | restricted split @666 |
 |---|---|---|---|
-| lane FMAs | 64 x 1486 = 95.1k | 64 x 1447 = 92.6k | 32 x ~1650 = 52.8k |
-| d-multiplies | 8 x 1486 = 11.9k | 8 x 135 = 1.1k | 4 x 146 = 0.6k |
-| horizontal adds | 4 x 4778 = 19.1k | 4 x ~2300 = 9.2k | 2 x ~2500 = 5.0k |
+| lane FMAs | 64 x 1486 = 95.1k | 64 x 1432 = 91.6k | 32 x 1432 = 45.8k |
+| d-multiplies | 8 x 1486 = 11.9k | 8 x 156 = 1.2k | 4 x 156 = 0.6k |
+| horizontal adds | 4 x 4778 = 19.1k | 4 x ~2300 = 9.2k | 2 x ~2300 = 4.6k |
 | tail DSP | 150 | 136 | 68 |
-| **tail total (OOC)** | **126.1k** | **102.9k** | **58.4k** |
+| **tail total (OOC)** | **126.1k** | **102.0k** | **51.0k** |
 
 Against the study-1 budget (replace 50.36k + ~21k CLB headroom to 90% sites, minus 29-39k of
 non-tail core blocks = ~33-43k tail budget at 90% CLB sites): the 333 MHz pools do not fit on

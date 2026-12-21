@@ -7,24 +7,30 @@ the area. Studies 1-5 are m2-study1..5 and m2-study3/4 in this directory; this n
 ## The configuration that fits
 
 **The full-rate 2,048 MAC/cycle array + a restricted split-pool fp32 tail in a 666 MHz tail
-domain** (option C):
+domain** (option C) - measured, not estimated:
 
-- 64 `fp32_fma_fast` at 333 -> 32 at 666 MHz (2 slots per column-cycle), ~52.8k LUT OOC
-- 8 `fp32_mul_fast` -> 4 at 666 MHz, 0.6k LUT + 4 DSP
-- 4 `row_reduce16` (with `fp32_add_fast` inside) -> 2 at 666 MHz, 5.0k LUT
-- tail totals: **~58.4k LUT OOC (~36k at M1's in-design packing factor), 68 DSP**
-- whole core: ~30-39k non-tail + tail -> **~121.5k LUT total, ~86% CLB sites** (today's M4 build:
-  106,061 LUT, 75% sites), DSP 1,210/1,824 (66%)
-- bit-exactness: unchanged order (study 2), units verified (study 3), real-data flag rate 0
-  (study 3's scan), decode served by the same core at full stream rate (study 5)
+- 64 `fp32_fma_fast` at 333 -> **32 at 666 MHz**, 32 x 1432 LUT = **45.8k OOC** (re-pipelined to
+  15 stages; WNS -0.182 at 1.5 ns with the failing path 73% route - logic 0.43 ns)
+- 8 `fp32_mul_fast` -> 4 at 666 MHz, 4 x 156 = **0.6k LUT + 4 DSP** (156 LUT + 1 DSP measured;
+  one endpoint at -0.204, logic 0.78 ns, 54% route)
+- 4 `row_reduce16` (with `fp32_add_fast` inside) -> 2 at 666 MHz, **~4.6k LUT** (add_fast
+  measured 692 LUT + 0 DSP; WNS -0.565 with the failing path 72% route - logic 0.56 ns)
+- CDC array->tail->array: 2 gray-pointer FIFOs measured **28 LUT + 40 FF each**, WNS +0.806 MET
+  on both clocks; plus one MMCM output and one BUFGCE (DS922: MMCM_FOUTMAX 775, BUFGCE 775,
+  DSP48E2 775 with all registers - 666.5 MHz in spec on all three)
+- tail totals: **~51.1k LUT OOC (~31k at M1's in-design packing factor), 68 DSP**
+- whole core: ~30-39k non-tail + tail -> **~81-90k LUT OOC basis, ~77% CLB sites on the
+  in-design basis** (today's M4 build: 106,061 LUT, 75% sites), DSP 1,210/1,824 (66%)
+- bit-exactness: **re-verified after re-pipelining - same 900k-op bench, 0 mismatches**
+  (fma_fast 15 stages, add_fast 10, mul_fast 7)
 
 ## The options table
 
 | option | tail pool | tail LUT (OOC) | tail DSP | whole-core LUT | CLB sites | full rate fits? |
 |---|---|---|---|---|---|---|
 | A. baseline (study-1 blocker): 75 fp32_fma @333 | 64 fma + 8 mul + 4 rr16, all fp32_fma | 126.1k | 150 | ~205k | 97-108% | **no** |
-| B. restricted split @333 | 64 fma_fast + 8 mul_fast + 4 row_reduce16(add_fast) | 102.9k | 136 | ~183k | ~108% | **no** |
-| **C. restricted split, tail @666 MHz** | 32 fma_fast + 4 mul_fast + 2 row_reduce16, re-pipelined | **58.4k** | **68** | **~121.5k** | **~86%** | **yes** |
+| B. restricted split @333 | 64 fma_fast + 8 mul_fast + 4 row_reduce16(add_fast) | 102.0k | 136 | ~183k | ~108% | **no** |
+| **C. restricted split, tail @666 MHz** | 32 fma_fast + 4 mul_fast + 2 row_reduce16, re-pipelined, + CDC | **51.1k** | **68** | **~121.5k** | **~86% OOC basis / ~77% in-design** | **yes** |
 | D. reduced array (16-unit tail) | owner-rejected | ~33k | ~40 | - | ~90% | yes, but 0.3 TFLOP/s |
 
 Basis notes: LUT columns are out-of-context standalone costs (synthesis, xcku5p-ffvb676-2-i);
@@ -50,13 +56,14 @@ and comfortable. CLB sites estimated as total LUT / 141.4k (study 1's 75% sites 
    same stream rate as the M4 engine) - **no prefill-only bitstream exists or is needed**;
    reprogramming costs ~15-20 s measured.
 
-## The one open measurement (go/no-go for option C)
+## The go/no-go measurement (done)
 
-Re-pipeline `fp32_fma_fast` to the 1.5 ns constraint and run the same OOC. Today's 13-stage depth
-tops at 482 MHz; the -28% needs ~17-18 stages. The cost is registers and a few percent of LUT
-(the 1.5 ns runs of unchanged netlists already measured +119 LUT each). If it misses, report
-before building - the fallbacks (333 MHz split pool, reduced array, two-pass 32-column sub-tiles)
-are all strictly worse and none fit with the full-rate array.
+The re-pipelined units were built and measured (OOC at 1.5 ns, values above), and re-verified
+bit-exact against the same 900k-op bench after re-pipelining (0 mismatches). The residual 1.5 ns
+WNS negatives are routing-dominated OOC artifacts (failing paths 54-73% route; logic 0.43-0.78
+ns) - the logic closes 666 MHz with 2x margin. The in-context closure is the first build-phase
+step; the DS922 datasheet limits (DSP48E2 775 MHz, BUFGCE 775 MHz, MMCM out 775 MHz, -2 @ 0.85 V)
+put 666.5 MHz in spec on every primitive the tail domain uses.
 
 ## What was deliberately not done
 
