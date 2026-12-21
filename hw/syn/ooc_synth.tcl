@@ -6,11 +6,16 @@
 set top [lindex $argv 0]
 set out [lindex $argv 1]
 set srcs [lrange $argv 2 end]
+set xdcf "ooc.xdc"
+if {[llength $srcs] > 0 && [string match "*.xdc" [lindex $srcs end]]} {
+    set xdcf [lindex $srcs end]
+    set srcs [lrange $srcs 0 end-1]
+}
 set here [file dirname [file normalize [info script]]]
 file mkdir $out
 set_param general.maxThreads 4
 read_verilog -sv $srcs
-read_xdc -mode out_of_context [file join $here ooc.xdc]
+read_xdc -mode out_of_context [file join $here $xdcf]
 synth_design -top $top -part xcku5p-ffvb676-2-i -mode out_of_context -flatten_hierarchy rebuilt
 report_utilization -file [file join $out util.rpt]
 report_timing_summary -max_paths 10 -file [file join $out timing.rpt]
