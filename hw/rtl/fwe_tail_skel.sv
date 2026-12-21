@@ -128,7 +128,7 @@ module fwe_tail_skel (
     .clk(tail_clk), .rst(!tail_rstn),
     .col_valid(tail_rstn && !rr_seq[0]),
     .col_tag(rr_seq[4:0]),
-    .lanes(acc[255:0]),
+    .lanes({acc[7], acc[6], acc[5], acc[4], acc[3], acc[2], acc[1], acc[0]}),
     .res_valid(rr_valid[0]), .res_tag(), .res(rr_res[0]),
     .special(rr_sp[0]), .col_ovr(rr_ovr[0])
   );
@@ -136,7 +136,7 @@ module fwe_tail_skel (
     .clk(tail_clk), .rst(!tail_rstn),
     .col_valid(tail_rstn && rr_seq[0]),
     .col_tag(rr_seq[4:0]),
-    .lanes(acc[511:256]),
+    .lanes({acc[15], acc[14], acc[13], acc[12], acc[11], acc[10], acc[9], acc[8]}),
     .res_valid(rr_valid[1]), .res_tag(), .res(rr_res[1]),
     .special(rr_sp[1]), .col_ovr(rr_ovr[1])
   );
