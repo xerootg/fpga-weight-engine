@@ -20,7 +20,7 @@ module tb_fp32_fast;
   logic        fma_outv, fma_sp, add_outv, add_sp, mul_outv, mul_sp;
   logic [31:0] fma_y, add_y, mul_y;
 
-  fp32_fma_fast #(.LAT(14)) u_fma (
+  fp32_fma_fast #(.LAT(15)) u_fma (
     .clk(clk), .rst(rst), .in_valid(fma_v), .a(fma_a), .b(fma_b), .c(fma_c),
     .out_valid(fma_outv), .y(fma_y), .special(fma_sp));
   fp32_add_fast #(.LAT(10)) u_add (

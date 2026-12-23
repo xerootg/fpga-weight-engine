@@ -6,31 +6,39 @@ the area. Studies 1-5 are m2-study1..5 and m2-study3/4 in this directory; this n
 
 ## The configuration that fits
 
-**The full-rate 2,048 MAC/cycle array + a restricted split-pool fp32 tail in a 666 MHz tail
-domain** (option C) - measured, not estimated:
+**It does not fit.** Independent review (2026-12-21) rejected this study's 0.61 OOC-to-in-design
+packing factor: the 914-LUT fp32_fma instance behind it is `g_col[*].u_scale` in
+hw/rtl/fwe_dot_top.sv:257, whose addend is the constant 32'h80000000 - constant propagation
+shrunk that one instance. The general fp32_fma instances in the same M4 util_hier.rpt measure
+1417 / 1540 / 1543 / 1555 / 1556 LUT, about 0.96x of the 1486 OOC figure. There is no packing
+factor; OOC LUT is roughly in-design LUT.
 
-- 64 `fp32_fma_fast` at 333 -> **32 at 666 MHz**, 32 x 1432 LUT = **45.8k OOC** (re-pipelined to
-  15 stages; WNS -0.182 at 1.5 ns with the failing path 73% route - logic 0.43 ns)
-- 8 `fp32_mul_fast` -> 4 at 666 MHz, 4 x 156 = **0.6k LUT + 4 DSP** (156 LUT + 1 DSP measured;
-  one endpoint at -0.204, logic 0.78 ns, 54% route)
-- 4 `row_reduce16` (with `fp32_add_fast` inside) -> 2 at 666 MHz, **~4.6k LUT** (add_fast
-  measured 692 LUT + 0 DSP; WNS -0.565 with the failing path 72% route - logic 0.56 ns)
-- CDC array->tail->array: 2 gray-pointer FIFOs measured **28 LUT + 40 FF each**, WNS +0.806 MET
-  on both clocks; plus one MMCM output and one BUFGCE (DS922: MMCM_FOUTMAX 775, BUFGCE 775,
-  DSP48E2 775 with all registers - 666.5 MHz in spec on all three)
-- tail totals: **~51.1k LUT OOC (~31k at M1's in-design packing factor), 68 DSP**
-- whole core: ~30-39k non-tail + tail -> **~81-90k LUT OOC basis, ~77% CLB sites on the
-  in-design basis** (today's M4 build: 106,061 LUT, 75% sites), DSP 1,210/1,824 (66%)
-- bit-exactness: **re-verified after re-pipelining - same 900k-op bench, 0 mismatches**
-  (fma_fast 15 stages, add_fast 10, mul_fast 7)
+**Measured basis** (no factor anywhere; every line either measured or marked estimate):
+
+- M4 build today (measured, routed): **106,061 LUT** on 20,743 of 27,120 CLB sites = 75%
+  (5.11 LUT per site).
+- remove the K-column engine (study 1, in-design measured): **-50,360**
+- = shell + engine infrastructure: **55,701**
+- add option C tail, OOC basis (study 3): **+51.0k** (32 fma_fast + 4 mul_fast + 2 row_reduce16 +
+  CDC; the in-context build below measures the real number)
+- add non-tail core (1,024 packed DSPs + URAM act store + packer + control; study-1 estimate
+  30-39k - **measured for the first time in this step**, see the go/no-go section)
+- = option C whole core: **~137-146k LUT** -> at 5.11 LUT/site = **26.8-28.6k sites of 27,120 =
+  99-105%**. **The full-rate option C does not fit.** Closing the gap needs the levers in the
+  section below; the earlier 86% and 77% CLB figures in this note were artifacts of applying the
+  false 0.61 factor to the tail (86%) and to the whole core (77%); both are withdrawn.
+
+What changed with this correction: the recommended option C moves from "fits at 86% CLB" to
+"does not fit at full pool"; option B moves from ~108% to ~129%; and the go/no-go in-context
+build becomes the decisive measurement for whether the tail's OOC numbers hold in context.
 
 ## The options table
 
 | option | tail pool | tail LUT (OOC) | tail DSP | whole-core LUT | CLB sites | full rate fits? |
 |---|---|---|---|---|---|---|
 | A. baseline (study-1 blocker): 75 fp32_fma @333 | 64 fma + 8 mul + 4 rr16, all fp32_fma | 126.1k | 150 | ~205k | 97-108% | **no** |
-| B. restricted split @333 | 64 fma_fast + 8 mul_fast + 4 row_reduce16(add_fast) | 102.0k | 136 | ~183k | ~108% | **no** |
-| **C. restricted split, tail @666 MHz** | 32 fma_fast + 4 mul_fast + 2 row_reduce16, re-pipelined, + CDC | **51.1k** | **68** | **~121.5k** | **~86% OOC basis / ~77% in-design** | **yes** |
+| B. restricted split @333 | 64 fma_fast + 8 mul_fast + 4 row_reduce16(add_fast) | 102.0k | 136 | ~188-197k (measured basis) | 130-137% | **no** |
+| **C. restricted split, tail @666 MHz** | 32 fma_fast + 4 mul_fast + 2 row_reduce16, re-pipelined, + CDC | **51.1k** | **68** | **~137-146k (measured basis)** | **99-105%** | **no - see the levers below** |
 | D. reduced array (16-unit tail) | owner-rejected | ~33k | ~40 | - | ~90% | yes, but 0.3 TFLOP/s |
 
 Basis notes: LUT columns are out-of-context standalone costs (synthesis, xcku5p-ffvb676-2-i);
