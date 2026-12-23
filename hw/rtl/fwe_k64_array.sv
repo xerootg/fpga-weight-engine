@@ -104,7 +104,7 @@ module fwe_k64_array (
               .A(a_port), .B(b_port), .C(48'd0), .PCIN(48'd0),
               .P(p[j]), .PCOUT(pc[j]), .CARRYIN(1'b0), .CARRYOUT(),
               .CLK(clk),
-              .ALUMODE(4'b0000), .OPMODE(7'b0000100),  // P = M
+              .ALUMODE(4'b0000), .OPMODE(7'b0000101),  // P = M (DRC REQP-2107: X=Y=M for multiply)
               .D(24'd0), .CARRYINSEL(3'd0),
               .INMODE(5'b00000), .RSTC(1'b0), .RSTM(1'b0), .RSTP(1'b0),
               .RSTA(!rstn), .RSTB(!rstn), .RSTCTRL(!rstn), .RSTD(!rstn), .RSTINMODE(1'b0),
@@ -120,7 +120,7 @@ module fwe_k64_array (
               .A(a_port), .B(b_port), .C(48'd0), .PCIN(pc[j-1]),
               .P(p[j]), .PCOUT(pc[j]), .CARRYIN(1'b0), .CARRYOUT(),
               .CLK(clk),
-              .ALUMODE(4'b0000), .OPMODE(7'b0010100),  // P = M + PCIN
+              .ALUMODE(4'b0000), .OPMODE(7'b0010101),  // P = M + PCIN (Z=PCIN, X=Y=M per REQP-2107)
               .D(24'd0), .CARRYINSEL(3'd0),
               .INMODE(5'b00000), .RSTC(1'b0), .RSTM(1'b0), .RSTP(1'b0),
               .RSTA(!rstn), .RSTB(!rstn), .RSTCTRL(!rstn), .RSTD(!rstn), .RSTINMODE(1'b0),
