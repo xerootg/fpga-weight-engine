@@ -64,14 +64,45 @@ and comfortable. CLB sites estimated as total LUT / 141.4k (study 1's 75% sites 
    same stream rate as the M4 engine) - **no prefill-only bitstream exists or is needed**;
    reprogramming costs ~15-20 s measured.
 
-## The go/no-go measurement (done)
+## The go/no-go measurement (done, routed in design 2026-12-22)
 
-The re-pipelined units were built and measured (OOC at 1.5 ns, values above), and re-verified
-bit-exact against the same 900k-op bench after re-pipelining (0 mismatches). The residual 1.5 ns
-WNS negatives are routing-dominated OOC artifacts (failing paths 54-73% route; logic 0.43-0.78
-ns) - the logic closes 666 MHz with 2x margin. The in-context closure is the first build-phase
-step; the DS922 datasheet limits (DSP48E2 775 MHz, BUFGCE 775 MHz, MMCM out 775 MHz, -2 @ 0.85 V)
-put 666.5 MHz in spec on every primitive the tail domain uses.
+**The option C tail does not close in context.** The in-context build (option C tail skeleton +
+K=64 DSP array skeleton on the M4 shell, branch `m2/packed-dsp-core`, Vivado 2026.1,
+xcku5p-ffvb676-2-i, route_design complete) measured:
+
+| domain | constraint | WNS | failing endpoints | implied max clock |
+|---|---|---|---|---|
+| tail `clk0_unbuf` | 666.667 MHz (1.5 ns) | **-0.928** | 67,599 / 296,736 | ~410 MHz |
+| DDR4 UI `mmcm_clkout0` | 333.333 MHz | **-0.370** | 2,595 / 173,550 | ~296 MHz |
+| `s_axi_aclk` | 250 MHz | +0.166 | 0 | met |
+
+Utilization (routed): **169,074 LUT (77.93% of 216,960), 27,047 of 27,120 CLB sites (99.73%),
+1,222 DSP of 1,824 (67.0%), 138/480 BRAM tiles, 153,924 FF**. In-context tail skeleton
+(fwe_tail_0, 32 fma_fast + 4 mul_fast + 2 row_reduce16 + CDC): **53,759 LUT + 80 DSP** (the OOC
+estimate was 51.1k - close). K=64 array skeleton (fwe_k64_0): 9,107 LUT + 4,224 LUTRAM +
+1,024 DSP. The two earlier "timing misses are OOC noise" claims are withdrawn: the misses were
+real and in-context they are worse.
+
+Measurement notes (all measured, no factors):
+- The skeletons are structure-only and carry `DONT_TOUCH`; without it synthesis pruned them to
+  nothing (the first in-context build routed a bare shell at 106,061 LUT and met timing
+  vacuously). No fake XOR observable logic was added.
+- The k64 act store inferred as LUTRAM (4,224 slices), not BRAM/URAM; the real design's store is
+  URAM, so k64's 9.1k LUT excludes any real store cost.
+- The build that produced these numbers: `hw/shell/gonogo_build.tcl` + `build_fwe.tcl validate`
+  on seattle-4 (`~/fwe-run/gonogo-m2-build`), reports archived in `docs/m2-gonogo-reports/`
+  (timing_summary + utilization + util_hier, gz).
+
+## Verdict
+
+Full-rate option C (tail at 666.5 MHz, 2,048 MAC/cycle array at 333) is **not viable on this
+part**: at 99.73% CLB occupancy the tail misses 666 by 0.93 ns (needs ~410 MHz) and the array's
+own 333 MHz domain misses by 0.37 ns. The months-long full build would close only at roughly
+**array ~296 MHz / tail ~410 MHz** - about half the design's rate target - and leaves zero
+routing slack for the real control, which is larger than both skeletons. A viable path needs the
+levers the options table already lists (smaller tail pool, lower tail rate, or a bigger part);
+that is a new study, not this one. Per the go/no-go rule (miss > 0.1 ns after reasonable
+effort): **STOP and report; no further redesign on this configuration.**
 
 ## What was deliberately not done
 
