@@ -79,8 +79,10 @@ module fwe_tail_skel (
   end
 
   // ---- 32 fp32_fma_fast: acc[i] = fma(op_a[i], op_b[i], acc[i]) ----
-  logic [15:0][31:0] acc;
-  logic [15:0][31:0] fma_y;
+  // DONT_TOUCH: structure-only skeleton - the accumulators and every unit stay in the netlist so
+  // synthesis and place-and-route measure the real option C tail, not a pruned remnant.
+  (* DONT_TOUCH = "TRUE" *) logic [31:0][31:0] acc;
+  (* DONT_TOUCH = "TRUE" *) logic [31:0][31:0] fma_y;
   logic fma_v [32];
   logic fma_sp [32];
   logic [3:0][31:0] mul_y;
@@ -90,7 +92,7 @@ module fwe_tail_skel (
   genvar gi;
   generate
     for (gi = 0; gi < 32; gi++) begin : g_fma
-      fp32_fma_fast #(.LAT(15)) u_fma (
+      (* DONT_TOUCH = "TRUE" *) fp32_fma_fast #(.LAT(15)) u_fma (
         .clk(tail_clk), .rst(!tail_rstn), .in_valid(tail_rstn),
         .a(lfsr_a[31:0]), .b(lfsr_b[31:0]), .c(acc[gi]),
         .out_valid(fma_v[gi]), .y(fma_y[gi]), .special(fma_sp[gi])
@@ -105,7 +107,7 @@ module fwe_tail_skel (
   // ---- 4 fp32_mul_fast ----
   generate
     for (gi = 0; gi < 4; gi++) begin : g_mul
-      fp32_mul_fast #(.LAT(7)) u_mul (
+      (* DONT_TOUCH = "TRUE" *) fp32_mul_fast #(.LAT(7)) u_mul (
         .clk(tail_clk), .rst(!tail_rstn), .in_valid(tail_rstn),
         .a(lfsr_a[31:0]), .b(lfsr_b[31:0]),
         .out_valid(mul_v[gi]), .y(mul_y[gi]), .special(mul_sp[gi])
@@ -129,7 +131,8 @@ module fwe_tail_skel (
     .clk(tail_clk), .rst(!tail_rstn),
     .col_valid(tail_rstn && !rr_seq[0]),
     .col_tag(rr_seq[4:0]),
-    .lanes({acc[7], acc[6], acc[5], acc[4], acc[3], acc[2], acc[1], acc[0]}),
+    .lanes({acc[7], acc[6], acc[5], acc[4], acc[3], acc[2], acc[1], acc[0],
+            acc[15], acc[14], acc[13], acc[12], acc[11], acc[10], acc[9], acc[8]}),
     .res_valid(rr_valid[0]), .res_tag(), .res(rr_res[0]),
     .special(rr_sp[0]), .col_ovr(rr_ovr[0])
   );
@@ -137,7 +140,8 @@ module fwe_tail_skel (
     .clk(tail_clk), .rst(!tail_rstn),
     .col_valid(tail_rstn && rr_seq[0]),
     .col_tag(rr_seq[4:0]),
-    .lanes({acc[15], acc[14], acc[13], acc[12], acc[11], acc[10], acc[9], acc[8]}),
+    .lanes({acc[23], acc[22], acc[21], acc[20], acc[19], acc[18], acc[17], acc[16],
+            acc[31], acc[30], acc[29], acc[28], acc[27], acc[26], acc[25], acc[24]}),
     .res_valid(rr_valid[1]), .res_tag(), .res(rr_res[1]),
     .special(rr_sp[1]), .col_ovr(rr_ovr[1])
   );
@@ -148,18 +152,19 @@ module fwe_tail_skel (
   logic cdc_in_rvalid, cdc_in_wready;
   logic [1023:0] cdc_out_wdata;
   logic cdc_out_wready, cdc_out_rvalid;
+  logic [1023:0] cdc_out_rdata;
   always_ff @(posedge ui_clk) begin
     if (!ui_rstn) ui_cnt <= '0;
     else          ui_cnt <= ui_cnt + 1'b1;
   end
-  fwe_cdc_fifo #(.W(1024), .D(16)) u_cdc_in (
+  (* DONT_TOUCH = "TRUE" *) fwe_cdc_fifo #(.W(1024), .D(16)) u_cdc_in (
     .wclk(ui_clk), .wrst(!ui_rstn), .wvalid(1'b1), .wready(cdc_in_wready), .wdata(ui_cnt),
     .rclk(tail_clk), .rrst(!tail_rstn), .rready(1'b1), .rvalid(cdc_in_rvalid), .rdata(cdc_in_rdata)
   );
-  fwe_cdc_fifo #(.W(1024), .D(16)) u_cdc_out (
+  (* DONT_TOUCH = "TRUE" *) fwe_cdc_fifo #(.W(1024), .D(16)) u_cdc_out (
     .wclk(tail_clk), .wrst(!tail_rstn), .wvalid(tail_rstn), .wready(cdc_out_wready),
     .wdata(cdc_out_wdata),
-    .rclk(ui_clk), .rrst(!ui_rstn), .rready(1'b1), .rvalid(cdc_out_rvalid), .rdata(cdc_out_wdata)
+    .rclk(ui_clk), .rrst(!ui_rstn), .rready(1'b1), .rvalid(cdc_out_rvalid), .rdata(cdc_out_rdata)
   );
   logic [1023:0] cdc_out;
   always_comb begin
@@ -167,7 +172,7 @@ module fwe_tail_skel (
     cdc_out[1023:960] = rr_res[1];
     cdc_out[959:896]  = rr_res[0];
     for (int k = 0; k < 4; k++) cdc_out[895 - 32*k -: 32] = mul_y[k];
-    for (int k = 0; k < 16; k++) cdc_out[767 - 32*k -: 32] = fma_y[31 - k];
+    for (int k = 0; k < 24; k++) cdc_out[767 - 32*k -: 32] = fma_y[23 - k];
   end
   assign cdc_out_wdata = cdc_out;
 

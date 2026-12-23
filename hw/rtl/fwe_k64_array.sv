@@ -52,7 +52,6 @@ module fwe_k64_array (
   end
 
   // ---- per-column buffers, DSP chains, accumulators ----
-  logic [31:0] acc [COLS];
   logic [127:0] colbuf [COLS][2];  // 2 x 16 B ping-pong per column
   logic [8:0] col_raddr [COLS];
   logic col_load [COLS];
@@ -63,6 +62,15 @@ module fwe_k64_array (
   // bank read addresses roll; banks serve their columns through the per-column buffers
   always_ff @(posedge clk) begin
     for (int b = 0; b < BANKS; b++) rr[b] <= rr[b] + 9'd64;
+  end
+
+  // skeleton write ports: rolling-counter writes so the store's write side is real logic
+  always_comb begin
+    for (int b = 0; b < BANKS; b++) begin
+      act_wen[b]   = 1'b1;
+      act_waddr[b] = 12'({3'b0, cyc[8:0]}) + 12'(b * 97);
+      act_wdata[b] = {wr[8], wr[7], wr[6], wr[5], wr[4], wr[3], wr[2], wr[1], wr[0]};
+    end
   end
 
   generate
@@ -89,7 +97,7 @@ module fwe_k64_array (
           wire [29:0] a_port = {{22{acts[8*j+7]}}, acts[8*j +: 8]};
           wire [17:0] b_port = {{10{wr[j][7]}}, wr[j]};
           if (j == 0) begin : g_first
-            DSP48E2 #(
+            (* DONT_TOUCH = "TRUE" *) DSP48E2 #(
               .AREG(1), .BREG(1), .MREG(1), .PREG(1), .DREG(0),
               .USE_MULT("MULTIPLY"), .USE_SIMD("ONE48")
             ) u_dsp (
@@ -105,7 +113,7 @@ module fwe_k64_array (
               .RSTALLCARRYIN(1'b0), .MULTSIGNIN(1'b0), .MULTSIGNOUT()
             );
           end else begin : g_rest
-            DSP48E2 #(
+            (* DONT_TOUCH = "TRUE" *) DSP48E2 #(
               .AREG(1), .BREG(1), .MREG(1), .PREG(1), .DREG(0),
               .USE_MULT("MULTIPLY"), .USE_SIMD("ONE48")
             ) u_dsp (
@@ -125,7 +133,7 @@ module fwe_k64_array (
       end
 
       // column accumulator: one partial per cycle over the 320-cycle row
-      logic [31:0] acc;
+      (* DONT_TOUCH = "TRUE" *) logic [31:0] acc;
       always_ff @(posedge clk) begin
         if (!rstn || cyc == 10'd0) acc <= 32'd0;
         else                       acc <= acc + 32'(p[DSPC-1]);
@@ -137,7 +145,7 @@ module fwe_k64_array (
   genvar gb;
   generate
     for (gb = 0; gb < BANKS; gb++) begin : g_actbank
-      logic [71:0] mem [0:4095];   // 294,912 bits, under Vivado's per-variable limit
+      (* DONT_TOUCH = "TRUE" *) logic [71:0] mem [0:4095];   // 294,912 bits, under Vivado's per-variable limit
       always_ff @(posedge clk) begin
         if (act_wen[gb]) mem[act_waddr[gb]] <= act_wdata[gb];
       end
