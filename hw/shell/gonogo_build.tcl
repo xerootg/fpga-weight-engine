@@ -19,6 +19,11 @@ connect_bd_net [get_bd_pins rst_ddr4_0_333M/peripheral_aresetn] [get_bd_pins fwe
 create_bd_cell -type module -reference fwe_k64_array fwe_k64_0
 connect_bd_net [get_bd_pins fwe_tail_0/tail_clk] [get_bd_pins fwe_k64_0/clk]
 connect_bd_net [get_bd_pins fwe_tail_0/tail_rstn] [get_bd_pins fwe_k64_0/rstn]
+# Observable sinks so synthesis does not prune the dangling skeletons: both status words reach
+# the host through axi_gpio_0's 32-bit input channel (usr_access readback is dropped in this build).
+connect_bd_net [get_bd_pins fwe_k64_0/status] [get_bd_pins fwe_tail_0/k64_status]
+delete_bd_objs [get_bd_nets -of_objects [get_bd_pins axi_gpio_0/gpio_io_i]]
+connect_bd_net [get_bd_pins fwe_tail_0/status] [get_bd_pins axi_gpio_0/gpio_io_i]
 validate_bd_design
 save_bd_design
 puts "BUILDNOTE GONOGO_CELLS_OK"

@@ -9,6 +9,7 @@
 module fwe_tail_skel (
     input  logic        ui_clk,      // 333.25 MHz DDR4 UI clock
     input  logic        ui_rstn,     // peripheral_aresetn
+    input  logic [31:0] k64_status,  // fwe_k64_array status, folded into status so the array survives synthesis
     output logic        tail_clk,    // 666.5 MHz tail domain clock (MMCM x2 + BUFGCE)
     output logic        tail_rstn,
     output logic [31:0] status
@@ -170,6 +171,6 @@ module fwe_tail_skel (
   end
   assign cdc_out_wdata = cdc_out;
 
-  assign status = {locked, tail_rstn, cdc_in_rvalid, cdc_out_rvalid,
+  assign status = {k64_status[31:9], locked, tail_rstn, cdc_in_rvalid, cdc_out_rvalid,
                    acc[0][22:16] == 7'd0, 4'd0};
 endmodule
