@@ -4,7 +4,7 @@
 # patches), then add the option C skeleton cells (tail domain + K=64 array skeleton) to the block
 # design, and run synthesis and place-and-route. Reports utilization and per-clock timing into
 # reports/ so the tail-domain 666.5 MHz closure is measured in context, not OOC.
-# Usage: vivado -mode batch -nojournal -source gonogo_build.tcl -tclargs <fpga_sio> <repo> <jobs>
+# Usage: vivado -mode batch -nojournal -source gonogo_build.tcl -tclargs <fpga_sio> <repo> <jobs> validate
 set sio  [file normalize [lindex $argv 0]]
 set repo [file normalize [lindex $argv 1]]
 set jobs [expr {[llength $argv] > 2 ? [lindex $argv 2] : 2}]
