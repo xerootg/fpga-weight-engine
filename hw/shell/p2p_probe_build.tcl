@@ -12,7 +12,8 @@ source $repo/hw/shell/build_fwe.tcl
 if {$mode ne "validate"} { error "p2p_probe_build.tcl requires build_fwe.tcl to run in validate mode" }
 
 # ---- IP changes first, then revalidate so the new pins exist ----
-set_property CONFIG.dsc_bypass_h2c_0 true [get_bd_cells xdma_0]
+# dsc_bypass_rd is a per-channel hex mask; bit0 = H2C channel 0 descriptor bypass
+set_property CONFIG.dsc_bypass_rd 1 [get_bd_cells xdma_0]
 set_property CONFIG.NUM_MI 7 [get_bd_cells axi_smc_1]
 validate_bd_design
 
