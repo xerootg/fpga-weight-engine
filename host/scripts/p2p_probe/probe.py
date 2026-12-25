@@ -95,6 +95,16 @@ def probe_shot(bar0, bar2, peer_addr, dst, poll_pre):
     return data
 
 
+def kernel_code_pa():
+    """First 'Kernel code' physical range from /proc/iomem - stable host-RAM content."""
+    with open("/proc/iomem") as f:
+        for line in f:
+            if "Kernel code" in line:
+                lo = line.split("-")[0].strip()
+                return int(lo, 16) + 0x1000  # skip the first page of the range
+    return None
+
+
 def main():
     bar0, bar0_base, _ = mmap_bar(FPGA_PCI, 0)
     bar2, bar2_base, _ = mmap_bar(FPGA_PCI, 2)
@@ -112,6 +122,24 @@ def main():
     ctrl = rd32(bar2, H2C_CTRL)
     wr32(bar2, H2C_CTRL, ctrl | 0x1 | (0x1F << 9) | (0x1F << 19))
     print(f"H2C control: 0x{ctrl:08x} -> 0x{rd32(bar2, H2C_CTRL):08x}")
+
+    # control shot: engine reads host RAM twice; two identical results prove the
+    # engine, its AXI path and host-routed reads all work before we blame the peer
+    kpa = kernel_code_pa()
+    if kpa:
+        d1 = probe_shot(bar0, bar2, kpa, DST_ADDR, b"")
+        d2 = probe_shot(bar0, bar2, kpa, DST_ADDR, b"") if d1 else None
+        if d1 and d2 and d1 == d2 and any(d1):
+            print(f"\ncontrol (host RAM @ 0x{kpa:x}): two reads identical "
+                  f"({d1.hex()}) -> engine + host-routed path WORKS")
+            control_ok = True
+        else:
+            print(f"\ncontrol (host RAM @ 0x{kpa:x}): d1={d1 and d1.hex()} "
+                  f"d2={d2 and d2.hex()} -> engine/path BROKEN, peer result not attributable")
+            control_ok = False
+    else:
+        print("\nno Kernel code range found; skipping control shot")
+        control_ok = None
 
     results = []
     for off in TARGET_OFF:
@@ -131,12 +159,14 @@ def main():
 
     ok_all = all(ok for _, ok, _ in results) and len(results) == len(TARGET_OFF)
     print()
-    if ok_all:
+    if ok_all and control_ok is not False:
         print("U1 PROBE: PASS - FPGA-issued peer read reached the peer BAR and returned "
               "exact data via the host-routed path")
+    elif control_ok is False:
+        print("U1 PROBE: FAIL - control shot failed; engine or host path broken")
     else:
         print("U1 PROBE: FAIL - see per-shot output above")
-    return 0 if ok_all else 1
+    return 0 if (ok_all and control_ok is not False) else 1
 
 
 if __name__ == "__main__":
