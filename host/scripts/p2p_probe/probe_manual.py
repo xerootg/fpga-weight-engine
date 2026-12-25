@@ -55,9 +55,8 @@ def wr32(mm, off, val):
     struct.pack_into("<I", mm, off, val)
 
 
-def page_pa(buf):
-    """Physical address of the first page of an mmap'd, mlocked buffer."""
-    vaddr = ctypes_addr(buf)
+def page_pa(vaddr):
+    """Physical address of the first page containing vaddr (root: pagemap gives real PFNs)."""
     with open("/proc/self/pagemap", "rb") as f:
         f.seek((vaddr // 4096) * 8)
         entry = struct.unpack("<Q", f.read(8))[0]
@@ -65,11 +64,6 @@ def page_pa(buf):
     if pfn == 0 or (entry >> 63) == 0:
         raise RuntimeError(f"pagemap entry not present: {entry:#x}")
     return pfn * 4096
-
-
-def ctypes_addr(buf):
-    import ctypes
-    return ctypes.addressof(ctypes.c_char.from_buffer(buf))
 
 
 def c2h_read(addr, nbytes):
@@ -120,13 +114,17 @@ def main():
     peer_mm, peer_base = mmap_bar(PEER_PCI, 0)
     print(f"peer BAR0 @ 0x{peer_base:x}; XDMA H2C id=0x{rd32(ctrl_mm, 0):08x}")
 
-    # one pinned page for the descriptor (MAP_LOCKED via mlock below; Python's mmap
-    # module does not export the flag on all builds)
+    # one pinned page for the descriptor
     desc = mmap.mmap(-1, 4096, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     desc[0] = 0                                 # touch it
-    os.mlock(desc, 4096)
-    desc_pa = page_pa(desc)
-    print(f"descriptor buffer PA = 0x{desc_pa:x}")
+    import ctypes
+    view = ctypes.c_char.from_buffer(desc)
+    addr = ctypes.addressof(view)
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.mlock(ctypes.c_void_p(addr), 4096) != 0:
+        raise RuntimeError(f"mlock failed: errno {ctypes.get_errno()}")
+    desc_pa = page_pa(addr)
+    print(f"descriptor buffer VA = 0x{addr:x}, PA = 0x{desc_pa:x}")
 
     results = []
     ok_all = True
