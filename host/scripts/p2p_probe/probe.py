@@ -64,7 +64,7 @@ def wr32(mm, off, val):
 
 def c2h_read(addr, nbytes):
     """Read nbytes from card AXI address addr through the xdma C2H char device."""
-    with open("/dev/xdma0_C2H", "rb", buffering=0) as f:
+    with open("/dev/xdma0_c2h_0", "rb", buffering=0) as f:
         f.seek(addr)
         return f.read(nbytes)
 
@@ -104,7 +104,7 @@ def main():
 
     ident = rd32(bar2, H2C_ID)
     print(f"H2C ch0 identifier = 0x{ident:08x}")
-    if (ident & 0xFFFF0000) != 0x1FC20000:
+    if (ident >> 16) != 0x1FC0:
         print("  WARNING: identifier does not look like an XDMA H2C engine")
 
     # enable the engine (Run) with read-error and desc-error logging so a failure
