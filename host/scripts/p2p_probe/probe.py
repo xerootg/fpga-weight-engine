@@ -15,6 +15,7 @@
 #   sudo python3 probe.py
 import mmap
 import os
+import struct
 import sys
 import time
 
