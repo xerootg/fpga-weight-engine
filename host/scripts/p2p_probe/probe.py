@@ -20,7 +20,7 @@ import time
 
 FPGA_PCI   = "0000:04:00.0"
 PEER_PCI   = "0000:02:00.0"      # SK hynix PC611 NVMe, PCH root port 00:1a.0
-CSR_OFF    = 0x7000              # probe CSR offset inside BAR0 (p2p_probe_build.tcl)
+CSR_OFF    = 0x5000              # probe CSR offset inside BAR0 (p2p_probe_build.tcl)
 BAR0_LEN   = 0x8000
 BAR2_LEN   = 0x10000
 H2C_ID     = 0x0000

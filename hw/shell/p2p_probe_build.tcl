@@ -31,7 +31,7 @@ connect_bd_intf_net [get_bd_intf_pins axi_smc_1/M06_AXI] [get_bd_intf_pins fwe_p
 validate_bd_design
 save_bd_design
 set lite [get_bd_addr_spaces xdma_0/M_AXI_LITE]
-assign_bd_address -offset 0x00007000 -range 0x00001000 -target_address_space $lite \
+assign_bd_address -offset 0x00005000 -range 0x00001000 -target_address_space $lite \
     [get_bd_addr_segs fwe_probe_0/s_axi/reg0] -force
 puts "BUILDNOTE PROBE_CELLS_OK"
 
