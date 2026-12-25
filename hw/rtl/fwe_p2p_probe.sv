@@ -12,7 +12,7 @@ module fwe_p2p_probe (
     input  logic        aresetn,
 
     // CSR slave, on the BAR0 AXI-Lite fabric (axi_smc_1)
-    input  logic [11:2] s_axi_awaddr,
+    input  logic [11:0] s_axi_awaddr,
     input  logic        s_axi_awvalid,
     output logic        s_axi_awready,
     input  logic [31:0] s_axi_wdata,
@@ -22,7 +22,7 @@ module fwe_p2p_probe (
     output logic [1:0]  s_axi_bresp,
     output logic        s_axi_bvalid,
     input  logic        s_axi_bready,
-    input  logic [11:2] s_axi_araddr,
+    input  logic [11:0] s_axi_araddr,
     input  logic        s_axi_arvalid,
     output logic        s_axi_arready,
     output logic [31:0] s_axi_rdata,
@@ -42,14 +42,16 @@ module fwe_p2p_probe (
 );
 
   // ---- CSR ----
-  localparam logic [11:2] A_SRC_LO  = 10'h00 >> 2;
-  localparam logic [11:2] A_SRC_HI  = 10'h04 >> 2;
-  localparam logic [11:2] A_DST_LO  = 10'h08 >> 2;
-  localparam logic [11:2] A_DST_HI  = 10'h0c >> 2;
-  localparam logic [11:2] A_LEN     = 10'h10 >> 2;
-  localparam logic [11:2] A_CTRL    = 10'h14 >> 2;  // bit0: trigger (host writes 1, clears by writing 0)
-  localparam logic [11:2] A_STATUS  = 10'h18 >> 2;  // bit0: busy, bit1: descriptor accepted, bit2: ready seen
-  localparam logic [11:2] A_DBG     = 10'h1c >> 2;  // load-pulse count
+  // Address keys are the BYTE offsets the interface carries; the write executes one cycle
+  // after the W beat so a same-cycle AW+W pair still uses the freshly latched address.
+  localparam logic [11:0] A_SRC_LO  = 12'h000;
+  localparam logic [11:0] A_SRC_HI  = 12'h004;
+  localparam logic [11:0] A_DST_LO  = 12'h008;
+  localparam logic [11:0] A_DST_HI  = 12'h00c;
+  localparam logic [11:0] A_LEN     = 12'h010;
+  localparam logic [11:0] A_CTRL    = 12'h014;  // bit0: trigger (host writes 1, clears by writing 0)
+  localparam logic [11:0] A_STATUS  = 12'h018;  // bit0: busy, bit1: descriptor accepted, bit2: ready seen
+  localparam logic [11:0] A_DBG     = 12'h01c;  // [15:0] load-pulse count, [31:16] wreq count
 
   logic [31:0] src_lo, src_hi, dst_lo, dst_hi, len, dbg;
   logic        trigger, busy, accepted, ready_seen, fired;
@@ -75,24 +77,31 @@ module fwe_p2p_probe (
   assign s_axi_awready = !aw_full;
   assign s_axi_wready  = !w_full;
 
-  logic [11:2] awaddr_q, araddr_q;
+  logic [11:0] awaddr_q, araddr_q;
+  logic [31:0] wdata_q;
+  logic        wpend;
   always_ff @(posedge aclk) begin
     if (!aresetn) begin
       src_lo <= 32'd0; src_hi <= 32'd0; dst_lo <= 32'd0; dst_hi <= 32'd0;
       len    <= 32'd0; dbg    <= 32'd0;
       trigger<= 1'b0;  busy   <= 1'b0; accepted <= 1'b0; ready_seen <= 1'b0;
-      fired  <= 1'b0;
+      fired  <= 1'b0;  wpend <= 1'b0; wdata_q <= 32'd0;
       awaddr_q <= '0;  araddr_q <= '0;
     end else begin
       if (awreq) awaddr_q <= s_axi_awaddr;
       if (wreq) begin
+        wdata_q <= s_axi_wdata;
+        wpend   <= 1'b1;
+        dbg[31:16] <= dbg[31:16] + 16'd1;
+      end else if (wpend) begin
+        wpend <= 1'b0;
         case (awaddr_q)
-          A_SRC_LO: src_lo <= s_axi_wdata;
-          A_SRC_HI: src_hi <= s_axi_wdata;
-          A_DST_LO: dst_lo <= s_axi_wdata;
-          A_DST_HI: dst_hi <= s_axi_wdata;
-          A_LEN:    len    <= s_axi_wdata;
-          A_CTRL:   trigger<= s_axi_wdata[0];
+          A_SRC_LO: src_lo <= wdata_q;
+          A_SRC_HI: src_hi <= wdata_q;
+          A_DST_LO: dst_lo <= wdata_q;
+          A_DST_HI: dst_hi <= wdata_q;
+          A_LEN:    len    <= wdata_q;
+          A_CTRL:   trigger<= wdata_q[0];
           default: ;
         endcase
       end
