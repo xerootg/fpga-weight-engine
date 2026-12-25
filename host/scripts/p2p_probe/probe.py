@@ -38,8 +38,10 @@ def bar_path(pci, idx):
 
 
 def bar_base(pci, idx):
-    with open(bar_path(pci, idx)) as f:
-        line = f.readline().split()
+    # the text table lives in `resource`; `resourceN` is the raw BAR window itself
+    with open(f"/sys/bus/pci/devices/{pci}/resource") as f:
+        lines = f.readlines()
+    line = lines[idx].split()
     start = int(line[0], 16)
     end = int(line[1], 16)
     return start, end - start + 1
