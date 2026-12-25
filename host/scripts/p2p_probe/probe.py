@@ -124,17 +124,25 @@ def main():
     print(f"H2C control: 0x{ctrl:08x} -> 0x{rd32(bar2, H2C_CTRL):08x}")
 
     # control shot: engine reads host RAM twice; two identical results prove the
-    # engine, its AXI path and host-routed reads all work before we blame the peer
+    # engine, its AXI path and host-routed reads all work before we blame the peer.
+    # SWAPPED=True uses the observed bypass orientation (the engine took the PCIe-side
+    # address from the dst_addr field: every descriptor UR'd regardless of src_addr,
+    # including reads of host RAM - see the 2026-12-24 probe log).
+    SWAPPED = True
     kpa = kernel_code_pa()
     if kpa:
-        d1 = probe_shot(bar0, bar2, kpa, DST_ADDR, b"")
-        d2 = probe_shot(bar0, bar2, kpa, DST_ADDR, b"") if d1 else None
+        if SWAPPED:
+            d1 = probe_shot(bar0, bar2, DST_ADDR, kpa, b"")
+            d2 = probe_shot(bar0, bar2, DST_ADDR, kpa, b"") if d1 else None
+        else:
+            d1 = probe_shot(bar0, bar2, kpa, DST_ADDR, b"")
+            d2 = probe_shot(bar0, bar2, kpa, DST_ADDR, b"") if d1 else None
         if d1 and d2 and d1 == d2 and any(d1):
-            print(f"\ncontrol (host RAM @ 0x{kpa:x}): two reads identical "
+            print(f"\ncontrol (host RAM @ 0x{kpa:x}, swapped={SWAPPED}): two reads identical "
                   f"({d1.hex()}) -> engine + host-routed path WORKS")
             control_ok = True
         else:
-            print(f"\ncontrol (host RAM @ 0x{kpa:x}): d1={d1 and d1.hex()} "
+            print(f"\ncontrol (host RAM @ 0x{kpa:x}, swapped={SWAPPED}): d1={d1 and d1.hex()} "
                   f"d2={d2 and d2.hex()} -> engine/path BROKEN, peer result not attributable")
             control_ok = False
     else:
@@ -147,7 +155,10 @@ def main():
         pre = c2h_read(DST_ADDR, LEN)
         print(f"\nprobe offset 0x{off:02x}: peer reference = 0x{reference:08x}, "
               f"DDR4 pre = {pre.hex()}")
-        data = probe_shot(bar0, bar2, peer_base + off, DST_ADDR, pre)
+        if SWAPPED:
+            data = probe_shot(bar0, bar2, DST_ADDR, peer_base + off, pre)
+        else:
+            data = probe_shot(bar0, bar2, peer_base + off, DST_ADDR, pre)
         if data is None:
             results.append((off, False, None))
             continue
