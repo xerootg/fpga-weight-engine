@@ -27,7 +27,7 @@ connect_bd_net [get_bd_pins xdma_0/h2c_dsc_byp_src_addr_0] [get_bd_pins fwe_prob
 connect_bd_net [get_bd_pins xdma_0/h2c_dsc_byp_dst_addr_0] [get_bd_pins fwe_probe_0/h2c_dsc_byp_dst_addr]
 connect_bd_net [get_bd_pins xdma_0/h2c_dsc_byp_len_0]      [get_bd_pins fwe_probe_0/h2c_dsc_byp_len]
 connect_bd_net [get_bd_pins xdma_0/h2c_dsc_byp_ctl_0]      [get_bd_pins fwe_probe_0/h2c_dsc_byp_ctl]
-connect_bd_intf_net [get_bd_intf_pins axi_smc_1/M07_AXI] [get_bd_intf_pins fwe_probe_0/s_axi]
+connect_bd_intf_net [get_bd_intf_pins axi_smc_1/M06_AXI] [get_bd_intf_pins fwe_probe_0/s_axi]
 validate_bd_design
 save_bd_design
 set lite [get_bd_addr_spaces xdma_0/M_AXI_LITE]
