@@ -73,12 +73,11 @@ def c2h_read(addr, nbytes):
 
 
 def build_descriptor(buf, src, dst):
-    # 0x00: magic | rsv[1:0] | nxt_adj[5:0] | control[7:0] (bit0 = Stop)
-    struct.pack_into("<H", buf, 0, MAGIC)
-    buf[2] = 0x00                                    # rsv + nxt_adj = 0
-    buf[3] = 0x01                                    # control: Stop = 1 (terminate the list)
-    struct.pack_into("<I", buf, 4, LEN)              # 4'h0, len[27:0]
-    struct.pack_into("<Q", buf, 8, src)              # src_adr: PCIe side
+    # word 0 = {magic[15:0] = 0xAD4B, extra_adj, control[7:0]} - the driver writes it as
+    # one 32-bit LE word: 0xAD4B0000 | control, bit0 = Stop (libxdma DESC_MAGIC)
+    struct.pack_into("<I", buf, 0, 0xAD4B0000 | 0x01)
+    struct.pack_into("<I", buf, 4, LEN)              # bytes: len[27:0]
+    struct.pack_into("<Q", buf, 8, src)              # src_adr: PCIe side (H2C)
     struct.pack_into("<Q", buf, 16, dst)             # dst_adr: card AXI side
     struct.pack_into("<Q", buf, 24, 0)               # nxt_adr unused with Stop
 
