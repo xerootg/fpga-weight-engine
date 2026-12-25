@@ -4,13 +4,15 @@ Written 2026-12-24. Feasibility study only - no build. Owner's goal: the Samsung
 (Gen5 x4 NVMe) going into the bench box (seattle-4, XPS 8950) becomes a store the FPGA controls
 directly, bypassing the CPU, as a KV/weight store/cache for the fwe datapath.
 
-**Verdict up front: feasible, with one hard constraint and one config change.** The card has a
-single PCIe hard block and it is already used by XDMA, so the FPGA can never be the drive's PCIe
-root port on this part. The workable architecture is PCIe peer-to-peer through the host fabric:
-the drive stays in the host's second M.2 slot (Gen4 x4 there), and the FPGA - as an endpoint -
-issues NVMe doorbell/completion traffic to the drive's BAR and receives drive DMA into its own
-memory. Reference design with the same shape, proven on real hardware: `mcrl/NVMe` (BSD-3).
-No hardware purchase is required.
+**Verdict up front (updated 2026-12-24 after the U1 probe): not feasible on this bench without
+new hardware.** The card has a single PCIe hard block and it is already used by XDMA, so the
+FPGA can never be the drive's PCIe root port on this part; and the U1 probe measured that the
+Z690 root complex refuses to route peer traffic between its own root ports (Unsupported Request
+on a peer-BAR read, section 6), which kills the endpoint-P2P alternative too. What the study
+established that survives: the survey (mcrl/NVMe as the reference for a root-port design), the
+drive and slot facts (the 9100 PRO works as a Gen4 x4 host drive in the free M.2 slot, nothing
+to buy), and working probe tooling. The CPU-free NVMe path needs a card with a second PCIE4
+block (e.g. xcku15p-class, mcrl/NVMe BSD-3 as the controller), a PCIe switch, or a server host.
 
 ## 1. Hardware facts (measured or read from the build in hand)
 
@@ -79,28 +81,30 @@ write 2.4-2.43 GB/s, SSD-bound; their datapath itself runs at line rate** (READM
 Their measured caveats transfer: at QD>1 their 980 PRO coalesced reads (posted CQEs without
 transferring payloads) - for a latency-focused KV/weight store QD1 is the operating point anyway.
 
-Shell changes, in three stages:
+Shell changes, in three stages - **stages D1/D2 are moot on this board (U1 failed; kept for
+the record and for a future board that does route P2P)**:
 
 | stage | change | what it buys | cost |
 |---|---|---|---|
 | D0 (today) | - | host-driven everything; kernel/SPDK in the loop | - |
-| D1 | enable `xdma_axilite_slave` (AXI-Lite -> PCIe outbound bridge with AXIBAR2PCIEBAR windows) | FPGA logic can ring doorbells and poll CQs itself: CPU leaves the control loop | one XDMA config change + shell revalidation; NVMe-issuer RTL (small FSM + CSR, ported from mcrl's `nvme_driver.sv` concepts) |
-| D2 | + PCIe-to-AXI-MM aperture (drive DMAs into card DDR4) | CPU leaves the data path too: drive completions land in card DDR4, engine consumes locally | XDMA AXI-MM bridge config (PG195: exact support in Advanced mode to verify) or a PG194 AXI-PCIe bridge redesign; PRP/p2pdma software for the address handoff |
+| D1 | FPGA-issued doorbells. **Not `xdma_axilite_slave`** - PG195 is explicit that the XDMA's AXI4-Lite Slave reaches internal registers only and generates no host requests. The only fabric-initiated outbound path in Advanced mode is the H2C engine with `dsc_bypass_rd` descriptors (measured: URs every read, 2026.1 - see the U1 section). A Bridge-mode (PG194-style) shell has a true AXI->PCIe master. | CPU leaves the control loop | shell mode change + NVMe-issuer RTL |
+| D2 | + PCIe-to-AXI-MM aperture ("PCIe to AXI Bridge Master" BAR) so drive DMAs land in card DDR4 | CPU leaves the data path too | aperture config or PG194 redesign; PRP/p2pdma software |
 
-D1 already delivers the headline property (deterministic, CPU-free command issue). D2 removes
-the host-RAM bounce; it is where the real engineering is. The drive's Gen4 x4 link (7.88 GB/s
-line) is faster than every path the FPGA can offer it on this box (card link Gen3 x4, ~3.4 GB/s
-measured DMA), so the FPGA link stays the bottleneck in every stage - the drive choice is not
-wasted, it headrooms the future CPU-side and multi-drive uses.
+The drive's Gen4 x4 link (7.88 GB/s line) is faster than every path the FPGA can offer it on
+this box (card link Gen3 x4, ~3.4 GB/s measured DMA) - the drive choice is not wasted, it
+headrooms a future board and the host-side uses.
 
-### C. Host-routed P2P caveat
+### C. Host-routed P2P caveat - **measured on 2026-12-24: it does not traverse on this board**
 
-Both devices under one PCH is the friendly case, but Intel does not document PCH root-port
-peer forwarding, and vendor root complexes are known to vary here (Linux `pci_p2pdma` classifies
-this as "P2P through root complex / host bridge"). **Open question U1, one-day test** (section 6).
-If the PCH refuses P2P, fallback is D1-with-drive-DMA-to-host-RAM (kernel `pci_p2pdma`-free:
-data still transits host RAM; CPU out of the control loop but one copy remains), or moving the
-card to the CPU x16 slot (occupied by the GPU - only if fwe-serve ever moves off it).
+Both devices under one PCH is the friendly case in theory, but Intel does not document PCH
+root-port peer forwarding, and the U1 probe (section 6, measured this day) settled it: the
+Z690 root complex returns **Unsupported Request** for a peer-BAR memory read issued by the
+FPGA, while the same engine read of host RAM completes with exact data. **Architecture B is
+not viable on seattle-4 as-built.** What remains on this box: the drive talks to host RAM
+(normal NVMe) and the FPGA talks to host RAM (normal XDMA DMA) - the CPU/kernel stays in the
+loop between them. The CPU-free designs need hardware this bench does not have: a card with a
+second PCIE4 block (root-port arch A), a PCIe switch chip between the slot and the two
+devices, or a host board whose root complex forwards peer traffic (server-class).
 
 ## 3. Open-source NVMe host controller survey
 
@@ -162,24 +166,67 @@ card DDR4 on FPGA-issued commands. Consequences for the M2 calculus:
 
 | # | unknown | how to resolve |
 |---|---|---|
-| U1 | Does the Z690 PCH forward P2P memory TLPs between its own root ports (RP#1 FPGA <-> RP#25 drive)? | One-day test, no drive needed for a first probe: XDMA H2C descriptor targeting any other PCH device's BAR (the PC611's BAR0 exists today). Then with the drive: host sets up admin queues, FPGA rings a doorbell via D1's bridge, watch the drive fetch. |
-| U2 | Can XDMA's DMA engines target a peer BAR at all (descriptor addresses beyond host RAM), or is outbound strictly the D1 AXI-Lite bridge? | PG195 review + the same U1 probe. Determines whether doorbells can ride the DMA engines (faster, batched) or must go single-beat over AXI-Lite. |
+| U1 | Does the Z690 PCH forward P2P memory TLPs between its own root ports (RP#1 FPGA <-> RP#25 drive)? | **RESOLVED 2026-12-24: NO** - see the U1 probe result below. |
+| U2 | Can XDMA's DMA engines target a peer BAR at all (descriptor addresses beyond host RAM), or is outbound strictly the D1 AXI-Lite bridge? | **Moot on this board** (U1 failed before routing is even reached); the XDMA descriptor-bypass findings below stand on their own. |
 | U3 | Does XDMA 4.2 in Advanced mode support the PCIe->AXI-MM aperture (drive DMA into card DDR4), or does D2 need the PG194 AXI-PCIe bridge replacing XDMA? | PG195 parameter review; if absent, scope D2 as a shell-v2 (PG194 bridge + own DMA engines) - bigger, still bounded. |
-| U4 | 9100 PRO measured Gen4-fallback bandwidth and QD1 latency on this box; kernel-vs-D1 tail comparison. | On arrival: fio/SPDK baseline, then the U1 rig. |
-| U5 | Linux p2pdma + nvme P2P state on this kernel for the address handoff (PRPs pointing into an FPGA aperture need either p2pdma, IOMMU passthrough for the drive, or mcrl-style FPGA-held queues which sidestep it). | Kernel config check + small p2pdma test; mcrl's inverted-queue model is the fallback that needs no kernel P2P support. |
-| U6 | Which GTY quad the QSFP uses (board schematic; constraints in fpga_sio do not show it) - matters only if a future D3 ever wants a direct-attach second link on a part that has a spare PCIE4 block. | fpga_sio schematic. |
+| U4 | 9100 PRO measured Gen4-fallback bandwidth and QD1 latency on this box; kernel-vs-D1 tail comparison. | On arrival: fio/SPDK baseline. |
+| U5 | Linux p2pdma + nvme P2P state on this kernel for the address handoff. | Moot on this board unless the host or switch topology changes (see U1). |
+| U6 | Which GTY quad the QSFP uses (board schematic; constraints in fpga_sio do not show it) - matters only if a future direct-attach second link on a part that has a spare PCIE4 block. | fpga_sio schematic. |
+
+## U1 probe result (measured 2026-12-24, no drive needed)
+
+Setup: probe bitstream (plain M4 shell + `fwe_p2p_probe` CSR, branch `m2/packed-dsp-core`),
+`intel_iommu=off` (reboot - the IOMMU would otherwise fault the probe TLP before the routing
+question), card in PCH RP#1, PC611 (boot drive) BAR0 @ 0x82e00000 behind PCH RP#25 (window
+0x82e00000-0x82efffff, contains it exactly). ACS on both PCH root ports: `ReqRedir+
+CmpltRedir+ UpstreamFwd+`, capability `DirectTrans-` - PCH-internal peer forwarding does not
+exist on this chipset; every peer TLP is forced upstream to the root complex.
+
+Result, with the XDMA H2C engine itself issuing the reads (descriptor hand-built in mlocked
+host RAM, PA via pagemap, submitted through the SGDMA fetch registers - `host/scripts/p2p_probe/probe_manual.py`):
+
+- **Control**: engine reads of host RAM (kernel text, 16 B) complete and return identical
+  bytes on repeated reads - the engine, its descriptor fetch, the read TLPs, completions and
+  the DDR4 write-back all work.
+- **Peer read**: `BAR0+0x00` and `+0x08` of the PC611 -> engine status `0x200` =
+  **read_error Unsupported Request**; no data. Repeated across offsets.
+
+Conclusion: the root complex does not forward a peer device's memory read down to another
+root port's device on this board. Same decode applies to posted writes (doorbells) - dropped
+silently; untested by choice (the probe is read-only toward the peer). **FPGA-direct NVMe
+control on this bench requires different hardware** (arch A's second PCIE4 block, a PCIe
+switch, or a server-class host).
+
+XDMA gotchas found on the way (2026.1, xdma 4.2):
+
+- `CONFIG.dsc_bypass_rd 0001` (H2C channel descriptor bypass): the bypass port accepts
+  fabric descriptors, but **every bypass-submitted H2C read returned UR - including reads of
+  host RAM** - and a bypass-enabled channel ignores the driver's own descriptor fetch
+  entirely (driver H2C times out). The bypass path was abandoned for the probe; the manual
+  SGDMA-descriptor route above works and is the reusable tool.
+- Descriptor word 0 is one 32-bit LE word: `0xAD4B0000 | control` (libxdma `DESC_MAGIC`);
+  writing the magic as split bytes yields `MAGIC_STOPPED` (status 0x10).
+- BAR2 = the XDMA config BAR (H2C ch0 at 0x0000, config block at 0x3000); H2C SGDMA
+  descriptor-list registers at 0x4080/0x4084/0x4088; completed count 0x0048.
 
 Hardware to buy for this study: **nothing.** The drive goes into the existing free M.2 slot;
 all D1 work is a config flag + RTL; D2's worst case is a shell redesign with no new parts.
 (A later multi-drive or direct-attach direction would be the first thing to need new hardware:
 a board with a second PCIE4 block.)
 
-## 7. Recommendation
+## 7. Recommendation (updated by the U1 probe)
 
-1. Accept D1 as the first build target once the drive is installed: enable `xdma_axilite_slave`,
-   port the mcrl bring-up/doorbell FSMs to an endpoint issuer, run U1/U2/U4 measurements.
-2. Decide D2 (aperture into card DDR4) on U3's answer before writing any of it.
+1. **Do not build D1/D2 for this bench** - the U1 probe measured that the Z690 root complex
+   does not route peer traffic between its own root ports (UR on the peer read; ACS
+   `DirectTrans-`, `ReqRedir+`). FPGA-direct NVMe control needs one of: a card with a second
+   PCIE4 hard block (root-port arch A - the mcrl/NVMe shape), a PCIe switch chip on the bench,
+   or a server-class host board.
+2. The 9100 PRO still lands in the free M.2 slot as a fast host drive (Gen4 x4); the FPGA keeps
+   its normal DMA path to host RAM. A weight-store tier that bypasses the CPU is a hardware
+   decision, not an RTL one.
 3. Keep the M2 DSP work parked; this direction does not reopen it.
+4. Keep `host/scripts/p2p_probe/` (both variants) - the manual-descriptor probe is reusable
+   for any future P2P question, and the probe bitstream tcl is the seed of a Bridge-mode shell.
 
 Sources: Samsung 9100 PRO datasheet Rev 1.0 (Jan 2025, downloaded PDF); Dell XPS 8950 service
 manual (two M.2 slots); seattle-4 `lspci -vv` link caps (2026-12-24); Vivado 2026.1 device data
