@@ -32,7 +32,7 @@ validate_bd_design
 save_bd_design
 set lite [get_bd_addr_spaces xdma_0/M_AXI_LITE]
 assign_bd_address -offset 0x00007000 -range 0x00001000 -target_address_space $lite \
-    [get_bd_addr_segs fwe_probe_0/s_axi/Reg] -force
+    [get_bd_addr_segs fwe_probe_0/s_axi/reg0] -force
 puts "BUILDNOTE PROBE_CELLS_OK"
 
 generate_target all [get_files XCKU5P_SINGLE_QSFP_dma_ddr4.bd]
