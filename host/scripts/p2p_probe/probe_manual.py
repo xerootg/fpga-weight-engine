@@ -123,7 +123,7 @@ def main():
     # one pinned page for the descriptor (MAP_LOCKED via mlock below; Python's mmap
     # module does not export the flag on all builds)
     desc = mmap.mmap(-1, 4096, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    desc[0] = b"\0"                             # touch it
+    desc[0] = 0                                 # touch it
     os.mlock(desc, 4096)
     desc_pa = page_pa(desc)
     print(f"descriptor buffer PA = 0x{desc_pa:x}")
