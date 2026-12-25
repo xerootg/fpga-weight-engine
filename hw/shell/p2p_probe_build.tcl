@@ -13,7 +13,7 @@ if {$mode ne "validate"} { error "p2p_probe_build.tcl requires build_fwe.tcl to 
 
 # ---- IP changes first, then revalidate so the new pins exist ----
 # dsc_bypass_rd is a per-channel hex mask; bit0 = H2C channel 0 descriptor bypass
-set_property CONFIG.dsc_bypass_rd 1 [get_bd_cells xdma_0]
+set_property CONFIG.dsc_bypass_rd 0001 [get_bd_cells xdma_0]
 set_property CONFIG.NUM_MI 7 [get_bd_cells axi_smc_1]
 validate_bd_design
 
