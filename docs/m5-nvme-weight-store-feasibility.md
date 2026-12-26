@@ -87,7 +87,7 @@ the record and for a future board that does route P2P)**:
 | stage | change | what it buys | cost |
 |---|---|---|---|
 | D0 (today) | - | host-driven everything; kernel/SPDK in the loop | - |
-| D1 | FPGA-issued doorbells. **Not `xdma_axilite_slave`** - PG195 is explicit that the XDMA's AXI4-Lite Slave reaches internal registers only and generates no host requests. The only fabric-initiated outbound path in Advanced mode is the H2C engine with `dsc_bypass_rd` descriptors (measured: URs every read, 2026.1 - see the U1 section). A Bridge-mode (PG194-style) shell has a true AXI->PCIe master. | CPU leaves the control loop | shell mode change + NVMe-issuer RTL |
+| D1 | FPGA-issued doorbells. **Not `xdma_axilite_slave`** - PG195 is explicit that the XDMA's AXI4-Lite Slave reaches internal registers only and generates no host requests. The only fabric-initiated outbound path in Advanced mode is the H2C engine with `dsc_bypass_rd` descriptors (root-caused + working for host-RAM targets 2026-12-25 - see the XDMA gotchas section; peer targets still die at the root complex per U1). A Bridge-mode (PG194-style) shell has a true AXI->PCIe master. | CPU leaves the control loop | shell mode change + NVMe-issuer RTL |
 | D2 | + PCIe-to-AXI-MM aperture ("PCIe to AXI Bridge Master" BAR) so drive DMAs land in card DDR4 | CPU leaves the data path too | aperture config or PG194 redesign; PRP/p2pdma software |
 
 The drive's Gen4 x4 link (7.88 GB/s line) is faster than every path the FPGA can offer it on
@@ -199,11 +199,23 @@ switch, or a server-class host).
 
 XDMA gotchas found on the way (2026.1, xdma 4.2):
 
-- `CONFIG.dsc_bypass_rd 0001` (H2C channel descriptor bypass): the bypass port accepts
-  fabric descriptors, but **every bypass-submitted H2C read returned UR - including reads of
-  host RAM** - and a bypass-enabled channel ignores the driver's own descriptor fetch
-  entirely (driver H2C times out). The bypass path was abandoned for the probe; the manual
-  SGDMA-descriptor route above works and is the reusable tool.
+- `CONFIG.dsc_bypass_rd 0001` (H2C channel descriptor bypass): **root-caused 2026-12-25 with
+  PG195 v4.2 text and a working retest** (`host/scripts/p2p_probe/probe_bypass.py`). The
+  original "URs every read" was two stacked misconfigurations, not an IP bug:
+  1. The channel Run bit was never set - PG195 Table 35: "Before the channel accepts
+     descriptors, the Control register Run bit must be set", and the stock driver leaves Run
+     cleared outside its own transfers. With Run set before the load pulse, bypass-submitted
+     reads of host RAM return correct data (verified twice, identical kernel bytes).
+  2. Error logging is gated by Control[13:9] (`ie_read_error`): with Run-only, a UR
+     completion is not logged (status stays clean), the engine keeps running, and writes its
+     stale data buffer to dst - the "clean status + zeros" seen on MMIO-target reads. The
+     driver's SGDMA path sets the ie bits, which is why it logged 0x200 (UR) cleanly.
+  Remaining quirk: on the bypass path, MMIO-target reads (peer BARs, the FPGA's own BAR2)
+  either hang the engine (no completion, status busy) or complete with zero data, even with
+  the ie bits set - driver IRQ interference suspected. The U1 verdict does not depend on
+  this: the SGDMA path issues the same TLPs and measured UR cleanly. A bypass-enabled
+  channel also ignores the driver's own descriptor fetch (driver H2C times out) - expected
+  per PG195, the driver has no bypass support.
 - Descriptor word 0 is one 32-bit LE word: `0xAD4B0000 | control` (libxdma `DESC_MAGIC`);
   writing the magic as split bytes yields `MAGIC_STOPPED` (status 0x10).
 - BAR2 = the XDMA config BAR (H2C ch0 at 0x0000, config block at 0x3000); H2C SGDMA
