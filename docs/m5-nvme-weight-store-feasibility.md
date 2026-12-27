@@ -4,17 +4,23 @@ Written 2026-12-24. Feasibility study only - no build. Owner's goal: the Samsung
 (Gen5 x4 NVMe) going into the bench box (seattle-4, XPS 8950) becomes a store the FPGA controls
 directly, bypassing the CPU, as a KV/weight store/cache for the fwe datapath.
 
-**Verdict up front (updated 2026-12-27 after CPU PEG slot swap + BIOS P2P tweaks): FEASIBLE for
-writes-only peer-to-peer on the existing XPS 8950 host — no PCIe switch card needed.**
-With the KU5P card moved into the CPU x16 slot (`00:01.0` PEG10, full Gen3 x8) alongside the
-Samsung 9100 PRO on CPU M.2 (`00:06.0` PEG60, Gen4 x4), and CPU root-port `P2P Support` enabled
-+ `ACS` disabled via BIOS (`SaSetup`), hardware measurements confirm **bidirectional peer memory
-writes work with zero AER errors** (both NVMe→FPGA 64-bit BAR above 4 GB and FPGA→NVMe BAR0
-doorbell writes), while **peer reads return Unsupported Request (`0x200`)** per Intel 12th-gen
-Vol 2 sec 2.15. That enables the full writes-only NVMe-to-FPGA read path (SQ + PRP lists in host
-RAM; CQ + data buffers in FPGA BAR/DDR4; doorbells rung directly by the FPGA; Gen3 x8 ~6.5 GB/s
-ceiling). The earlier 2026-12-24 negative verdict applied only to the PCH-attached topology (Intel
-600-series PCH does not support P2P writes or reads).
+**Verdict up front (updated 2026-12-27 after DDR4-BAR build + live NVMe->DDR4 benchmark): PROVEN
+AND MEASURED on the existing XPS 8950 host — stop at design (a) host-orchestrated P2P.**
+With the KU5P in the CPU x16 slot (`00:01.0` PEG10, full Gen3 x8, `MaxPayload=256 B`) alongside
+the Samsung 9100 PRO on CPU M.2 (`00:06.0` PEG60, Gen4 x4), CPU root-port `P2P Support` enabled
++ `ACS` disabled in BIOS, and a 256 MiB 64-bit prefetchable `M_AXI_BYPASS` `BAR4` wired into
+card DDR4 (`WNS=+0.045 ns`, `WHS=+0.010 ns`), **direct NVMe->FPGA DDR4 transfers are 100%
+bit-exact (64 MiB SHA-256 verified, 0 AER errors)**, delivering **4.55 GB/s measured** peak
+sequential fill (QD=4, 128 KiB IOs; **3.75 GB/s measured** at QD=1) with **zero bytes touching
+host DDR5** and **73.7 us measured** 128 KiB QD1 p50 latency (**25.9% faster** than the
+**99.5 us measured** host-RAM relay). Under concurrent `fwe_0` streaming (**9.83 GB/s measured**
+alone), the single 32-bit DDR4 bus splits into **6.85 GB/s measured** engine read + **2.69 GB/s
+measured** NVMe fill (**9.54 GB/s derived** combined = **89.5% derived** of the 10.66 GB/s pin
+ceiling), confirming DDR4 is a time-sliced staging tier. Architecture stops at **(a)
+host-orchestrated P2P** ("host-submitted control, NVMe-driven bulk data": `SQ + PRP + CQ` in
+cached host RAM, payload to `BAR4`), keeping the **host-RAM relay (5.14 GB/s measured)** as the
+fallback for hosts without P2P bits, dropping **(b) autonomous FPGA NVMe RTL**, and parking
+**(c) BAR4->URAM/BRAM FIFO** for >32 GB capacity-overflow or 4-DIMM boards.
 
 ## 1. Hardware facts (measured or read from the build in hand)
 
@@ -291,6 +297,121 @@ Measured hardware results (all three tests clean, zero AER errors across `00:01.
   window registers (`0x24/0x28/0x2c`) match Linux's assigned 64-bit BAR0 range.
 - **Next hardware step:** expose an AXI-MM PCIe->DDR4 BAR (XDMA CQ bypass / AXI bridge master)
   in the bitstream so the 9100 PRO DMA-writes weight blocks directly into card DDR4 at full speed.
+
+## 9. 2026-12-27 live DDR4-BAR bitstream + NVMe->DDR4 benchmark results
+
+### Bitstream (`hw/shell/p2p_ddr4_bar_build.tcl`)
+
+Built on top of the M4 engine shell (DDR4-2666 + `Strict` ordering + `r_channel` depth=62 patch)
+by enabling XDMA 4.2 `M_AXI_BYPASS` (`CONFIG.axist_bypass_en=true`, 256-bit AXI4-MM @ 250 MHz,
+`NUM_WRITE_OUTSTANDING=8`, `BAR4` = 256 MiB 64-bit prefetchable mapped to DDR4 `0x0000_0000`
+via `axi_smc` `S02_AXI`):
+
+- **Timing & utilization (measured, Vivado 2026.1):** `WNS = +0.045 ns`, `WHS = +0.010 ns`
+  (`TNS = 0.000`, `THS = 0.000`); `108,288` CLB LUTs (`49.91%`), `100,691` FFs (`23.20%`),
+  `138 / 480` BRAM tiles (`28.75%`), `0 / 64` URAM, `118 / 1,824` DSPs (`6.47%`).
+- **PCIe enumeration (measured, `lspci -vv`):** `BAR0` = 32 KiB 64-bit pref (`0x4110000000`),
+  `BAR2` = 64 KiB 64-bit non-pref (`0x81300000`), `BAR4` = 256 MiB 64-bit pref (`0x4100000000`),
+  `LnkSta: Speed 8GT/s, Width x8`, `MaxPayload 256 bytes` on `00:01.0`, `01:00.0`, `00:06.0`,
+  `02:00.0`. Hot-rescan note: widen `00:01.0`'s hardware prefetchable window (`0x24/0x28/0x2c`)
+  to 512 MiB and remove/rescan `00:01.0` with `power/control=on` so Linux assigns the 256 MiB
+  `BAR4` without a reboot.
+
+### Correctness & integrity (measured, `host/scripts/p2p_probe/bench_nvme_p2p_ddr4.py`)
+
+- **Phase 0:** `FWE_ID = 0x46574531` (`"FWE1"`), `MIG_STATUS = 0x0000a501` (MIG tap + patches
+  confirmed active in silicon); 4 KiB CPU `BAR4` <-> XDMA H2C/C2H round-trip **0 bytes differ**.
+- **Phase 1:** 4 KiB NVMe `Identify Controller` with `PRP1 = BAR4` -> read back via XDMA C2H:
+  **4,096 / 4,096 bytes identical** (`'Samsung SSD 9100 PRO 1TB'`).
+- **Phase 2:** **64 MiB** NVMe READ (512 x 128 KiB IOs, PRP lists in pinned host RAM, payloads
+  to `BAR4` DDR4 `0x0..0x03FF_FFFF`) -> read back via XDMA C2H: **0 / 64 MiB mismatches**
+  (`SHA-256` prefix `5b866a747b29870a` exact match).
+- **Phase 3:** IO Completion Queue placed at `BAR4 + 0x0FF0_0000` alongside 4 KiB data at
+  `BAR4 + 0x0`: drive DMA-wrote **both** the 4 KiB payload and 16 B CQE directly into card DDR4
+  (verified via bounded XDMA C2H readback, no uncached `BAR4` MMIO spin).
+- **AER:** `CLEAN` (zero correctable or uncorrectable errors on `00:01.0`, `01:00.0`, `00:06.0`,
+  `02:00.0` across the entire run; `DisINTx+` and `INTMS=0xFFFFFFFF` masked while `nvme` unbound;
+  `m4-fix-wns0.051` restored and verified afterwards).
+
+### Measured QD1 latency (1,000 iterations/point; freshly-seeded 256 MiB region is SLC-cached)
+
+All latency percentiles below are **measured** (`time.perf_counter_ns()`); delta columns are
+**derived** from the measured p50 values:
+
+| Workload | IO size | Direct P2P -> BAR4 DDR4 (p50 / p95 / p99 us, measured) | Host RAM baseline (p50 / p95 / p99 us, measured) | Host-RAM Relay: NVMe -> RAM -> XDMA H2C (p50 / p95 / p99 us, measured) | P2P vs Relay p50 delta (derived) |
+|---|---|---|---|---|---|
+| `seeded-SLC-rand` | 4 KiB | 34.2 / 40.6 / 44.1 | 33.7 / 34.2 / 35.2 | 39.4 / 40.1 / 40.7 | -5.2 us (-13.2%) |
+| `seeded-SLC-rand` | 16 KiB | 41.7 / 42.3 / 47.2 | 41.8 / 42.3 / 43.0 | — | — |
+| `seeded-SLC-rand` | 64 KiB | 70.0 / 70.6 / 70.9 | 70.0 / 70.6 / 70.9 | — | — |
+| `seeded-SLC-rand` | 128 KiB | 73.7 / 74.1 / 77.8 | 73.6 / 74.2 / 77.0 | 99.5 / 100.3 / 104.2 | -25.8 us (-25.9%) |
+| `seeded-SLC-seq` | 4 KiB | 6.4 / 6.6 / 7.6 | 6.4 / 6.6 / 14.4 | — | — |
+| `seeded-SLC-seq` | 16 KiB | 9.1 / 9.5 / 41.6 | 9.1 / 9.3 / 41.4 | — | — |
+| `seeded-SLC-seq` | 64 KiB | 20.0 / 20.2 / 69.7 | 16.0 / 16.3 / 69.8 | — | — |
+| `seeded-SLC-seq` | 128 KiB | 34.5 / 34.8 / 73.3 | 25.3 / 25.5 / 73.4 | — | — |
+| `dealloc-zero-seq` | 4 KiB | 7.0 / 7.1 / 7.4 | 6.9 / 7.1 / 8.6 | — | — |
+| `dealloc-zero-seq` | 128 KiB | 34.8 / 35.1 / 38.2 | 25.7 / 26.0 / 32.9 | — | — |
+
+Key latency takeaways:
+- At 4 KiB–128 KiB random QD1, **Direct P2P matches Host RAM within 0.0–0.5 us** (the PEG60->PEG10
+  root-complex hop cost is sub-microsecond) and beats the two-hop Host-RAM Relay by **5.2 us
+  (13.2%)** at 4 KiB and **25.8 us (25.9%)** at 128 KiB.
+
+### Measured sequential bandwidth & 32-bit DDR4 contention (1,024 MiB/point)
+
+All throughput columns are **measured** (`10^9 B/s` GB/s and `2^30 B/s` GiB/s); ratios and
+combined sums are **derived**:
+
+| Path / Queue depth (IO size) | Direct P2P -> BAR4 DDR4 (GB/s / GiB/s, measured) | Host RAM baseline (GB/s / GiB/s, measured) | P2P / Host RAM (derived) |
+|---|---|---|---|
+| QD=1 (128 KiB) | 3.75 / 3.49 | 5.08 / 4.73 | 73.8% |
+| QD=2 (128 KiB) | 4.53 / 4.22 | 7.08 / 6.60 | 64.0% |
+| **QD=4 (128 KiB, P2P peak)** | **4.55 / 4.23** | **7.13 / 6.64** | **63.8%** |
+| QD=8 (128 KiB) | 4.25 / 3.95 | 7.13 / 6.64 | 59.6% |
+| QD=16 (128 KiB) | 4.24 / 3.95 | 7.12 / 6.63 | 59.6% |
+| QD=32 (128 KiB) | 4.23 / 3.94 | 7.13 / 6.64 | 59.3% |
+| QD=64 (128 KiB) | 4.23 / 3.94 | 7.12 / 6.63 | 59.4% |
+| QD=32 (256 KiB) | 4.24 / 3.95 | 7.13 / 6.64 | 59.5% |
+| QD=32 (512 KiB) | 4.24 / 3.95 | 7.13 / 6.64 | 59.5% |
+
+Comparison against Host-RAM Relay and DDR4 contention (same Gen3 x8 slot & bitstream):
+
+| Mode | Measured rate | Host DDR5 traffic (derived) | Notes |
+|---|---|---|---|
+| Samsung 9100 PRO -> Host RAM (Gen4 x4 ceiling) | **7.13 GB/s** (`6.64 GiB/s`) | ~7.13 GB/s write | Saturates PEG60 Gen4 x4 payload ceiling (~7.0–7.2 GB/s derived). |
+| XDMA H2C standalone -> DDR4 (128 KiB / 2 MiB) | **5.10 / 5.77 GB/s** (`4.75 / 5.38 GiB/s`) | ~5.10–5.77 GB/s read | Large contiguous AXI bursts over `xdma_0/M_AXI`. |
+| **Host-RAM Relay** (2 MiB double-buf: NVMe QD16 -> RAM -> XDMA H2C) | **5.14 GB/s** (`4.78 GiB/s`) | **~10.28 GB/s** (write + read) | Fallback for hosts without P2P bits; 12% higher peak bulk rate than P2P BAR4, but costs >10 GB/s of host DDR5 bandwidth, 2 MiB+ pinned staging, and +25.8 us 128 KiB latency. |
+| **Direct P2P** (NVMe QD=4 -> `BAR4` `M_AXI_BYPASS` -> DDR4) | **4.55 GB/s** (`4.23 GiB/s`) | **~0 GB/s** (64 B SQE + PRP only) | Capped at ~4.55 GB/s by `M_AXI_BYPASS` `NUM_WRITE_OUTSTANDING=8` across <=256 B MWr TLPs (`8 x 128..256 B` in flight across CDC + MIG `BRESP` RTT, derived); slight dip to 4.24 GB/s at QD>=8 from multi-slot DDR4 row misses. |
+| `fwe_0` engine DDR4 stream **alone** (Phase 7a, 2.85 GB) | **9.83 GB/s** (`290.2 ms`, `outst_max=29`) | 0 GB/s | Matches M4 baseline (92.2% derived of 10.66 GB/s 32-bit DDR4-2666 theoretical peak). |
+| **Concurrent** `fwe_0` stream + NVMe QD32 `BAR4` fill (Phase 7b) | **6.85 GB/s** engine read + **2.69 GB/s** NVMe fill | ~0 GB/s | **9.54 GB/s derived** combined DDR4 pin traffic (**89.5% derived** bus efficiency; 64-beat engine read bursts amortize 256 B `Strict` write turnarounds well, losing only 0.29 GB/s derived, while sharing the single 10 GB/s bus). |
+
+### Final architecture decisions
+
+1. **Adopt design (a) — Host-orchestrated P2P ("host-submitted control, NVMe-driven bulk data"):**
+   - **Writes-only queue split:** `SQ + PRP lists + CQ` stay in cached host RAM (sub-us CPU CQ
+     poll, 1–3 us derived control cost per 128 KiB transfer); bulk weight/expert payloads DMA
+     straight from the 9100 PRO into FPGA `BAR4` DDR4 (`4.55 GB/s` measured, zero host DDR5
+     payload traffic). `T3` (FPGA-issued peer READ) remains dead (`UR 0x200`) per Intel 12th-gen
+     Vol 2 sec 2.15.
+   - Because `fwe_0` reads and `BAR4` writes share the single 32-bit DDR4 bus (`9.83 GB/s` alone
+     -> `6.85 + 2.69 GB/s` concurrent), treat card DDR4 as a **time-sliced staging tier** (fill
+     between phases/batches, or use for zero-DDR5-copy model/expert loads and >32 GB capacity
+     overflow). For production deployment, widen `BAR4` from 256 MiB to 2 GiB so the entire card
+     DDR4 is addressable.
+2. **Retain Host-RAM Relay as the portable fallback:**
+   - On hosts/chipsets without CPU PEG P2P support (or behind PCH ports), double-buffered
+     `NVMe -> host RAM -> XDMA H2C` delivers **5.14 GB/s measured** at the cost of ~10.3 GB/s
+     host DRAM traffic and +25.8 us 128 KiB latency.
+3. **Drop design (b) — Autonomous FPGA-issued NVMe RTL:**
+   - With peer reads returning UR, the FPGA can never read `CSTS` or recover NVMe controller
+     errors anyway; spending ~9k LUT (`mcrl`-class FSM + `dsc_bypass_wr`) to save ~5% of one CPU
+     core does not pay.
+4. **Park design (c) — `BAR4` -> ~1 MiB free on-chip URAM/BRAM FIFO straight into compute:**
+   - Bypasses the 32-bit DDR4 bus to reach **~14–16 GB/s derived** combined (`9.83 GB/s` DDR4 +
+     `4.55–6.5 GB/s` `BAR4`->SRAM), gated by software credits so `AWREADY` never backpressures
+     posted PCIe writes (which would head-of-line block `BAR0`/`BAR2` MMIO) and keeping CQ/BRESP
+     ordering coherent. Parked unless targeting >32 GB capacity-overflow models on this card,
+     and noted as a direct complement for 4-channel boards (BCU1525/U200 class, ~77 GB/s derived
+     DDR4).
 
 Sources: Samsung 9100 PRO datasheet Rev 1.0 (Jan 2025, downloaded PDF); Dell XPS 8950 service
 manual (two M.2 slots); seattle-4 `lspci -vv` link caps (2026-12-24); Vivado 2026.1 device data
