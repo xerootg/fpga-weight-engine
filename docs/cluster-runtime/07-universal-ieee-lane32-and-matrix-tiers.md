@@ -216,3 +216,76 @@ cluster hardware:
    - Combine measured decode GB/s and prefill TOPS per device with exact active-byte and active-FLOP
      counts per token to report achievable single-node and heterogeneous-pipeline `tok/s` across the
      cluster hardware.
+
+---
+
+## 5. Measured Verification Results (Saturday 2026-12-26, US Pacific)
+
+All four experiments (`T1`–`T4`) plus the Arrow Lake-H Level Zero capability measurements were
+executed on live hardware using identical deterministic inputs (`SplitMix64` seed `0x20261226`,
+including negative and subnormal `f16` block scales) and FNV-1a 64-bit output digests (`to_bits()`,
+basis `1469598103934665603`).
+
+### 5.1 Cross-Vendor Bit-Identity (`T1` Decode & `T2` Integer Matrix Core vs `T3` Float Matrix Core)
+
+| Hardware architecture | `IeeeLane32` `Q8_0` (`K=1`) | `IeeeLane32` `Q4_K` (`K=4`) | `IeeeLane32` `Q2_K` (`K=4`) | `IeeeInt8Tile` `INT8` Matrix Core (`512×256×4096`) | `FP16 → FP32` Float Matrix Core (`256×256×1024`) | `FP16` element `[0]` bits |
+|---|---|---|---|---|---|---|
+| `x86_64` CPU (`AVX-VNNI`, 14-core Arrow Lake-H & 4-core Zen 5) | `a615039d38064e2f` | `0ce2cb04bcc54d47` | `43d9019257214544` | `9e7875e0bcd5e15b` | `6524f59c19b0c42a` (sequential IEEE `f32`) | `0x3eb71ea8` |
+| NVIDIA CUDA + Tensor Core (8 GiB Ada `sm_89`, `mma.sync.m16n8k32.s32.s8`) | `a615039d38064e2f` | `0ce2cb04bcc54d47` | `43d9019257214544` | `9e7875e0bcd5e15b` | `2ab4ab61d677203d` (`98.9%` elements differ) | `0x3eb71e91` |
+| AMD HIP + RDNA 3.5 WMMA (40-CU unified APU `gfx1151`, `2 × wmma_i32_16x16x16_iu8_w32`) | `a615039d38064e2f` | `0ce2cb04bcc54d47` | `43d9019257214544` | `9e7875e0bcd5e15b` | `41119527b8b80cdc` (`99.5%` elements differ) | `0x3eb71f50` |
+| Intel Level Zero + Xe-LPG+ XMX (7-Xe-core Arrow Lake-H `0x7d51`, `SIMD8` `DPAS`) | `a615039d38064e2f` | `0ce2cb04bcc54d47` | `43d9019257214544` | `9e7875e0bcd5e15b` | `609dc559f9f8f411` (`95.0%` elements differ) | `0x3eb71ea0` |
+
+- **Zero differing bits** across all four hardware vendors on every `IeeeLane32` decode test and on
+  the 131,072-element `IeeeInt8Tile` hardware `INT8` matrix-core prefill GEMM.
+- Every vendor's `FP16 → FP32` float matrix core produces a distinct digest (`95.0 %`–`99.5 %`
+  differing output words), empirically confirming why Tier 0 uses `IeeeInt8Tile` (`INT8 → INT32`)
+  and reserves float matrix cores for opt-in Tier 1 long-context attention.
+
+### 5.2 Decode Optimization, Fast-Math Delta, and Hardware Matrix-Core Throughput
+
+1. **Zero CUDA `-use_fast_math` penalty on `IeeeLane32` GEMV (8 GiB Ada `sm_89`, `65536 × 4096`):**
+   - `Q8_0`: `303.51 GB/s` (`IeeeLane32` `--fmad=false --ftz=false`) vs `303.41 GB/s`
+     (`--use_fast_math`, `+0.03 %`).
+   - `Q4_K`: `301.07 GB/s` (`IeeeLane32`) vs `301.01 GB/s` (`--use_fast_math`, `+0.02 %`).
+   - `Q2_K`: `298.26 GB/s` (`IeeeLane32` `dp4a`) vs `298.20 GB/s` (`--use_fast_math`, `+0.02 %`),
+     and **`+54.9 %` faster** than the current scalar-byte `glm_mmvq.cu` (`192.57 GB/s`) with zero
+     bit differences.
+2. **40-CU RDNA 3.5 unified-memory APU (`gfx1151`, `243.13 GB/s` raw streaming ceiling):**
+   - `IeeeLane32` decode GEMV (`131072 × 4096` coarse-grained unified arena): replacing scalar byte
+     loads with `__builtin_amdgcn_sudot4` + vectorized 32-bit loads lifts `Q8_0` from `204.59` to
+     **`219.19 GB/s`** (`90.2 %` of raw DRAM ceiling, `+7.1 %`), `Q4_K` from `137.07` to
+     **`177.03 GB/s`** (`+29.2 %`), and `Q2_K` from `141.73` to **`154.36 GB/s`** (`+8.9 %`).
+     `Q2_K` remains coalescing-limited by its 84-byte super-block stride across 8-lane groups (6
+     cache lines per wave step); load-time wave32-interleaved arena packing targets `Q8_0`'s
+     `205–220 GB/s` band without altering a single arithmetic operation.
+   - **Matrix-core discovery (`2048 × 2048 × 4096`):** `IeeeInt8Tile` (`INT8` WMMA, `64×64`
+     workgroup tile) sustained **`21.431 TOPS`**, **`3.24×` faster** than `FP16` WMMA on the same
+     device (`6.613 TFLOPS`, against `17.691 TFLOPS` `FP16` on the discrete Ada verify GPU). For a
+     320B-total / 17.4B-active MoE model (`32.26 GOP/token` trunk linear projections), `6.61 TFLOPS`
+     caps float prefill at `205 tok/s` (matching observed `217–255 tok/s` float/SIMT builds), whereas
+     `21.43 TOPS` `IeeeInt8Tile` raises the linear prefill ceiling to **`664 tok/s`** (`~465–565
+     tok/s` projected end-to-end).
+3. **Dual-channel Arrow Lake-H mini PC (`0x7d51`, 7-Xe-core iGPU + 14 CPU cores):**
+   - Driver: `i915`; `subGroupSizes = [8, 16, 32]`; `ZE_MODULE_FORMAT_OCLC` supported (`true`);
+     IEEE subnormals preserved (`0x00400000`, `0x00000002`); `XMX` `DPAS` executes natively in
+     `SIMD8` (`1.229 TOPS` `INT8` `IeeeInt8Tile` = **`4.5×` 14-thread CPU `AVX-VNNI` `0.274 TOPS`**;
+     `0.553 TFLOPS` `FP16` XMX).
+   - Host-USM 512 MiB streaming read reached **`74.02 GB/s`** (`82.6 %` of `89.6 GB/s` DDR5-5600
+     theoretical), tying 14-thread CPU exact GEMV (`73.7 GB/s`): Level Zero on this iGPU frees CPU
+     cores and accelerates prefill `4.5×` via XMX, but adds no DRAM bandwidth over CPU decode.
+
+### 5.3 Three Implementation Defects Caught Before Engine Refactoring
+
+1. **NVRTC `__dp4a` linkage defect (`prelude_cuda.cuh:79`):** Without `#include <sm_61_intrinsics.h>`,
+   NVRTC compiles `__dp4a(a, b, c)` as an unresolved external call `_Z6__dp4aiii` that fails at
+   `cuModuleLoadData` (`ptxas` error 218). `fwe_dp4a` in `prelude_cuda.cuh` must emit inline PTX
+   `asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));`.
+2. **OpenCL C99 external-inline linkage in SPIR-V:** Bare `inline` helpers in `.cl` units emit
+   `OpCapability Linkage` `Import` attributes under Clang `--target=spirv64`, causing
+   `zeKernelCreate` to fail with `ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED` (`0x78000018`). All
+   device helpers in `.cl` sources must be marked `static inline` and linked without `-c`.
+3. **Intel IGC GenISA post-SPIR-V `mad` contraction:** Even with `#pragma OPENCL FP_CONTRACT OFF` in
+   Clang SPIR-V, IGC's GenISA optimizer fuses adjacent inlined `OpFMul` + `OpFAdd` into `mad`.
+   Unfused IEEE addition/multiplication helpers in the Level Zero prelude must insert an `as_uint` /
+   `as_float` canonicalization barrier (or `-cl-opt-disable` per helper) to pass the contraction
+   probe.
