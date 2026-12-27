@@ -86,6 +86,12 @@ def find_nvme_block():
     if len(cands) != 1:
         raise SystemExit(f"STOP: expected 1 nvme block under {NVME_BDF}, got {cands}")
     blk = cands[0]
+    real = os.path.realpath(f"/sys/block/{blk}")
+    if f"/{NVME_BDF}/" not in real:
+        raise SystemExit(f"STOP: /sys/block/{blk} -> {real} is not under {NVME_BDF}")
+    sysfs_model = sysfs_read(f"/sys/block/{blk}/device/model")
+    if "Samsung SSD 9100 PRO" not in sysfs_model:
+        raise SystemExit(f"STOP: {blk} under {NVME_BDF} model is '{sysfs_model}', expected 'Samsung SSD 9100 PRO'")
     mounts = sysfs_read("/proc/mounts")
     swaps = sysfs_read("/proc/swaps")
     if f"/dev/{blk}" in mounts or f"/dev/{blk}" in swaps:
@@ -94,6 +100,7 @@ def find_nvme_block():
     holders = os.listdir(f"/sys/block/{blk}/holders")
     if parts or holders:
         raise SystemExit(f"STOP: /dev/{blk} has partitions={parts} or holders={holders}")
+    log(f"verified target: /dev/{blk} -> {NVME_BDF} model='{sysfs_model}' (0 partitions, unmounted)")
     return blk
 
 
@@ -348,6 +355,8 @@ class NvmeController:
         ident = bytes(self.mm0[OFF_IDENT:OFF_IDENT + PAGE])
         model = ident[24:64].decode("ascii", "replace").strip()
         fw = ident[64:72].decode("ascii", "replace").strip()
+        if "Samsung SSD 9100 PRO" not in model:
+            raise RuntimeError(f"STOP: Identify Controller model '{model}' != 'Samsung SSD 9100 PRO'")
         # Identify Namespace 1
         self.admin.submit_and_wait(0x06, nsid=1, prp1=self.pa0 + OFF_IDENT, cdw10=0)
         ns = bytes(self.mm0[OFF_IDENT:OFF_IDENT + PAGE])
@@ -516,12 +525,15 @@ def run_seq_bw(nv, target_pas, io_bytes, qd, total_bytes, start_lba=0, span_byte
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--seed-mib", type=int, default=1024, help="MiB to seed on blank drive (0=skip)")
+    ap.add_argument("--seed-mib", type=int, default=256, help="MiB to seed on blank drive [0..256] (0=skip)")
+    ap.add_argument("--allow-large-seed", action="store_true", help="Allow --seed-mib > 256 (requires explicit consent)")
     ap.add_argument("--bw-mib", type=int, default=1024, help="MiB to read per BW sweep point")
     ap.add_argument("--lat-iters", type=int, default=1000, help="Iterations per QD1 latency point")
     args = ap.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("run as root")
+    if args.seed_mib > 256 and not args.allow_large_seed:
+        raise SystemExit(f"STOP: --seed-mib={args.seed_mib} > 256 MiB requires --allow-large-seed (owner consent)")
 
     blk = find_nvme_block()
     b0_pa, b0_sz, _ = bar_info(FPGA_BDF, 0)
@@ -602,25 +614,41 @@ def main():
         assert mismatches == 0, "Phase 2 FAIL: DDR4 data mismatch"
         log("Phase 2 PASS: 64 MiB NVMe->FPGA DDR4 transfer 100% bit-exact!")
 
-        # Phase 3: Writes-only queue split proof — IOCQ inside FPGA BAR4 (DDR4)!
-        log("\n=== Phase 3: IOCQ inside FPGA BAR4 (DDR4) + data inside FPGA BAR4 ===")
+        # Phase 3: Writes-only queue split proof — IOCQ inside FPGA BAR4 (DDR4), NO MMIO spin!
+        log("\n=== Phase 3: IOCQ inside FPGA BAR4 (DDR4) + data inside FPGA BAR4 (bounded C2H poll) ===")
         nv.delete_io_queues()
         # Reserve BAR4 + 0x0FF0_0000 (top of 256 MiB window) for IOCQ; zero it via XDMA H2C
         cq_ddr_off = 0x0FF00000
         xdma_h2c(cq_ddr_off, b"\x00" * PAGE)
-        bar4_cq = Bar(FPGA_BDF, 4, map_len=256 * 1024 * 1024)
         try:
-            nv.create_io_queues(qid=2, cq_pa=b4_pa + cq_ddr_off, cq_va=bar4_cq.va + cq_ddr_off)
+            # Pass cq_va=0 because we will NOT poll BAR4 over uncached MMIO; we read CQE via XDMA C2H!
+            nv.create_io_queues(qid=2, cq_pa=b4_pa + cq_ddr_off, cq_va=0)
             xdma_h2c(0, b"\x5A" * PAGE)
-            nv.io.submit_and_wait(0x02, nsid=1, prp1=b4_pa, prp2=0, cdw10=0, cdw11=0, cdw12=(PAGE // nv.lba_bytes) - 1)
+            cid = nv.io.enqueue(0x02, nsid=1, prp1=b4_pa, prp2=0, cdw10=0, cdw11=0, cdw12=(PAGE // nv.lba_bytes) - 1)
+            nv.io.ring_sq()
+            # Bounded sleep + XDMA C2H readback of CQE (zero uncached BAR4 MMIO reads)
+            cqe_ok = False
+            cqe_bytes = b""
+            for _ in range(100):  # max 200 ms bounded wait
+                time.sleep(0.002)
+                cqe_bytes = xdma_c2h(cq_ddr_off, 16)
+                dw3 = struct.unpack_from("<I", cqe_bytes, 12)[0]
+                if ((dw3 >> 16) & 1) == 1:
+                    st = (dw3 >> 17) & 0x7FFF
+                    got_cid = dw3 & 0xFFFF
+                    if st != 0 or got_cid != cid:
+                        raise RuntimeError(f"Phase 3 CQE error: st={st:#x} cid={got_cid} (want {cid})")
+                    nv.bar.w32(nv.io.cq_db, 1)
+                    cqe_ok = True
+                    break
+            if not cqe_ok:
+                raise RuntimeError("Phase 3 FAIL: CQE did not arrive in FPGA DDR4 within 200 ms")
             got_p3 = xdma_c2h(0, PAGE)
             exp_p3 = make_pattern_chunk(0, PAGE)
             assert got_p3 == exp_p3, "Phase 3 FAIL: data mismatch with IOCQ in FPGA DDR4"
-            cqe_bytes = xdma_c2h(cq_ddr_off, 16)
             log(f"Phase 3 PASS: drive DMA-wrote BOTH 4 KiB data AND 16 B CQE ({cqe_bytes.hex()}) into FPGA DDR4!")
         finally:
             nv.delete_io_queues()
-            bar4_cq.close()
         # Recreate normal fast host-RAM IOCQ for timing sweeps (avoid uncached BAR4 MMIO polling overhead)
         nv.create_io_queues(qid=1)
         aer_check("after correctness phases")
