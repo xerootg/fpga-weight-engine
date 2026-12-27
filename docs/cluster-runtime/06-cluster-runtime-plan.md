@@ -1,5 +1,14 @@
 # 06. Cluster runtime: plan addendum (tracks H, I, D, P, O)
 
+> **Superseded in §4.1 and §6 item 1 on 2026-12-26 by
+> [`07-universal-ieee-lane32-and-matrix-tiers.md`](./07-universal-ieee-lane32-and-matrix-tiers.md):**
+> `IeeeLane32` (`ieee-lane32@v1`) + exact integer matrix-core prefill `IeeeInt8Tile`
+> (`ieee-int8-tile@v1`) is now the **single universal serving standard across CUDA, HIP, Level Zero,
+> and CPU**, with per-architecture instruction optimizations (`__dp4a` / `mma.sync.s32.s8`,
+> `sudot4` / `wmma_i32_iu8`, `dp4a` / `dpas.s32.s8`, `vpdpbusd` / `sdot`) underneath and explicit
+> KLD-gated `ReferenceOrder` tiers for optional float/low-bit compute. `GgmlCpuNeon` and `CudaMmvq`
+> remain offline fork-parity harness orders only.
+
 Written Saturday 2026-12-19 (US Pacific) on the laptop, from the five survey files in this
 directory (`01` to `05`), the GLM plan (`../glm-on-fwe-plan-2026-12-18.md`, below "the plan"), the
 brief (`../glm-on-fwe-baseline-brief.md`), the run log (`../glm-on-fwe-log.md`),
