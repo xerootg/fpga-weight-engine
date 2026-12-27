@@ -4,15 +4,17 @@ Written 2026-12-24. Feasibility study only - no build. Owner's goal: the Samsung
 (Gen5 x4 NVMe) going into the bench box (seattle-4, XPS 8950) becomes a store the FPGA controls
 directly, bypassing the CPU, as a KV/weight store/cache for the fwe datapath.
 
-**Verdict up front (updated 2026-12-24 after the U1 probe): not feasible on this bench without
-new hardware.** The card has a single PCIe hard block and it is already used by XDMA, so the
-FPGA can never be the drive's PCIe root port on this part; and the U1 probe measured that the
-Z690 root complex refuses to route peer traffic between its own root ports (Unsupported Request
-on a peer-BAR read, section 6), which kills the endpoint-P2P alternative too. What the study
-established that survives: the survey (mcrl/NVMe as the reference for a root-port design), the
-drive and slot facts (the 9100 PRO works as a Gen4 x4 host drive in the free M.2 slot, nothing
-to buy), and working probe tooling. The CPU-free NVMe path needs a card with a second PCIE4
-block (e.g. xcku15p-class, mcrl/NVMe BSD-3 as the controller), a PCIe switch, or a server host.
+**Verdict up front (updated 2026-12-27 after CPU PEG slot swap + BIOS P2P tweaks): FEASIBLE for
+writes-only peer-to-peer on the existing XPS 8950 host — no PCIe switch card needed.**
+With the KU5P card moved into the CPU x16 slot (`00:01.0` PEG10, full Gen3 x8) alongside the
+Samsung 9100 PRO on CPU M.2 (`00:06.0` PEG60, Gen4 x4), and CPU root-port `P2P Support` enabled
++ `ACS` disabled via BIOS (`SaSetup`), hardware measurements confirm **bidirectional peer memory
+writes work with zero AER errors** (both NVMe→FPGA 64-bit BAR above 4 GB and FPGA→NVMe BAR0
+doorbell writes), while **peer reads return Unsupported Request (`0x200`)** per Intel 12th-gen
+Vol 2 sec 2.15. That enables the full writes-only NVMe-to-FPGA read path (SQ + PRP lists in host
+RAM; CQ + data buffers in FPGA BAR/DDR4; doorbells rung directly by the FPGA; Gen3 x8 ~6.5 GB/s
+ceiling). The earlier 2026-12-24 negative verdict applied only to the PCH-attached topology (Intel
+600-series PCH does not support P2P writes or reads).
 
 ## 1. Hardware facts (measured or read from the build in hand)
 
@@ -239,6 +241,56 @@ a board with a second PCIE4 block.)
 3. Keep the M2 DSP work parked; this direction does not reopen it.
 4. Keep `host/scripts/p2p_probe/` (both variants) - the manual-descriptor probe is reusable
    for any future P2P question, and the probe bitstream tcl is the seed of a Bridge-mode shell.
+
+## 8. 2026-12-27 update: CPU PEG10 <-> PEG60 peer-to-peer proven on hardware
+
+Topology change: the RTX 3050 was removed and the KU5P moved into the CPU x16 slot (`0000:01:00.0`
+under CPU root port `00:01.0` PEG10, negotiating full **Gen3 x8**), while the Samsung 9100 PRO
+1 TB is installed in the CPU M.2 slot (`0000:02:00.0` under CPU root port `00:06.0` PEG60,
+**Gen4 x4**). Both endpoints now sit under CPU PEG root ports (no DMI/PCH traversal).
+
+BIOS setup (`SaSetup` via `setup_var.efi`, verified before/write/read):
+- `SaSetup:0x3E2=0x1`, `SaSetup:0x3E3=0x1` — CPU RP1 (`00:06.0`) and RP2 (`00:01.0`) `P2P Support` (`0 -> 1`).
+- `SaSetup:0x33D=0x0`, `SaSetup:0x33E=0x0` — CPU RP1 and RP2 `ACS` (`1 -> 0`); `Access Control Services`
+  capability is absent on both `00:01.0` and `00:06.0` in `lspci -vv`.
+- `SaSetup:0x32E=0x1` — RP2 `Hot Plug` (`0 -> 1`; firmware still keeps `SltCap: HotPlug-` on PEG10).
+- Kernel boot parameter remains `intel_iommu=off`.
+
+Measured hardware results (all three tests clean, zero AER errors across `00:01.0`, `01:00.0`,
+`00:06.0`, `02:00.0`):
+
+1. **T2 — Data/CQ direction (NVMe PEG60 `02:00.0` -> FPGA PEG10 `01:00.0` peer WRITE): PASS.**
+   - Userspace NVMe driver (`nvme_p2p_write_test.py`) issued a 512-byte READ of LBA 0 with
+     `PRP1 = 0x4017305200` (inside the FPGA's 64-bit prefetchable BAR0 **above 4 GB**, offset
+     `+0x5200` inside the `fwe_p2p_probe` CSR page where writes hit `default: ;` and increment
+     `dbg[31:16]` at `+0x501c`).
+   - Completion: `SCT=0 SC=0x00`. Fabric counter `dbg[31:16]` jumped `0x0019 -> 0x0099`
+     (`+0x80` = **+128 32-bit AXI-Lite beats = exact 512 bytes landed**). Above-4G 64-bit BAR
+     targeting works directly; no 32-bit BAR workaround needed.
+2. **T1 — Doorbell direction (FPGA PEG10 `01:00.0` -> NVMe PEG60 `02:00.0` peer WRITE): PASS.**
+   - With `nvme` unbound and the 9100 PRO disabled (`CC.EN=0`, `CSTS.RDY=0`), CPU pre-wrote
+     `AQA` (`BAR0+0x24 = 0x81200024`) to `0x00030003`.
+   - FPGA XDMA C2H ch0 issued a single 4-byte manual SGDMA descriptor from card DDR4 (`0x7FF00000`,
+     holding `0x001F001F`) to `0x81200024` (after a host-RAM control verified zero spillover into
+     adjacent bytes).
+   - CPU readback: `AQA = 0x001F001F` (exact match; `CC=0` and `CSTS=0` untouched).
+3. **T3 — Peer READ (FPGA PEG10 `01:00.0` -> NVMe PEG60 `02:00.0`): UR (`h2c_st=0x200`).**
+   - FPGA H2C bypass read of NVMe `BAR0+0x00` (`CAP`) returned Unsupported Request (`0x200`),
+     matching Intel 12th-gen Vol 2 section 2.15.
+
+**Architecture verdict (revised):**
+- **No PCIe switch card (PLX8747/PLX88096) needed** for the NVMe-to-FPGA read path.
+- **Writes-only queue split:** SQ + PRP lists live in host RAM (fetched by the drive); CQ + data
+  buffers live in FPGA BAR/DDR4 (written directly by the drive via PEG60->PEG10 MWr); doorbells
+  are rung directly by the FPGA (via PEG10->PEG60 MWr). Link ceiling is the FPGA's Gen3 x8
+  (~6.5 GB/s payload), matching the 9100 PRO on Gen4 x4.
+- **Operational note (PEG10 JTAG reload without reboot):** pin
+  `/sys/bus/pci/devices/0000:00:01.0/power/control` to `on` before removing `0000:01:00.0`
+  (otherwise Linux runtime PM drops `00:01.0` to `D3cold` on child removal, resetting the card
+  back to its factory flash bitstream), then `rescan`, and ensure `00:01.0` hardware prefetchable
+  window registers (`0x24/0x28/0x2c`) match Linux's assigned 64-bit BAR0 range.
+- **Next hardware step:** expose an AXI-MM PCIe->DDR4 BAR (XDMA CQ bypass / AXI bridge master)
+  in the bitstream so the 9100 PRO DMA-writes weight blocks directly into card DDR4 at full speed.
 
 Sources: Samsung 9100 PRO datasheet Rev 1.0 (Jan 2025, downloaded PDF); Dell XPS 8950 service
 manual (two M.2 slots); seattle-4 `lspci -vv` link caps (2026-12-24); Vivado 2026.1 device data
