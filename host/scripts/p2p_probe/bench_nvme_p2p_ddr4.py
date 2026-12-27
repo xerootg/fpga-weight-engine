@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""M5 live benchmark: NVMe -> FPGA DDR4 direct P2P (BAR4) vs Host RAM vs Relay.
+"""M5 live benchmark: NVMe -> FPGA DDR4 direct P2P (BAR4) vs Host RAM vs Relay + DDR4 contention.
 
 Measures on a writes-only CPU PEG10<->PEG60 topology:
-  - Phase 0: CPU BAR4 <-> XDMA DDR4 sanity (4 KiB both ways, bit-exact)
+  - Phase 0: CPU BAR4 <-> XDMA DDR4 sanity (4 KiB both ways, bit-exact) + MIG_STATUS check
   - Phase 1: NVMe Identify Controller (4 KiB non-zero) -> FPGA BAR4 (DDR4), byte-exact
   - Phase 2: 64 MiB deterministic pattern READ (128 KiB IOs, host-RAM PRP lists, BAR4 data)
              -> FPGA DDR4, verified byte-for-byte via XDMA C2H readback (SHA-256 + exact diff)
-  - Phase 3: IOCQ-in-FPGA-DDR4 proof (drive DMA-writes both data AND CQEs into BAR4)
-  - Phase 4: QD1 latency sweep (4 KiB, 16 KiB, 64 KiB, 128 KiB; written NAND + deallocated LBA)
-             for Direct P2P (NVMe -> BAR4) vs Host RAM baseline (NVMe -> host RAM)
-  - Phase 5: Sequential bandwidth sweep (128 KiB IOs, QD=1,2,4,8,16,32,64; 1 GiB/point)
-             for Direct P2P (NVMe -> BAR4) vs Host RAM baseline (NVMe -> host RAM)
+  - Phase 3: IOCQ-in-FPGA-DDR4 proof (drive DMA-writes both data AND CQEs into BAR4; C2H poll)
+  - Phase 4: QD1 latency sweep (4 KiB, 16 KiB, 64 KiB, 128 KiB; freshly-seeded SLC-cached NAND
+             + deallocated SRAM zeros) for Direct P2P (NVMe -> BAR4) vs Host RAM baseline
+  - Phase 5: Sequential bandwidth sweep (128 KiB IOs, QD=1,2,4,8,16,32,64; + 256K/512K at QD=32)
+             for Direct P2P (NVMe -> BAR4) vs Host RAM baseline
   - Phase 6: XDMA H2C standalone + Host-RAM Relay (NVMe -> host RAM -> XDMA H2C -> DDR4)
-             at QD1 (latency) and sustained sequential (bandwidth) for direct A/B comparison.
+             at QD1 (latency) and sustained sequential (2 MiB double-buffered)
+  - Phase 7: DDR4 bus contention (fwe_0 engine stream alone vs concurrent with NVMe->BAR4 fill),
+             driven via BAR0+0x6000 in the same process (single /dev/xdma0* opener) with
+             hardware cycle & MIG stall counters at 333.25 MHz.
 
-Safety: dynamically resolves the NVMe block device under 0000:02:00.0, refuses if mounted,
-swap, partitioned, or has holders; always restores nvme driver binding in finally.
-Must run as root under fwe-box --card.
+Safety & audit fixes (per Mythos 5.1 review):
+  - Verifies target by BOTH PCI BDF (0000:02:00.0) and model ("Samsung SSD 9100 PRO") in sysfs
+    and NVMe Identify Controller; refuses if mounted, swap, partitioned, or has holders.
+  - Masks legacy INTx (PCI COMMAND bit 10 DisINTx+ AND NVMe INTMS=0xFFFFFFFF) on unbind.
+  - Caps default seed region to 256 MiB (requires --allow-large-seed above 256 MiB).
+  - Derives Phase 3 CQ offset dynamically from BAR4 size; uses explicit RuntimeError checks
+    instead of assert; never tight-spins uncached BAR4 MMIO.
+  - Restores nvme driver binding in finally. Must run as root under fwe-box --card.
 """
 
 import argparse
@@ -26,7 +34,6 @@ import glob
 import hashlib
 import mmap
 import os
-import statistics
 import struct
 import subprocess
 import sys
@@ -40,8 +47,29 @@ PAGE = 4096
 HUGE = 2 * 1024 * 1024
 MAP_HUGETLB = 0x40000
 
-REG_CAP, REG_VS, REG_CC, REG_CSTS, REG_AQA, REG_ASQ, REG_ACQ = (
-    0x00, 0x08, 0x14, 0x1C, 0x24, 0x28, 0x30)
+REG_CAP, REG_VS, REG_INTMS, REG_CC, REG_CSTS, REG_AQA, REG_ASQ, REG_ACQ = (
+    0x00, 0x08, 0x0C, 0x14, 0x1C, 0x24, 0x28, 0x30)
+
+# fwe_0 engine CSR offsets inside BAR0 (base 0x6000, ui_clk = 333.25 MHz):
+FWE_BASE = 0x6000
+FWE_UI_HZ = 333_250_000.0
+FWE_ID = FWE_BASE + 0x000
+FWE_CTRL = FWE_BASE + 0x008
+FWE_STATUS = FWE_BASE + 0x00C
+FWE_C_TOTAL = FWE_BASE + 0x040
+FWE_C_W = FWE_BASE + 0x048
+FWE_C_BEATS = FWE_BASE + 0x04C
+FWE_C_STALL_DDR = FWE_BASE + 0x050
+FWE_Q_BASE = FWE_BASE + 0x080
+FWE_Q_COUNT = FWE_BASE + 0x084
+FWE_Q_CTRL = FWE_BASE + 0x088
+FWE_Q_STATUS = FWE_BASE + 0x08C
+FWE_Q_ERRS = FWE_BASE + 0x094
+FWE_MIG_STATUS = FWE_BASE + 0x0BC
+FWE_MIG_RDY_LOW = FWE_BASE + 0x0C0
+FWE_MIG_CMD_ACC = FWE_BASE + 0x0C4
+FWE_MIG_HOL_STALL = FWE_BASE + 0x0F0
+FWE_MIG_OUTST_MAX = FWE_BASE + 0x11C
 
 # Layout inside hugepage 0 (2 MiB):
 OFF_ASQ = 0x0000      # 4 KiB (64 entries)
@@ -57,6 +85,11 @@ libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
 def log(msg):
     print(msg, flush=True)
+
+
+def check(cond, msg):
+    if not cond:
+        raise RuntimeError(msg)
 
 
 def sh(cmd):
@@ -105,42 +138,41 @@ def find_nvme_block():
 
 
 def make_pattern_chunk(chunk_idx, nbytes):
-    """Deterministic non-zero 4 KiB-page-tagged pattern (fast via struct repeat)."""
-    # Build 4 KiB pages where each 64-bit word carries (chunk_idx, page_idx, word_idx).
-    # Fast enough in pure Python for seeding/verifying 64 MiB in <1s.
+    """Deterministic non-zero 4 KiB-page-tagged pattern."""
     out = bytearray(nbytes)
     n_pages = nbytes // PAGE
-    # 512 uint64 per page -> build 64B base and tile with unique page header
     base_tail = bytes((i * 37 + 0x5A) & 0xFF for i in range(PAGE - 16))
     for p in range(n_pages):
         off = p * PAGE
         tag = (chunk_idx << 16) | p
-        struct.pack_into("<QQ", out, off, 0xF0E1D2C3B4A59687 ^ tag, tag * 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF)
+        struct.pack_into(
+            "<QQ", out, off,
+            0xF0E1D2C3B4A59687 ^ tag,
+            (tag * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF,
+        )
         out[off + 16:off + PAGE] = base_tail
     return bytes(out)
 
 
 def seed_drive(blk, size_mib):
-    """Write deterministic non-zero data to [0, size_mib MiB) on the blank drive via O_DIRECT."""
-    chunk_bytes = 1 * 1024 * 1024  # 1 MiB chunks
+    """Write deterministic non-zero data to [0, size_mib MiB) on verified blank drive via O_DIRECT."""
+    chunk_bytes = 1 * 1024 * 1024
     t0 = time.perf_counter()
     fd = os.open(f"/dev/{blk}", os.O_RDWR | os.O_DIRECT)
     try:
         buf = mmap.mmap(-1, chunk_bytes)
         try:
             for m in range(size_mib):
-                data = make_pattern_chunk(m, chunk_bytes)
-                buf[:] = data
+                buf[:] = make_pattern_chunk(m, chunk_bytes)
                 w = os.write(fd, buf)
-                if w != chunk_bytes:
-                    raise RuntimeError(f"short write at MiB {m}: {w}")
+                check(w == chunk_bytes, f"short write at MiB {m}: {w}")
             os.fsync(fd)
         finally:
             buf.close()
     finally:
         os.close(fd)
     dt = time.perf_counter() - t0
-    log(f"seeded /dev/{blk} [0..{size_mib} MiB) in {dt:.2f}s ({size_mib / 1024.0 / dt:.2f} GiB/s)")
+    log(f"seeded /dev/{blk} LBA range [0..{size_mib} MiB) in {dt:.2f}s ({size_mib / 1024.0 / dt:.2f} GiB/s)")
 
 
 class HugePool:
@@ -162,11 +194,9 @@ class HugePool:
             with open("/proc/self/pagemap", "rb") as f:
                 f.seek((va // PAGE) * 8)
                 ent = struct.unpack("<Q", f.read(8))[0]
-            if not ((ent >> 63) & 1):
-                raise RuntimeError(f"hugepage {i} not present")
+            check(bool((ent >> 63) & 1), f"hugepage {i} not present")
             pa = (ent & ((1 << 55) - 1)) * PAGE
-            if pa == 0 or (pa % HUGE) != 0:
-                raise RuntimeError(f"hugepage {i} bad pa {pa:#x}")
+            check(pa != 0 and (pa % HUGE) == 0, f"hugepage {i} bad pa {pa:#x}")
             self.pages.append((mm, va, pa))
         log(f"hugepool: allocated {n_pages} x 2 MiB pages (page0 pa={self.pages[0][2]:#x})")
 
@@ -209,18 +239,15 @@ class Bar:
         os.close(self.fd)
 
 
-def xdma_c2h(addr, nbytes):
-    with open("/dev/xdma0_c2h_0", "rb", buffering=0) as f:
-        f.seek(addr)
-        return f.read(nbytes)
+def xdma_c2h(c2h_fd, addr, nbytes):
+    data = os.pread(c2h_fd, nbytes, addr)
+    check(len(data) == nbytes, f"short c2h read: {len(data)}/{nbytes}")
+    return data
 
 
-def xdma_h2c(addr, data):
-    with open("/dev/xdma0_h2c_0", "wb", buffering=0) as f:
-        f.seek(addr)
-        w = f.write(data)
-        if w != len(data):
-            raise RuntimeError(f"short h2c write: {w}/{len(data)}")
+def xdma_h2c(h2c_fd, addr, data):
+    w = os.pwrite(h2c_fd, data, addr)
+    check(w == len(data), f"short h2c write: {w}/{len(data)}")
 
 
 def wait_bit(bar, reg, mask, want, timeout, label):
@@ -232,7 +259,7 @@ def wait_bit(bar, reg, mask, want, timeout, label):
 
 
 class NvmeQueue:
-    """Fast userspace NVMe SQ/CQ pair. CQ may live in host RAM or FPGA BAR4 (mmapped)."""
+    """Fast userspace NVMe SQ/CQ pair."""
 
     def __init__(self, sq_va, cq_va, qid, depth, bar, dstrd):
         self.sq_va = sq_va
@@ -253,7 +280,6 @@ class NvmeQueue:
         if self.cid == 0:
             self.cid = 1
         off = self.sq_va + self.sq_tail * 64
-        # Write 64-byte SQE directly via ctypes uint32/uint64 (fast, zero alloc)
         ctypes.c_uint32.from_address(off + 0).value = (opcode & 0xFF) | (cid << 16)
         ctypes.c_uint32.from_address(off + 4).value = nsid
         ctypes.c_uint64.from_address(off + 8).value = 0
@@ -274,7 +300,6 @@ class NvmeQueue:
 
     def poll_one(self, timeout=5.0):
         cqe_addr = self.cq_va + self.cq_head * 16
-        # Hot busy-poll on dw3 phase bit
         dw3_ptr = ctypes.c_uint32.from_address(cqe_addr + 12)
         ph = self.phase
         deadline = None
@@ -331,39 +356,39 @@ class NvmeController:
         self.unbound = False
 
     def start(self):
+        # Enable MemSpace + BusMaster AND set bit 10 (DisINTx+) so unbound CQ posts cannot
+        # assert legacy INTx on a shared line without an IRQ handler (Mythos audit fix #2).
         cmd = int(sh(f"setpci -s {NVME_BDF} COMMAND"), 16)
-        sh(f"setpci -s {NVME_BDF} COMMAND={cmd | 0x6:04x}")
+        sh(f"setpci -s {NVME_BDF} COMMAND={cmd | 0x0406:04x}")
         self.bar = Bar(NVME_BDF, 0)
+        self.bar.w32(REG_INTMS, 0xFFFFFFFF)
         cap = self.bar.r64(REG_CAP)
         self.dstrd = (cap >> 32) & 0xF
-        # Disable first
         if self.bar.r32(REG_CC) & 1:
             self.bar.w32(REG_CC, 0)
             wait_bit(self.bar, REG_CSTS, 1, 0, 10.0, "CSTS.RDY=0")
+        self.bar.w32(REG_INTMS, 0xFFFFFFFF)
         self.mm0[OFF_ASQ:OFF_ASQ + 0x7000] = b"\x00" * 0x7000
-        # Admin queues: 64 entries each
         self.bar.w32(REG_AQA, (63 << 16) | 63)
         self.bar.w64(REG_ASQ, self.pa0 + OFF_ASQ)
         self.bar.w64(REG_ACQ, self.pa0 + OFF_ACQ)
-        # Enable: MPS=0 (4K), IOSQES=6 (64B), IOCQES=4 (16B)
         self.bar.w32(REG_CC, (4 << 20) | (6 << 16) | 1)
         wait_bit(self.bar, REG_CSTS, 1, 1, 10.0, "CSTS.RDY=1")
+        self.bar.w32(REG_INTMS, 0xFFFFFFFF)
         self.admin = NvmeQueue(self.va0 + OFF_ASQ, self.va0 + OFF_ACQ, 0, 64, self.bar, self.dstrd)
 
-        # Identify Controller -> host RAM
         self.admin.submit_and_wait(0x06, nsid=0, prp1=self.pa0 + OFF_IDENT, cdw10=1)
         ident = bytes(self.mm0[OFF_IDENT:OFF_IDENT + PAGE])
         model = ident[24:64].decode("ascii", "replace").strip()
         fw = ident[64:72].decode("ascii", "replace").strip()
         if "Samsung SSD 9100 PRO" not in model:
             raise RuntimeError(f"STOP: Identify Controller model '{model}' != 'Samsung SSD 9100 PRO'")
-        # Identify Namespace 1
         self.admin.submit_and_wait(0x06, nsid=1, prp1=self.pa0 + OFF_IDENT, cdw10=0)
         ns = bytes(self.mm0[OFF_IDENT:OFF_IDENT + PAGE])
         flbas = ns[26] & 0xF
         lbads = ns[128 + flbas * 4 + 2]
         self.lba_bytes = 1 << lbads
-        log(f"NVMe ready: '{model}' fw='{fw}' lba={self.lba_bytes}B")
+        log(f"NVMe ready: '{model}' fw='{fw}' lba={self.lba_bytes}B (DisINTx+ & INTMS masked)")
         return ident
 
     def create_io_queues(self, qid=1, cq_pa=None, cq_va=None):
@@ -372,9 +397,8 @@ class NvmeController:
             cq_va = self.va0 + OFF_IOCQ
             self.mm0[OFF_IOCQ:OFF_IOCQ + PAGE] = b"\x00" * PAGE
         self.mm0[OFF_IOSQ:OFF_IOSQ + IO_QDEPTH * 64] = b"\x00" * (IO_QDEPTH * 64)
-        # Create IO CQ (op 0x05): PC=1, QID=qid, QSIZE=IO_QDEPTH-1
+        # Create IO CQ (op 0x05): PC=1 (bit0), IEN=0 (bit1=0, interrupts disabled!)
         self.admin.submit_and_wait(0x05, prp1=cq_pa, cdw10=((IO_QDEPTH - 1) << 16) | qid, cdw11=1)
-        # Create IO SQ (op 0x01): PC=1, CQID=qid, QID=qid, QSIZE=IO_QDEPTH-1
         self.admin.submit_and_wait(0x01, prp1=self.pa0 + OFF_IOSQ, cdw10=((IO_QDEPTH - 1) << 16) | qid, cdw11=(qid << 16) | 1)
         self.io = NvmeQueue(self.va0 + OFF_IOSQ, cq_va, qid, IO_QDEPTH, self.bar, self.dstrd)
         return self.io
@@ -383,8 +407,8 @@ class NvmeController:
         if self.io is not None:
             qid = self.io.qid
             try:
-                self.admin.submit_and_wait(0x00, cdw10=qid)  # Delete IO SQ
-                self.admin.submit_and_wait(0x04, cdw10=qid)  # Delete IO CQ
+                self.admin.submit_and_wait(0x00, cdw10=qid)
+                self.admin.submit_and_wait(0x04, cdw10=qid)
             except Exception as e:
                 log(f"warn: delete IO queues qid={qid}: {e}")
             self.io = None
@@ -415,7 +439,6 @@ def prep_prp_for_slot(pool0_va, pool0_pa, slot_idx, target_pa, nbytes):
         return prp1, 0
     if n_pages == 2:
         return prp1, target_pa + PAGE
-    # >= 3 pages: write pages[1..n_pages-1] into slot's 4 KiB PRP list page
     prpl_off = OFF_PRPL + slot_idx * PAGE
     prpl_va = pool0_va + prpl_off
     prpl_pa = pool0_pa + prpl_off
@@ -429,27 +452,23 @@ def aer_check(tag):
     for bdf in (FPGA_BDF, "0000:00:01.0", NVME_BDF, "0000:00:06.0"):
         out = sh(f"lspci -vv -s {bdf} | grep -E 'UESta|CESta'")
         for line in out.splitlines():
-            # Flag any '+' bit
             for tok in line.split():
                 if tok.endswith("+") and tok != "AdvNonFatalErr+":
                     errs.append(f"{bdf}:{tok}")
     log(f"AER ({tag}): {'CLEAN' if not errs else ', '.join(errs)}")
 
 
-def run_qd1_latency(nv, pool, target_base_pa, io_bytes, start_lba, n_iters, random_span_lbas=0):
-    """Measure QD1 latency (min/p50/p95/p99/max us) and MB/s."""
+def run_qd1_latency(nv, target_base_pa, io_bytes, start_lba, n_iters, random_span_lbas=0):
     nlb = (io_bytes // nv.lba_bytes) - 1
     prp1, prp2 = prep_prp_for_slot(nv.va0, nv.pa0, 0, target_base_pa, io_bytes)
     step_lbas = io_bytes // nv.lba_bytes
     lat_ns = []
-    # Warmup 16 IOs
     for i in range(16):
         lba = start_lba + ((i * step_lbas) % max(step_lbas, random_span_lbas or (n_iters * step_lbas)))
         nv.io.submit_and_wait(0x02, nsid=1, prp1=prp1, prp2=prp2, cdw10=lba & 0xFFFFFFFF, cdw11=lba >> 32, cdw12=nlb)
 
     t_all0 = time.perf_counter_ns()
     if random_span_lbas > 0:
-        # Deterministic LCG over 4K-aligned blocks inside seeded region
         n_blocks = random_span_lbas // step_lbas
         x = 0x12345678
         for _ in range(n_iters):
@@ -478,14 +497,12 @@ def run_qd1_latency(nv, pool, target_base_pa, io_bytes, start_lba, n_iters, rand
     }
 
 
-def run_seq_bw(nv, target_pas, io_bytes, qd, total_bytes, start_lba=0, span_bytes=1024 * 1024 * 1024):
-    """Stream total_bytes at queue depth `qd` using pre-built PRP lists per slot."""
+def run_seq_bw(nv, target_pas, io_bytes, qd, total_bytes, start_lba=0, span_bytes=256 * 1024 * 1024):
     nlb = (io_bytes // nv.lba_bytes) - 1
     step_lbas = io_bytes // nv.lba_bytes
-    span_lbas = span_bytes // nv.lba_bytes
+    span_lbas = max(step_lbas, span_bytes // nv.lba_bytes)
     n_ios = total_bytes // io_bytes
 
-    # Pre-build PRP1/PRP2 for each of the `qd` slots
     prps = []
     for s in range(qd):
         pa = target_pas[s % len(target_pas)]
@@ -495,7 +512,6 @@ def run_seq_bw(nv, target_pas, io_bytes, qd, total_bytes, start_lba=0, span_byte
     t0 = time.perf_counter()
     submitted = 0
     completed = 0
-    # Prime `qd` IOs
     init = min(qd, n_ios)
     for s in range(init):
         lba = start_lba + ((submitted * step_lbas) % span_lbas)
@@ -506,8 +522,7 @@ def run_seq_bw(nv, target_pas, io_bytes, qd, total_bytes, start_lba=0, span_byte
 
     while completed < n_ios:
         st, _ = q.poll_one()
-        if st != 0:
-            raise RuntimeError(f"NVMe IO error st={st:#x} at completed={completed}")
+        check(st == 0, f"NVMe IO error st={st:#x} at completed={completed}")
         completed += 1
         if submitted < n_ios:
             s = submitted % qd
@@ -521,6 +536,74 @@ def run_seq_bw(nv, target_pas, io_bytes, qd, total_bytes, start_lba=0, span_byte
     gb_s = total_bytes / dt / 1e9
     gib_s = total_bytes / dt / (1024 ** 3)
     return gb_s, gib_s, dt
+
+
+def prep_fwe_engine_batch(bar0, h2c_fd, n_jobs=16):
+    """Stage an M3 descriptor queue in DDR4 above 512 MiB (disjoint from BAR4 0..256 MiB)."""
+    w_base = 0x20000000    # 512 MiB
+    act_base = 0x30000000  # 768 MiB
+    res_base = 0x38000000  # 896 MiB
+    q_base = 0x3C000000    # 960 MiB
+    nb = 20
+    groups = 16384         # 65,536 rows -> 178,257,920 B (~170 MiB) per job
+    w_len = groups * nb * 544
+    k = 1
+    # Zero activation region + weight region so fp16 scales are 0.0 (valid finite, no ERR_SPECIAL)
+    xdma_h2c(h2c_fd, act_base, b"\x00" * 16384)
+    z2m = b"\x00" * (2 * 1024 * 1024)
+    for off in range(0, w_len, len(z2m)):
+        chunk = z2m if (w_len - off) >= len(z2m) else b"\x00" * (w_len - off)
+        xdma_h2c(h2c_fd, w_base + off, chunk)
+
+    # Clear sticky engine flags while idle
+    bar0.w32(FWE_CTRL, 0x4)
+    time.sleep(0.001)
+
+    # Build n_jobs x 32-byte descriptors in DDR4 at q_base
+    q_buf = bytearray(n_jobs * 32)
+    for idx in range(n_jobs):
+        load = 1 if idx == 0 else 0
+        flags_word = (load << 25) | (0 << 24) | (k << 16) | (nb << 8) | nb
+        struct.pack_into(
+            "<IIIIIIII", q_buf, idx * 32,
+            w_base, w_len, act_base, res_base,
+            flags_word, groups, idx + 1, 0,
+        )
+    xdma_h2c(h2c_fd, q_base, bytes(q_buf))
+    bar0.w32(FWE_Q_BASE, q_base)
+    bar0.w32(FWE_Q_COUNT, n_jobs)
+    return w_len * n_jobs
+
+
+def read_fwe_engine_stats(bar0):
+    qst = bar0.r32(FWE_Q_STATUS)
+    qerr = bar0.r32(FWE_Q_ERRS)
+    c_total = bar0.r32(FWE_C_TOTAL)
+    c_w = bar0.r32(FWE_C_W)
+    c_beats = bar0.r32(FWE_C_BEATS)
+    c_stall = bar0.r32(FWE_C_STALL_DDR)
+    mig_st = bar0.r32(FWE_MIG_STATUS)
+    rdy_low = bar0.r32(FWE_MIG_RDY_LOW)
+    cmd_acc = bar0.r32(FWE_MIG_CMD_ACC)
+    hol = bar0.r32(FWE_MIG_HOL_STALL)
+    outst_max = bar0.r32(FWE_MIG_OUTST_MAX) & 0xFFFF
+    w_sec = c_w / FWE_UI_HZ if c_w else 0.0
+    gb_s = (c_beats * 32.0) / w_sec / 1e9 if w_sec > 0 else 0.0
+    return {
+        "q_status": qst,
+        "q_errs": qerr,
+        "c_total": c_total,
+        "c_w": c_w,
+        "c_beats": c_beats,
+        "c_stall_ddr": c_stall,
+        "mig_status": mig_st,
+        "rdy_low": rdy_low,
+        "cmd_acc": cmd_acc,
+        "hol_stall": hol,
+        "outst_max": outst_max,
+        "w_ms": w_sec * 1e3,
+        "gb_s": gb_s,
+    }
 
 
 def main():
@@ -543,162 +626,161 @@ def main():
     if b4_sz < 64 * 1024 * 1024:
         raise SystemExit(f"STOP: BAR4 size {b4_sz:#x} too small (expected >= 64 MiB DDR4-BAR bitstream)")
 
-    # Phase 0: CPU MMIO BAR4 <-> XDMA DDR4 sanity
-    log("\n=== Phase 0: CPU BAR4 <-> XDMA DDR4 sanity ===")
-    bar4_cpu = Bar(FPGA_BDF, 4, map_len=2 * 1024 * 1024)
+    bar0 = Bar(FPGA_BDF, 0)
+    h2c_fd = os.open("/dev/xdma0_h2c_0", os.O_RDWR)
+    c2h_fd = os.open("/dev/xdma0_c2h_0", os.O_RDONLY)
+
     try:
-        pat0 = make_pattern_chunk(0x42, PAGE)
-        bar4_cpu.mm[0:PAGE] = pat0
-        rb0 = xdma_c2h(0, PAGE)
-        assert rb0 == pat0, "Phase 0a FAIL: CPU BAR4 write != XDMA C2H readback"
-        pat1 = make_pattern_chunk(0x99, PAGE)
-        xdma_h2c(PAGE, pat1)
-        rb1 = bytes(bar4_cpu.mm[PAGE:2 * PAGE])
-        assert rb1 == pat1, "Phase 0b FAIL: XDMA H2C write != CPU BAR4 readback"
-        log("Phase 0 PASS: 4 KiB CPU->BAR4->DDR4->C2H and H2C->DDR4->BAR4->CPU both bit-exact")
-    finally:
-        bar4_cpu.close()
+        # Phase 0: Engine ID, MIG_STATUS, and CPU BAR4 <-> XDMA DDR4 sanity
+        log("\n=== Phase 0: FWE1 ID, MIG_STATUS, and CPU BAR4 <-> XDMA DDR4 sanity ===")
+        fwe_id = bar0.r32(FWE_ID)
+        mig_st = bar0.r32(FWE_MIG_STATUS)
+        log(f"FWE_ID={fwe_id:#010x} (want 0x46574531) MIG_STATUS={mig_st:#010x} (want 0x0000a501)")
+        check(fwe_id == 0x46574531, f"bad FWE_ID {fwe_id:#x}")
+        check(mig_st == 0x0000A501, f"MIG tap missing ({mig_st:#x}) — MIG patches did not reach synthesis!")
 
-    # Seed blank drive before unbinding so reads exercise real NAND + byte-exact verification
-    if args.seed_mib > 0:
-        log(f"\n=== Seeding {args.seed_mib} MiB deterministic pattern on /dev/{blk} ===")
-        seed_drive(blk, args.seed_mib)
-
-    # Allocate 5 x 2 MiB hugepages (page 0 = queues/PRPs, pages 1..4 = 8 MiB host data buffer)
-    pool = HugePool(5)
-    nv = NvmeController(pool)
-    try:
-        nv.unbind()
-        ident_ref = nv.start()
-        nv.create_io_queues(qid=1)
-        aer_check("start")
-
-        # Phase 1: NVMe Identify Controller (4 KiB real non-zero) -> FPGA BAR4 (DDR4 0x0)
-        log("\n=== Phase 1: NVMe Identify Controller (4 KiB) -> FPGA BAR4 (DDR4) ===")
-        xdma_h2c(0, b"\xA5" * PAGE)
-        nv.admin.submit_and_wait(0x06, nsid=0, prp1=b4_pa, cdw10=1)
-        ident_fpga = xdma_c2h(0, PAGE)
-        diff = sum(1 for a, b in zip(ident_ref, ident_fpga) if a != b)
-        model_fpga = ident_fpga[24:64].decode("ascii", "replace").strip()
-        log(f"Phase 1: diff={diff}/4096 bytes, model_in_DDR4='{model_fpga}'")
-        assert diff == 0, f"Phase 1 FAIL: {diff} bytes differ"
-        log("Phase 1 PASS: 4096/4096 bytes of Identify Controller match in FPGA DDR4!")
-
-        # Phase 2: 64 MiB direct P2P READ (512 x 128 KiB IOs, host PRP lists -> BAR4 DDR4)
-        log("\n=== Phase 2: 64 MiB NVMe -> FPGA DDR4 byte-exact verification (128 KiB IOs) ===")
-        verify_mib = min(64, max(1, args.seed_mib))
-        verify_bytes = verify_mib * 1024 * 1024
-        # Pre-poison first 1 MiB of DDR4 so stale data can't masquerade as success
-        xdma_h2c(0, b"\xA5" * (1024 * 1024))
-        io_sz = 128 * 1024
-        nlb = (io_sz // nv.lba_bytes) - 1
-        n_chunks = verify_bytes // io_sz
-        for i in range(n_chunks):
-            ddr_off = i * io_sz
-            lba = ddr_off // nv.lba_bytes
-            p1, p2 = prep_prp_for_slot(nv.va0, nv.pa0, 0, b4_pa + ddr_off, io_sz)
-            nv.io.submit_and_wait(0x02, nsid=1, prp1=p1, prp2=p2, cdw10=lba & 0xFFFFFFFF, cdw11=lba >> 32, cdw12=nlb)
-        # Verify every MiB via XDMA C2H readback
-        mismatches = 0
-        h_exp = hashlib.sha256()
-        h_got = hashlib.sha256()
-        for m in range(verify_mib):
-            exp = make_pattern_chunk(m, 1024 * 1024)
-            got = xdma_c2h(m * 1024 * 1024, 1024 * 1024)
-            h_exp.update(exp)
-            h_got.update(got)
-            if exp != got:
-                mismatches += 1
-        log(f"Phase 2: verified {verify_mib} MiB in DDR4: mismatches={mismatches}/{verify_mib} MiB "
-            f"sha256_exp={h_exp.hexdigest()[:16]} sha256_got={h_got.hexdigest()[:16]}")
-        assert mismatches == 0, "Phase 2 FAIL: DDR4 data mismatch"
-        log("Phase 2 PASS: 64 MiB NVMe->FPGA DDR4 transfer 100% bit-exact!")
-
-        # Phase 3: Writes-only queue split proof — IOCQ inside FPGA BAR4 (DDR4), NO MMIO spin!
-        log("\n=== Phase 3: IOCQ inside FPGA BAR4 (DDR4) + data inside FPGA BAR4 (bounded C2H poll) ===")
-        nv.delete_io_queues()
-        # Reserve BAR4 + 0x0FF0_0000 (top of 256 MiB window) for IOCQ; zero it via XDMA H2C
-        cq_ddr_off = 0x0FF00000
-        xdma_h2c(cq_ddr_off, b"\x00" * PAGE)
+        bar4_cpu = Bar(FPGA_BDF, 4, map_len=2 * 1024 * 1024)
         try:
-            # Pass cq_va=0 because we will NOT poll BAR4 over uncached MMIO; we read CQE via XDMA C2H!
-            nv.create_io_queues(qid=2, cq_pa=b4_pa + cq_ddr_off, cq_va=0)
-            xdma_h2c(0, b"\x5A" * PAGE)
-            cid = nv.io.enqueue(0x02, nsid=1, prp1=b4_pa, prp2=0, cdw10=0, cdw11=0, cdw12=(PAGE // nv.lba_bytes) - 1)
-            nv.io.ring_sq()
-            # Bounded sleep + XDMA C2H readback of CQE (zero uncached BAR4 MMIO reads)
-            cqe_ok = False
-            cqe_bytes = b""
-            for _ in range(100):  # max 200 ms bounded wait
-                time.sleep(0.002)
-                cqe_bytes = xdma_c2h(cq_ddr_off, 16)
-                dw3 = struct.unpack_from("<I", cqe_bytes, 12)[0]
-                if ((dw3 >> 16) & 1) == 1:
-                    st = (dw3 >> 17) & 0x7FFF
-                    got_cid = dw3 & 0xFFFF
-                    if st != 0 or got_cid != cid:
-                        raise RuntimeError(f"Phase 3 CQE error: st={st:#x} cid={got_cid} (want {cid})")
-                    nv.bar.w32(nv.io.cq_db, 1)
-                    cqe_ok = True
-                    break
-            if not cqe_ok:
-                raise RuntimeError("Phase 3 FAIL: CQE did not arrive in FPGA DDR4 within 200 ms")
-            got_p3 = xdma_c2h(0, PAGE)
-            exp_p3 = make_pattern_chunk(0, PAGE)
-            assert got_p3 == exp_p3, "Phase 3 FAIL: data mismatch with IOCQ in FPGA DDR4"
-            log(f"Phase 3 PASS: drive DMA-wrote BOTH 4 KiB data AND 16 B CQE ({cqe_bytes.hex()}) into FPGA DDR4!")
+            pat0 = make_pattern_chunk(0x42, PAGE)
+            bar4_cpu.mm[0:PAGE] = pat0
+            rb0 = xdma_c2h(c2h_fd, 0, PAGE)
+            check(rb0 == pat0, "Phase 0a FAIL: CPU BAR4 write != XDMA C2H readback")
+            pat1 = make_pattern_chunk(0x99, PAGE)
+            xdma_h2c(h2c_fd, PAGE, pat1)
+            rb1 = bytes(bar4_cpu.mm[PAGE:2 * PAGE])
+            check(rb1 == pat1, "Phase 0b FAIL: XDMA H2C write != CPU BAR4 readback")
+            log("Phase 0 PASS: FWE1 + MIG_STATUS=0xa501 verified; 4 KiB BAR4<->DDR4<->XDMA bit-exact both ways")
         finally:
-            nv.delete_io_queues()
-        # Recreate normal fast host-RAM IOCQ for timing sweeps (avoid uncached BAR4 MMIO polling overhead)
-        nv.create_io_queues(qid=1)
-        aer_check("after correctness phases")
+            bar4_cpu.close()
 
-        # Phase 4: QD1 latency sweep (Direct P2P BAR4 vs Host RAM baseline)
-        log(f"\n=== Phase 4: QD1 Latency Sweep ({args.lat_iters} iters/point) ===")
-        seed_span_lbas = (args.seed_mib * 1024 * 1024) // nv.lba_bytes
-        dealloc_lba = (2 * 1024 * 1024 * 1024) // nv.lba_bytes  # 2 GiB offset = unwritten/deallocated
-        host_buf_pa = pool.pages[1][2]
-        for label, is_rand, start_lba, span in [
-            ("written-NAND-rand", True, 0, seed_span_lbas),
-            ("written-NAND-seq ", False, 0, 0),
-            ("dealloc-SRAM-seq ", False, dealloc_lba, 0),
-        ]:
-            for io_sz in (4096, 16384, 65536, 131072):
-                if label.startswith("dealloc") and io_sz not in (4096, 131072):
-                    continue
-                r_p2p = run_qd1_latency(nv, pool, b4_pa, io_sz, start_lba, args.lat_iters, span if is_rand else 0)
-                r_hst = run_qd1_latency(nv, pool, host_buf_pa, io_sz, start_lba, args.lat_iters, span if is_rand else 0)
-                log(f"  {label} {io_sz//1024:3d}K | P2P->DDR4: p50={r_p2p['p50']:6.1f}us p95={r_p2p['p95']:6.1f}us p99={r_p2p['p99']:6.1f}us ({r_p2p['mb_s']:6.1f} MB/s) "
-                    f"| HostRAM: p50={r_hst['p50']:6.1f}us p95={r_hst['p95']:6.1f}us p99={r_hst['p99']:6.1f}us ({r_hst['mb_s']:6.1f} MB/s)")
+        if args.seed_mib > 0:
+            log(f"\n=== Seeding {args.seed_mib} MiB deterministic pattern on /dev/{blk} ===")
+            seed_drive(blk, args.seed_mib)
 
-        # Phase 5: Sequential Bandwidth Sweep (128 KiB IOs, QD 1..64)
-        log(f"\n=== Phase 5: Sequential Bandwidth Sweep (128 KiB IOs, {args.bw_mib} MiB/point) ===")
-        bw_bytes = args.bw_mib * 1024 * 1024
-        span_bytes = args.seed_mib * 1024 * 1024
-        # 64 distinct 128 KiB slots across 8 MiB of BAR4 (0..8 MiB) and 8 MiB of host hugepages (pages 1..4)
-        p2p_slots = [b4_pa + i * 131072 for i in range(64)]
-        host_slots = [pool.pages[1 + (i // 16)][2] + (i % 16) * 131072 for i in range(64)]
-        for qd in (1, 2, 4, 8, 16, 32, 64):
-            gb_p2p, gib_p2p, dt_p2p = run_seq_bw(nv, p2p_slots, 131072, qd, bw_bytes, 0, span_bytes)
-            gb_hst, gib_hst, dt_hst = run_seq_bw(nv, host_slots, 131072, qd, bw_bytes, 0, span_bytes)
-            log(f"  QD={qd:2d} | P2P->DDR4: {gb_p2p:5.2f} GB/s ({gib_p2p:5.2f} GiB/s, {dt_p2p:.3f}s) "
-                f"| HostRAM: {gb_hst:5.2f} GB/s ({gib_hst:5.2f} GiB/s, {dt_hst:.3f}s) "
-                f"| ratio={gb_p2p/gb_hst*100:5.1f}%")
-
-        # Also test 256 KiB and 512 KiB IOs at QD=32 for P2P->DDR4
-        for io_kb in (256, 512):
-            io_b = io_kb * 1024
-            slots_p2p = [b4_pa + i * io_b for i in range(32)]
-            slots_hst = [pool.pages[1 + (i // (HUGE // io_b))][2] + (i % (HUGE // io_b)) * io_b for i in range(min(32, 4 * (HUGE // io_b)))]
-            gb_p2p, gib_p2p, _ = run_seq_bw(nv, slots_p2p, io_b, 32, bw_bytes, 0, span_bytes)
-            gb_hst, gib_hst, _ = run_seq_bw(nv, slots_hst, io_b, min(32, len(slots_hst)), bw_bytes, 0, span_bytes)
-            log(f"  QD=32 ({io_kb}K) | P2P->DDR4: {gb_p2p:5.2f} GB/s ({gib_p2p:5.2f} GiB/s) | HostRAM: {gb_hst:5.2f} GB/s ({gib_hst:5.2f} GiB/s)")
-
-        # Phase 6: XDMA H2C standalone + Host-RAM Relay comparison (same bitstream, same Gen3 x8 slot)
-        log("\n=== Phase 6: XDMA H2C standalone & Host-RAM Relay comparison ===")
-        h2c_fd = os.open("/dev/xdma0_h2c_0", os.O_RDWR)
+        pool = HugePool(5)
+        nv = NvmeController(pool)
         try:
-            # 6a. XDMA H2C standalone bandwidth (128 KiB and 2 MiB chunks, 512 MiB total)
+            nv.unbind()
+            ident_ref = nv.start()
+            nv.create_io_queues(qid=1)
+            aer_check("start")
+
+            # Phase 1: NVMe Identify Controller (4 KiB real non-zero) -> FPGA BAR4 (DDR4 0x0)
+            log("\n=== Phase 1: NVMe Identify Controller (4 KiB) -> FPGA BAR4 (DDR4) ===")
+            xdma_h2c(h2c_fd, 0, b"\xA5" * PAGE)
+            nv.admin.submit_and_wait(0x06, nsid=0, prp1=b4_pa, cdw10=1)
+            ident_fpga = xdma_c2h(c2h_fd, 0, PAGE)
+            diff = sum(1 for a, b in zip(ident_ref, ident_fpga) if a != b)
+            model_fpga = ident_fpga[24:64].decode("ascii", "replace").strip()
+            log(f"Phase 1: diff={diff}/4096 bytes, model_in_DDR4='{model_fpga}'")
+            check(diff == 0, f"Phase 1 FAIL: {diff} bytes differ")
+            log("Phase 1 PASS: 4096/4096 bytes of Identify Controller match in FPGA DDR4!")
+
+            # Phase 2: 64 MiB direct P2P READ (512 x 128 KiB IOs, host PRP lists -> BAR4 DDR4)
+            if args.seed_mib > 0:
+                log("\n=== Phase 2: 64 MiB NVMe -> FPGA DDR4 byte-exact verification (128 KiB IOs) ===")
+                verify_mib = min(64, args.seed_mib)
+                verify_bytes = verify_mib * 1024 * 1024
+                xdma_h2c(h2c_fd, 0, b"\xA5" * (1024 * 1024))
+                io_sz = 128 * 1024
+                nlb = (io_sz // nv.lba_bytes) - 1
+                for i in range(verify_bytes // io_sz):
+                    ddr_off = i * io_sz
+                    lba = ddr_off // nv.lba_bytes
+                    p1, p2 = prep_prp_for_slot(nv.va0, nv.pa0, 0, b4_pa + ddr_off, io_sz)
+                    nv.io.submit_and_wait(0x02, nsid=1, prp1=p1, prp2=p2, cdw10=lba & 0xFFFFFFFF, cdw11=lba >> 32, cdw12=nlb)
+                mismatches = 0
+                h_exp = hashlib.sha256()
+                h_got = hashlib.sha256()
+                for m in range(verify_mib):
+                    exp = make_pattern_chunk(m, 1024 * 1024)
+                    got = xdma_c2h(c2h_fd, m * 1024 * 1024, 1024 * 1024)
+                    h_exp.update(exp)
+                    h_got.update(got)
+                    if exp != got:
+                        mismatches += 1
+                log(f"Phase 2: verified {verify_mib} MiB in DDR4: mismatches={mismatches}/{verify_mib} MiB "
+                    f"sha256_exp={h_exp.hexdigest()[:16]} sha256_got={h_got.hexdigest()[:16]}")
+                check(mismatches == 0, "Phase 2 FAIL: DDR4 data mismatch")
+                log("Phase 2 PASS: 64 MiB NVMe->FPGA DDR4 transfer 100% bit-exact!")
+
+            # Phase 3: IOCQ inside FPGA BAR4 (derived from b4_sz, bounded C2H readback)
+            log("\n=== Phase 3: IOCQ inside FPGA BAR4 (DDR4) + data inside FPGA BAR4 (bounded C2H poll) ===")
+            nv.delete_io_queues()
+            cq_ddr_off = b4_sz - 0x100000  # top MiB of BAR4 window (dynamic per Mythos audit fix #1)
+            xdma_h2c(h2c_fd, cq_ddr_off, b"\x00" * PAGE)
+            try:
+                nv.create_io_queues(qid=2, cq_pa=b4_pa + cq_ddr_off, cq_va=0)
+                xdma_h2c(h2c_fd, 0, b"\x5A" * PAGE)
+                cid = nv.io.enqueue(0x02, nsid=1, prp1=b4_pa, prp2=0, cdw10=0, cdw11=0, cdw12=(PAGE // nv.lba_bytes) - 1)
+                nv.io.ring_sq()
+                cqe_ok = False
+                cqe_bytes = b""
+                for _ in range(100):
+                    time.sleep(0.002)
+                    cqe_bytes = xdma_c2h(c2h_fd, cq_ddr_off, 16)
+                    dw3 = struct.unpack_from("<I", cqe_bytes, 12)[0]
+                    if ((dw3 >> 16) & 1) == 1:
+                        st = (dw3 >> 17) & 0x7FFF
+                        got_cid = dw3 & 0xFFFF
+                        check(st == 0 and got_cid == cid, f"Phase 3 CQE error: st={st:#x} cid={got_cid} (want {cid})")
+                        nv.bar.w32(nv.io.cq_db, 1)
+                        cqe_ok = True
+                        break
+                check(cqe_ok, "Phase 3 FAIL: CQE did not arrive in FPGA DDR4 within 200 ms")
+                if args.seed_mib > 0:
+                    got_p3 = xdma_c2h(c2h_fd, 0, PAGE)
+                    exp_p3 = make_pattern_chunk(0, PAGE)
+                    check(got_p3 == exp_p3, "Phase 3 FAIL: data mismatch with IOCQ in FPGA DDR4")
+                log(f"Phase 3 PASS: drive DMA-wrote BOTH 4 KiB data AND 16 B CQE ({cqe_bytes.hex()}) into BAR4+{cq_ddr_off:#x}!")
+            finally:
+                nv.delete_io_queues()
+            nv.create_io_queues(qid=1)
+            aer_check("after correctness phases")
+
+            # Phase 4: QD1 latency sweep (labeled honestly: freshly seeded = likely SLC-cached)
+            log(f"\n=== Phase 4: QD1 Latency Sweep ({args.lat_iters} iters/point; seeded region is freshly written / SLC-cached) ===")
+            span_mib = args.seed_mib if args.seed_mib > 0 else 256
+            seed_span_lbas = (span_mib * 1024 * 1024) // nv.lba_bytes
+            dealloc_lba = (max(2048, span_mib * 2) * 1024 * 1024) // nv.lba_bytes
+            host_buf_pa = pool.pages[1][2]
+            cases = []
+            if args.seed_mib > 0:
+                cases.append(("seeded-SLC-rand", True, 0, seed_span_lbas))
+                cases.append(("seeded-SLC-seq ", False, 0, 0))
+            cases.append(("dealloc-zero-seq", False, dealloc_lba, 0))
+            for label, is_rand, start_lba, span in cases:
+                for io_sz in (4096, 16384, 65536, 131072):
+                    if label.startswith("dealloc") and io_sz not in (4096, 131072):
+                        continue
+                    r_p2p = run_qd1_latency(nv, b4_pa, io_sz, start_lba, args.lat_iters, span if is_rand else 0)
+                    r_hst = run_qd1_latency(nv, host_buf_pa, io_sz, start_lba, args.lat_iters, span if is_rand else 0)
+                    log(f"  {label} {io_sz//1024:3d}K | P2P->DDR4: p50={r_p2p['p50']:6.1f}us p95={r_p2p['p95']:6.1f}us p99={r_p2p['p99']:6.1f}us ({r_p2p['mb_s']:6.1f} MB/s) "
+                        f"| HostRAM: p50={r_hst['p50']:6.1f}us p95={r_hst['p95']:6.1f}us p99={r_hst['p99']:6.1f}us ({r_hst['mb_s']:6.1f} MB/s)")
+
+            # Phase 5: Sequential Bandwidth Sweep (128 KiB IOs, QD 1..64)
+            log(f"\n=== Phase 5: Sequential Bandwidth Sweep (128 KiB IOs, {args.bw_mib} MiB/point) ===")
+            bw_bytes = args.bw_mib * 1024 * 1024
+            span_bytes = span_mib * 1024 * 1024
+            p2p_slots = [b4_pa + i * 131072 for i in range(64)]
+            host_slots = [pool.pages[1 + (i // 16)][2] + (i % 16) * 131072 for i in range(64)]
+            for qd in (1, 2, 4, 8, 16, 32, 64):
+                gb_p2p, gib_p2p, dt_p2p = run_seq_bw(nv, p2p_slots, 131072, qd, bw_bytes, 0, span_bytes)
+                gb_hst, gib_hst, dt_hst = run_seq_bw(nv, host_slots, 131072, qd, bw_bytes, 0, span_bytes)
+                log(f"  QD={qd:2d} | P2P->DDR4: {gb_p2p:5.2f} GB/s ({gib_p2p:5.2f} GiB/s, {dt_p2p:.3f}s) "
+                    f"| HostRAM: {gb_hst:5.2f} GB/s ({gib_hst:5.2f} GiB/s, {dt_hst:.3f}s) "
+                    f"| ratio={gb_p2p/gb_hst*100:5.1f}%")
+
+            for io_kb in (256, 512):
+                io_b = io_kb * 1024
+                slots_p2p = [b4_pa + i * io_b for i in range(32)]
+                slots_hst = [pool.pages[1 + (i // (HUGE // io_b))][2] + (i % (HUGE // io_b)) * io_b for i in range(4 * (HUGE // io_b))]
+                gb_p2p, gib_p2p, _ = run_seq_bw(nv, slots_p2p, io_b, 32, bw_bytes, 0, span_bytes)
+                gb_hst, gib_hst, _ = run_seq_bw(nv, slots_hst, io_b, len(slots_hst), bw_bytes, 0, span_bytes)
+                log(f"  QD=32 ({io_kb}K) | P2P->DDR4: {gb_p2p:5.2f} GB/s ({gib_p2p:5.2f} GiB/s) | HostRAM: {gb_hst:5.2f} GB/s ({gib_hst:5.2f} GiB/s)")
+
+            # Phase 6: XDMA H2C standalone + Host-RAM Relay comparison
+            log("\n=== Phase 6: XDMA H2C standalone & Host-RAM Relay comparison ===")
             for chunk_kb in (128, 2048):
                 cb = chunk_kb * 1024
                 n_it = (512 * 1024 * 1024) // cb
@@ -709,7 +791,6 @@ def main():
                 dt = time.perf_counter() - t0
                 log(f"  XDMA H2C standalone ({chunk_kb:4d}K): {512*1024*1024/dt/1e9:5.2f} GB/s ({512/1024/dt:5.2f} GiB/s)")
 
-            # 6b. Host-RAM Relay QD1 latency (NVMe READ -> host RAM -> XDMA H2C pwrite -> DDR4)
             for io_sz in (4096, 131072):
                 nlb = (io_sz // nv.lba_bytes) - 1
                 step_lbas = io_sz // nv.lba_bytes
@@ -720,17 +801,15 @@ def main():
                 x = 0x12345678
                 for _ in range(args.lat_iters):
                     x = (1664525 * x + 1013904223) & 0xFFFFFFFF
-                    lba = (x % n_blocks) * step_lbas
+                    lba = (x % n_blocks) * step_lbas if args.seed_mib > 0 else dealloc_lba
                     t0 = time.perf_counter_ns()
                     nv.io.submit_and_wait(0x02, nsid=1, prp1=p1, prp2=p2, cdw10=lba & 0xFFFFFFFF, cdw11=lba >> 32, cdw12=nlb)
                     os.pwrite(h2c_fd, mv, 0)
                     lat_ns.append(time.perf_counter_ns() - t0)
                 lat_us = sorted(v / 1e3 for v in lat_ns)
                 n = len(lat_us)
-                log(f"  Relay QD1 rand {io_sz//1024:3d}K: p50={lat_us[n//2]:6.1f}us p95={lat_us[int(n*0.95)]:6.1f}us p99={lat_us[int(n*0.99)]:6.1f}us")
+                log(f"  Relay QD1 {io_sz//1024:3d}K: p50={lat_us[n//2]:6.1f}us p95={lat_us[int(n*0.95)]:6.1f}us p99={lat_us[int(n*0.99)]:6.1f}us")
 
-            # 6c. Host-RAM Relay sustained sequential (pipelined 2-buffer: NVMe QD=16 into 2 MiB + H2C pwrite 2 MiB)
-            # Pipelined: submit 16 x 128K (2 MiB) into buf A while H2C writes buf B, then swap.
             chunk2m = 2 * 1024 * 1024
             n_2m = 256  # 512 MiB
             mv_a = memoryview(pool.pages[1][0])
@@ -741,7 +820,7 @@ def main():
             prps_b = [prep_prp_for_slot(nv.va0, nv.pa0, 16 + i, slots_b[i], 131072) for i in range(16)]
             nlb128 = (131072 // nv.lba_bytes) - 1
             step128 = 131072 // nv.lba_bytes
-            span_lbas = span_bytes // nv.lba_bytes
+            span_lbas = max(step128, span_bytes // nv.lba_bytes)
             q = nv.io
 
             def launch_2m(prps, base_idx):
@@ -756,21 +835,61 @@ def main():
             for idx in range(n_2m):
                 for _ in range(16):
                     st, _ = q.poll_one()
-                    assert st == 0
+                    check(st == 0, "relay nvme err")
                 cur_mv = mv_a if (idx % 2 == 0) else mv_b
                 if idx + 1 < n_2m:
                     launch_2m(prps_b if (idx % 2 == 0) else prps_a, idx + 1)
                 os.pwrite(h2c_fd, cur_mv, (idx * chunk2m) % (64 * 1024 * 1024))
             dt = time.perf_counter() - t0
             log(f"  Host-RAM Relay sustained (2M double-buf, NVMe QD16 + XDMA H2C): {n_2m*chunk2m/dt/1e9:5.2f} GB/s ({n_2m*chunk2m/dt/(1024**3):5.2f} GiB/s, {dt:.3f}s)")
-        finally:
-            os.close(h2c_fd)
 
-        aer_check("end")
+            # Phase 7: Fill-while-engine-streams DDR4 contention measurement (Mythos audit fix #4)
+            log("\n=== Phase 7: 32-bit Strict DDR4 contention (fwe_0 stream alone vs concurrent NVMe->BAR4 fill) ===")
+            eng_bytes = prep_fwe_engine_batch(bar0, h2c_fd, n_jobs=16)  # ~2.85 GB (~290 ms alone)
+
+            # 7a. Engine stream ALONE
+            bar0.w32(FWE_Q_CTRL, 1)
+            t_e0 = time.monotonic()
+            while (bar0.r32(FWE_Q_STATUS) & 0x3) != 0x2:
+                if time.monotonic() - t_e0 > 5.0:
+                    raise RuntimeError(f"Phase 7a engine timeout: Q_STATUS={bar0.r32(FWE_Q_STATUS):#x}")
+                time.sleep(0.001)
+            s_alone = read_fwe_engine_stats(bar0)
+            check((s_alone["q_status"] & 0xC) == 0, f"Phase 7a engine err: q_status={s_alone['q_status']:#x} q_errs={s_alone['q_errs']:#x}")
+            log(f"  7a. Engine stream ALONE ({eng_bytes/1e9:.2f} GB): {s_alone['gb_s']:5.2f} GB/s "
+                f"(w_ms={s_alone['w_ms']:.1f}ms, stall_ddr={s_alone['c_stall_ddr']}, rdy_low={s_alone['rdy_low']}, "
+                f"hol_stall={s_alone['hol_stall']}, outst_max={s_alone['outst_max']})")
+
+            # 7b. Concurrent: start 32-job engine stream (~5.7 GB, ~1.0s under contention) AND stream
+            #     1 GiB of NVMe QD=32 128 KiB reads into BAR4 (0..8 MiB), measuring NVMe rate WHILE engine is BUSY.
+            prep_fwe_engine_batch(bar0, h2c_fd, n_jobs=32)
+            bar0.w32(FWE_Q_CTRL, 1)
+            # Confirm engine is busy before starting NVMe fill
+            check((bar0.r32(FWE_Q_STATUS) & 0x1) == 1, "Phase 7b: engine did not enter BUSY")
+            gb_fill_conc, gib_fill_conc, dt_fill = run_seq_bw(nv, p2p_slots, 131072, 32, 1024 * 1024 * 1024, 0, span_bytes)
+            still_busy = bool(bar0.r32(FWE_Q_STATUS) & 0x1)
+            t_e1 = time.monotonic()
+            while (bar0.r32(FWE_Q_STATUS) & 0x3) != 0x2:
+                if time.monotonic() - t_e1 > 10.0:
+                    raise RuntimeError(f"Phase 7b engine timeout: Q_STATUS={bar0.r32(FWE_Q_STATUS):#x}")
+                time.sleep(0.001)
+            s_conc = read_fwe_engine_stats(bar0)
+            check((s_conc["q_status"] & 0xC) == 0, f"Phase 7b engine err: q_status={s_conc['q_status']:#x} q_errs={s_conc['q_errs']:#x}")
+            log(f"  7b. CONCURRENT (engine_still_busy_at_fill_end={still_busy}):")
+            log(f"      NVMe->BAR4 fill under stream: {gb_fill_conc:5.2f} GB/s ({gib_fill_conc:5.2f} GiB/s, {dt_fill:.3f}s)")
+            log(f"      Engine DDR4 read under fill : {s_conc['gb_s']:5.2f} GB/s "
+                f"(w_ms={s_conc['w_ms']:.1f}ms, stall_ddr={s_conc['c_stall_ddr']}, rdy_low={s_conc['rdy_low']}, "
+                f"hol_stall={s_conc['hol_stall']}, outst_max={s_conc['outst_max']})")
+
+            aer_check("end")
+        finally:
+            nv.stop()
+            nv.rebind()
+            pool.close()
     finally:
-        nv.stop()
-        nv.rebind()
-        pool.close()
+        os.close(c2h_fd)
+        os.close(h2c_fd)
+        bar0.close()
 
 
 if __name__ == "__main__":
