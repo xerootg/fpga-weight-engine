@@ -161,8 +161,8 @@ Ordered by how much it would help a model write correct code for this board.
   outside git, and point to them from `docs/hw-library/references.md`.
 
 ### Housekeeping
-- Worktrees `fwe-hw`, `fwe-notes` and the box copies of `docs/` are months of commits behind main: a reader
+- Local worktrees of this repository (`fwe-hw`, `fwe-notes`) and the box copies of `docs/` are months of commits behind main: a reader
   gets M2-era register maps. Delete or fast-forward them.
-- This repository is public and about 270 files on main (hw-library docs, handoffs, `host/fwe-test/Makefile`,
+- This repository is public and about 170 tracked files on main (hw-library docs, handoffs, `host/fwe-test/Makefile`,
   `host/scripts/xdma/load-xdma.sh`, `host/scripts/systemd/*`, `host/m1-step5/windows/*.sh`, the M1 logs) carry a
   home-directory path with a user name. Scrub them to `$HOME` or placeholders in one pass.
