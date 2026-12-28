@@ -36,6 +36,11 @@ Measured (step 5, 2026-12-10): **+1.2 to +1.9% decode** (two interleaved measure
 of every IQ4_XS FFN matmul, about 0.5 GB per token. It can only work while the CPU is in such a matmul, and its 7.66
 GB/s is about a tenth of the CPU's. See `docs/m1-step5.md` (section 6) for the gap and what would close it.
 
+## Where to start
+
+`docs/KNOWLEDGE-INDEX.md` maps every document, RTL file, script and measurement for this board and lists what is
+still unknown. Read it before writing code for the card.
+
 ## Hardware
 
 First target: a low-cost XCKU5P-FFVB676 PCIe board (Gen3 x8 edge, 1x QSFP28, FMC HPC, 2 GB DDR4 as two x16 chips,
