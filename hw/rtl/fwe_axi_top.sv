@@ -36,11 +36,12 @@
 // poisoned. Every later job that reads the half without loading it gets ERR_AXI in its record, in this batch and
 // in later ones, until a clean LOAD into the half, CTRL.CLEAR while idle, or reset.
 module fwe_axi_top #(
-    parameter int BURST  = 64,    // read burst, beats
-    parameter int RDEPTH = 512,   // read FIFO, beats
-    parameter int FDEPTH = 512,   // result FIFO in fwe_dot_top
-    parameter int WDEPTH = 32,    // result beat buffer
-    parameter int QDEPTH = 512    // descriptor queue (job slots); completion records, same count
+    parameter int BURST      = 64,    // read burst, beats
+    parameter int RDEPTH     = 512,   // read FIFO, beats
+    parameter int FDEPTH     = 512,   // result FIFO in fwe_dot_top
+    parameter int WDEPTH     = 32,    // result beat buffer
+    parameter int QDEPTH     = 512,   // descriptor queue (job slots); completion records, same count
+    parameter int URAM_BYTES = 0      // optional UltraRAM window mapped at 0x8000_0000..0x8000_0000+URAM_BYTES
 ) (
     input  logic         clk,
     input  logic         rst,
@@ -394,10 +395,17 @@ module fwe_axi_top #(
   logic [31:0] c_mig_fsm_acc [4];
 
   wire batch_start = !busy && (ctrl_start || ctrl_qstart);
-  // Q_BASE/Q_COUNT checks at Q_CTRL.START (the region must be beat aligned and inside the 2 GiB window)
+  // A contiguous region must stay wholly inside DDR4 [0, 2 GiB) or wholly inside UltraRAM [2 GiB, 2 GiB + URAM_BYTES).
+  function automatic logic region_ok(input logic [31:0] base, input logic [32:0] end_addr);
+    return (end_addr <= 33'h0_8000_0000)
+           || ((URAM_BYTES > 0)
+               && (33'(base) >= 33'h0_8000_0000)
+               && (end_addr <= (33'h0_8000_0000 + 33'(URAM_BYTES))));
+  endfunction
+  // Q_BASE/Q_COUNT checks at Q_CTRL.START (the region must be beat aligned and inside one valid memory window)
   wire [32:0] q_end = 33'(r_q_base) + {r_q_count, 5'd0};
   wire        q_cfg_ok = (r_q_base[4:0] == 5'd0) && (r_q_count != 0) && (r_q_count <= 32'(QDEPTH))
-                         && (r_q_count[31:QAW+1] == '0) && (q_end <= 33'h0_8000_0000);
+                         && (r_q_count[31:QAW+1] == '0) && region_ok(r_q_base, q_end);
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -573,9 +581,9 @@ module fwe_axi_top #(
             ok = !i_hi_bad && (i_nb != 0) && (i_nb <= 8'(NB_MAX)) && (i_groups != 0)
                  && (i_kf != 0) && (i_kf <= 8'(K_MAX))
                  && (i_w_base[11:0] == 12'd0) && (35'(i_w_len) == i_wlen_exp)
-                 && (i_w_end <= 33'h0_8000_0000)
+                 && region_ok(i_w_base, i_w_end)
                  && (i_res_base[11:0] == 12'd0)
-                 && (i_res_end <= 33'h0_8000_0000)
+                 && region_ok(i_res_base, i_res_end)
                  // the result region must not overlap the weights it is computed from (the writer runs while
                  // weight reads are still issued, with no ordering between AR and AW)
                  && !((i_res_end > 33'(i_w_base)) && (i_w_end > 33'(i_res_base)));
@@ -583,7 +591,7 @@ module fwe_axi_top #(
             // cover all of them for all K columns (a half loaded with fewer columns has stale data beyond)
             if (i_load)
               ok = ok && (i_act_base[4:0] == 5'd0) && (i_act_nb >= i_nb) && (i_act_nb <= 8'(NB_MAX))
-                      && (i_act_end <= 33'h0_8000_0000)
+                      && region_ok(i_act_base, i_act_end)
                       && !((i_res_end > 33'(i_act_base)) && (i_act_end > 33'(i_res_base)));
             else
               ok = ok && (h_nb[i_sel] >= i_nb) && (h_k[i_sel] >= k);
@@ -1085,8 +1093,8 @@ module fwe_axi_top #(
             11'h00C: s_axil_rdata <= r_job_seq;
             11'h00D: s_axil_rdata <= r_scratch;
             11'h00E: s_axil_rdata <= 32'(r_k);
-            // PARAMS2: [7:0] K_MAX
-            11'h00F: s_axil_rdata <= {24'd0, 8'(K_MAX)};
+            // PARAMS2: [31:16] URAM_KIB (0 when URAM_BYTES == 0), [7:0] K_MAX
+            11'h00F: s_axil_rdata <= {16'(URAM_BYTES >> 10), 8'd0, 8'(K_MAX)};
             11'h010: s_axil_rdata <= c_total;
             11'h011: s_axil_rdata <= c_act;
             11'h012: s_axil_rdata <= c_w;

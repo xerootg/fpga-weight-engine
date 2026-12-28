@@ -5,10 +5,11 @@
 // data, 32-bit address) and s_axil (AXI4-Lite slave, 13-bit address). Everything runs on clk (the MIG ui_clk);
 // aresetn is the MIG-side peripheral reset. See docs/m1-hw-integration.md section 6.
 module fwe_axi_wrap #(
-    parameter BURST  = 64,
-    parameter RDEPTH = 512,
-    parameter FDEPTH = 512,
-    parameter WDEPTH = 32
+    parameter BURST      = 64,
+    parameter RDEPTH     = 512,
+    parameter FDEPTH     = 512,
+    parameter WDEPTH     = 32,
+    parameter URAM_BYTES = 0
 ) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi:s_axil, ASSOCIATED_RESET aresetn" *)
@@ -124,7 +125,9 @@ module fwe_axi_wrap #(
     rst   <= rst_q;
   end
 
-  fwe_axi_top #(.BURST(BURST), .RDEPTH(RDEPTH), .FDEPTH(FDEPTH), .WDEPTH(WDEPTH)) u_top (
+  fwe_axi_top #(
+    .BURST(BURST), .RDEPTH(RDEPTH), .FDEPTH(FDEPTH), .WDEPTH(WDEPTH), .URAM_BYTES(URAM_BYTES)
+  ) u_top (
     .clk(clk),
     .rst(rst),
     .s_axil_awaddr(s_axil_awaddr),
