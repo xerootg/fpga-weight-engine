@@ -10,12 +10,12 @@ Source tags as in [README.md](README.md). Pin facts come from the
 | FPGA | xcku5p-ffvb676-2-i | [measured: part string in `~/fpga-build/fwe/build.log`, 2026-12-10] |
 | DDR4 | 2 × Micron MT40A512M16TB-062E (8 Gb x16), 32-bit bus, 2 GiB, DDR4-2666 | [measured: MIG `.xci` in the `fwe` build, 2026-12-10] |
 | PCIe (edge) | Gen3 x8 wired: GTY quads 225 (lanes 4–7) and 226 (lanes 0–3), refclk on P7, PERST# on K9 | [measured: fpga_sio `XCKU5P_SINGLE_QSFP/constraints/pcie.xdc`] |
-| PCIe as trained in seattle-4 | **Gen3 x4** (8 GT/s): "31.504 Gb/s available PCIe bandwidth, limited by 8.0 GT/s PCIe x4 link at 0000:00:1c.0 (capable of 63.008 Gb/s with 8.0 GT/s PCIe x8 link)" | [measured: seattle-4 kernel log, 2026-12-10 00:58] |
+| PCIe as trained | **Gen3 x8** (8 GT/s) since 2026-12-25, when the GPU left and the card moved to the CPU root port. Before that: Gen3 x4 behind the chipset ("31.504 Gb/s available PCIe bandwidth, limited by 8.0 GT/s PCIe x4 link") | [measured: `lspci` `LnkSta: Speed 8GT/s, Width x8`, 2026-12-27; kernel log 2026-12-10 for the old slot] |
 | PCIe hard block | PCIE40E4_X0Y0, clock region X3Y0 | [measured: Vivado site query `~/lab/sitequery/q.log`, 2026-12-10] |
-| QSFP28 cage | 1; **GTY quad not documented in fpga_sio** (the single-QSFP constraints cover PCIe, QSPI and DDR4 only). It must be quad 224 or 227, the two not used by PCIe | [measured: fpga_sio constraint list]; quad unknown |
+| QSFP28 cage | 1, on **GTY quad 227**, with a dedicated 100 MHz LVDS oscillator on that quad's refclk0 | [datasheet: the seller's schematic as read in the Chester-Gillon board gist linked from `third_party/fpga_sio/README.md`]; [assumption: same on our unit; an IBERT loopback on quad 227 would verify] |
 | JTAG | Digilent FT232H cable to hw_server on seattle-4 (localhost:3121) | [measured: `/tmp/prog4.tcl` and HANDOFF-2026-12-09] |
-| Configuration | volatile JTAG load; **power cycle or host reset reloads the factory flash design**, which enumerates as "Serial controller" instead of the engine's "Memory controller" | [measured: lspci after the 2026-12-10 resets] |
-| FMC 12 V warning | **Owner to fill in.** Mentioned in the owner's library brief (2026-12-10), but no repo, handoff or STATUS note I can see records the details | — |
+| Configuration | QSPI flash (MT25QU128, SPIx4, CONFIGRATE 51, compressed). **Since 2026-12-28 the flash holds the M6 URAM-BAR engine design**; a power cycle or host reset loads it, not the factory demo. The factory image (16 MiB) was read back first and is archived on the box next to the bitstreams, sha256 `57294ea52ce1911c3e32a3bdc47ba84781bd7e8aba017db2d82df28c9b363f01`. JTAG loads stay volatile. The factory design enumerates as "Serial controller" with one 64 KiB BAR and fails the xdma probe with -22 | [measured: flash write and cold boot 2026-12-28; lspci after the 2026-12-10 resets] |
+| FMC hazard | The schematic nets VDD12 to FMC pin C39, which VITA 57 defines as 3P3V. **Never plug an FMC module in unmodified.** Population: 4 GT lanes, 27 LVDS pairs, 24 HD-bank IO, 30 HP-bank IO at 1.8 V | [datasheet: the Chester-Gillon gist §3, from the seller's schematic; the listing text] |
 
 ## GTY quads and clock regions
 
@@ -23,10 +23,10 @@ Source tags as in [README.md](README.md). Pin facts come from the
 
 | Quad | Site | Clock region | Channels | Used by |
 |---|---|---|---|---|
-| 224 | GTYE4_COMMON_X0Y0 | X3Y0 | X0Y0–X0Y3 | QSFP? |
+| 224 | GTYE4_COMMON_X0Y0 | X3Y0 | X0Y0–X0Y3 | unused |
 | 225 | GTYE4_COMMON_X0Y1 | X3Y1 | X0Y4–X0Y7 | PCIe lanes 7..4 |
 | 226 | GTYE4_COMMON_X0Y2 | X3Y2 | X0Y8–X0Y11 | PCIe lanes 3..0 |
-| 227 | GTYE4_COMMON_X0Y3 | X3Y3 | X0Y12–X0Y15 | QSFP? |
+| 227 | GTYE4_COMMON_X0Y3 | X3Y3 | X0Y12–X0Y15 | QSFP28 (schematic) |
 | CMAC | CMACE4_X0Y0 | **X3Y3** | | unused |
 
 PCIe pins and channels agree: `pcie.xdc` puts RX lanes 0–3 on F2, H2, K2, M2 (channels X0Y11..X0Y8) and lanes 4–7
@@ -35,9 +35,8 @@ on P2, T2, V2, Y2 (X0Y7..X0Y4).
 **A 100G link needs the QSFP on quad 227.** PG203 requires the CAUI-4 lanes to come from one quad in the CMAC's
 clock region or up to two regions above or below [datasheet: PG203, CMAC/GT selection rules]. Quad 227 shares X3Y3
 with the CMAC; quad 224 (X3Y0) is three regions away.
-[assumption: the single-QSFP board wires the QSFP to quad 227, by analogy with the dual-QSFP board, whose IBERT
-example uses channels X0Y8–X0Y15 (quads 226 and 227). Not verified: needs the board schematic or vendor XDC, or an
-IBERT run on quads 224 and 227 with a loopback module.]
+The seller's schematic, as read in the Chester-Gillon gist, puts the QSFP on quad 227 [datasheet: gist]. Still to
+verify on our unit with an IBERT run and a loopback module.
 
 ## Host-side facts and incidents
 
@@ -66,3 +65,37 @@ IBERT run on quads 224 and 227 with a loopback module.]
 - PCIe hot plug works on the FPGA slot. The JTAG reload recipe (rmmod xdma, program, `echo 1 > /sys/bus/pci/rescan`,
   insmod xdma) has worked every time, including after a host reset
   [measured: `~/fwe-run/reload_and_test.sh` runs, 2026-12-10].
+
+## Other board facts from the listing and the gist
+
+- Listing (eBay, seller "ifarming"): 10-layer PCB; 12 V/2 A by PCIe edge, FMC or barrel jack; two 100 MHz
+  oscillators (one GT, one system); 1 power LED plus 6 user LEDs; 1 reset button plus 1 user button; 10/100/1000
+  Ethernet (PHY part not named); 14-pin 2.0 mm JTAG; no UART. Pin numbers for LEDs, buttons and PHY are only in the
+  seller's schematic, which the gist author received as `XCKU5P-FFVB676.rar` on request [datasheet: listing text; gist].
+- Speed grade: the listing says `XCKU5P-1FFVB676`, which is the schematic's title, not a reading. AMD's Device Lookup
+  form decodes a device DNA into package, revision and speed grade; the gist author's identical board came back 2I.
+  Ours is unverified; we build for -2 and DDR4-2666 calibrates and passes a 2 GiB random write/read, which a -1
+  (capped at 2400 by DS922) should not [assumption until the DNA lookup is done].
+- DDR4 marking LY-062E-IT-E (FBGA code D9WFM) was read by the gist author on their board; ours has not been read.
+  LY-062E and the MIG's TB-062E are both DDR4-3200 bins [datasheet: gist; Micron part catalogue].
+- Flash JEDEC id `20 BB 18` = MT25QU128 [datasheet: gist].
+
+## Host-side facts after the slot move (2026-12-25 onward)
+
+- Topology: FPGA under CPU root port 2 (PEG10); the NVMe under CPU root port 1. Firmware still reports the FPGA
+  slot as not hot-plug capable; the reload below works anyway [measured: `lspci`, 2026-12-27].
+- Hot reload: write `on` to the root port's `power/control` **before** removing the device, or runtime PM drops the
+  port to D3cold, cuts PERST# and the card reboots from flash. Then program, `echo 1 > /sys/bus/pci/rescan`, insmod
+  xdma. After a cold boot from a 1-BAR image the root port's prefetchable window is sized 1 MiB; widen its window
+  registers 0x24/0x28/0x2C before a design with a BAR4 (256 MiB or 2 MiB) can be assigned without a reboot
+  [measured: 2026-12-27].
+- BIOS: P2P support on and ACS off on both CPU root ports (2026-12-27). Peer **writes** pass in both directions
+  (NVMe to FPGA BAR, FPGA to NVMe BAR); peer **reads** by the FPGA return Unsupported Request. Design rule for any
+  P2P scheme: writes only (queues and PRP lists in host RAM, completion queue and data in the FPGA). The platform
+  data sheets agree: chipset ports carry no peer traffic; CPU ports forward writes, not reads [measured: three
+  hardware tests with zero AER errors, 2026-12-27; datasheet: Intel 600-series PCH and 12th-gen Core Vol 2].
+- XDMA at Gen3 x8: H2C alone 5.77 GB/s (M5 image, 2026-12-27). C2H and the per-call fixed cost have not been
+  re-measured since the move [measured: P2P bench table, 2026-12-27].
+- BAR0 shell map: QSPI 0x0000, SYSMON 0x1000, GPIO0 (USR_ACCESS) 0x2000, DNA 0x3000, GPIO1 (DDR4 reset and status;
+  tri 0x1E, data bit 0 = reset, never write it from the host) 0x4000 (4 KiB), 0x5000 free (the branch P2P probe CSR
+  uses it), engine 0x6000 to 0x7FFF [measured: `build_fwe.tcl` validate output, 2026-12-09].
