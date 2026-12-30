@@ -17,6 +17,10 @@ a number.
 | PG247 | SmartConnect Product Guide | not re-read; facts here come from the generated SmartConnect RTL of our own build | https://docs.amd.com/r/en-US/pg247-smartconnect |
 | UG578 | UltraScale Architecture GTY Transceivers User Guide | not read yet (needed for a CMAC link) | https://docs.amd.com/r/en-US/ug578-ultrascale-gty-transceivers |
 | MT40A512M16 | Micron 8Gb DDR4 SDRAM x16 data sheet (part MT40A512M16TB-062E on the board) | not read; timing values here come from the MIG configuration | https://www.micron.com/products/memory/dram-components/ddr4-sdram |
+| GIST | Chester-Gillon, notes on the XCKU5P single-QSFP board (board features, DDR4 part, QSFP quad, FMC pin C39 hazard, flash id, DNA lookup), from the seller's schematic | read 2026-12-09 | https://gist.github.com/Chester-Gillon/b1f959e725e46800c3e7bbdc5bd6cbfa |
+| LISTING | The seller's eBay listing text for the board (feature list only) | read 2026-12-06 | the seller's listing; a copy is in the private box notes |
+| INTEL-PCH600 | Intel 600 Series Chipset Family PCH datasheet, peer-to-peer support table | read 2026-12-26 | Intel document 648364 |
+| INTEL-CORE12-VOL2 | 12th Gen Intel Core Processors datasheet Vol 2, §2.15 peer-to-peer | read 2026-12-26 | Intel document 655259-003 |
 
 Sources inside our own builds (these are the ground truth for this board and bitstream):
 
