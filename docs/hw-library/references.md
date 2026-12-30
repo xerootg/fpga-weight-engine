@@ -13,7 +13,7 @@ a number.
 | DS890 | UltraScale Architecture and Product Data Sheet: Overview | v4.10, 2026-05-21 | https://docs.amd.com/v/u/en-US/ds890-ultrascale-overview |
 | DS922 | Kintex UltraScale+ FPGAs Data Sheet: DC and AC Switching Characteristics | HTML edition current on 2026-12-10 | https://docs.amd.com/r/en-US/ds922-kintex-ultrascale-plus |
 | PG203 | UltraScale+ Devices Integrated 100G Ethernet Subsystem Product Guide (CMAC) | HTML edition current on 2026-12-10 (the v2.3 PDF predates the KU5P and does not list it) | https://docs.amd.com/r/en-US/pg203-cmac-usplus |
-| PG150 | UltraScale Architecture-Based FPGAs Memory IP Product Guide (DDR4 MIG) | not re-read; facts here come from the generated MIG RTL of our own build | https://docs.amd.com/r/en-US/pg150-ultrascale-memory-ip |
+| PG150 | UltraScale Architecture-Based FPGAs Memory IP Product Guide (DDR4 MIG) | not read; facts here come from the generated MIG RTL of our own build | https://docs.amd.com/r/en-US/pg150-ultrascale-memory-ip |
 | PG247 | SmartConnect Product Guide | not re-read; facts here come from the generated SmartConnect RTL of our own build | https://docs.amd.com/r/en-US/pg247-smartconnect |
 | UG578 | UltraScale Architecture GTY Transceivers User Guide | not read yet (needed for a CMAC link) | https://docs.amd.com/r/en-US/ug578-ultrascale-gty-transceivers |
 | MT40A512M16 | Micron 8Gb DDR4 SDRAM x16 data sheet (part MT40A512M16TB-062E on the board) | not read; timing values here come from the MIG configuration | https://www.micron.com/products/memory/dram-components/ddr4-sdram |

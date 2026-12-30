@@ -77,7 +77,7 @@ verify on our unit with an IBERT run and a loopback module.
   Ours is unverified; we build for -2 and DDR4-2666 calibrates and passes a 2 GiB random write/read, which a -1
   (capped at 2400 by DS922) should not [assumption until the DNA lookup is done].
 - DDR4 marking LY-062E-IT-E (FBGA code D9WFM) was read by the gist author on their board; ours has not been read.
-  LY-062E and the MIG's TB-062E are both DDR4-3200 bins [datasheet: GIST; MT40A512M16 part catalogue].
+  LY-062E and the MIG's TB-062E are both DDR4-3200 bins [datasheet: GIST, which cites Micron's part catalogue; our MT40A512M16 row says the sheet itself is unread].
 - Flash JEDEC id `20 BB 18` = MT25QU128 [datasheet: GIST].
 
 ## Host-side facts after the slot move (2026-12-25 onward)
@@ -94,7 +94,7 @@ verify on our unit with an IBERT run and a loopback module.
   P2P scheme: writes only (queues and PRP lists in host RAM, completion queue and data in the FPGA). The platform
   data sheets agree: chipset ports carry no peer traffic; CPU ports forward writes, not reads [measured: three
   hardware tests with zero AER errors, 2026-12-27; datasheet: INTEL-PCH600; INTEL-CORE12-VOL2].
-- XDMA at Gen3 x8: H2C alone 5.77 GB/s (M5 image, 2026-12-27). C2H and the per-call fixed cost have not been
+- XDMA at Gen3 x8: H2C alone 5.10 GB/s at 128 KiB and 5.77 GB/s at 2 MiB transfers (M5 image, 2026-12-27). C2H and the per-call fixed cost have not been
   re-measured since the move [measured: P2P bench table, 2026-12-27].
 - BAR0 shell map: QSPI 0x0000, SYSMON 0x1000, GPIO0 (USR_ACCESS) 0x2000, DNA 0x3000, GPIO1 (DDR4 reset and status;
   tri 0x1E, data bit 0 = reset, never write it from the host) 0x4000 (4 KiB), 0x5000 free (the branch P2P probe CSR
