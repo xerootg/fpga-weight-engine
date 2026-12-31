@@ -297,16 +297,31 @@ def spine_fmt_of(m: Model, dense_fmt: str) -> str:
     return m.spine_fmt or dense_fmt
 
 
+def expert_bytes(m: Model, fmt: str) -> float:
+    """One routed expert: gate and up rows have length expert_in, the down rows length expert_inter;
+    the CPTC row scale makes bpw depend on the row length, so each matrix carries its own bpw."""
+    if m.experts == 0:
+        return 0.0
+    din = m.expert_in or m.hidden
+    return (2 * din * m.expert_inter * bpw(fmt, din) + din * m.expert_inter * bpw(fmt, m.expert_inter)) / 8
+
+
+def dense_ffn_bytes(m: Model, fmt: str) -> float:
+    if m.dense_layers == 0:
+        return 0.0
+    return m.dense_layers * (2 * m.hidden * m.dense_inter * bpw(fmt, m.hidden)
+                             + m.hidden * m.dense_inter * bpw(fmt, m.dense_inter)) / 8
+
+
 def footprint_bytes(m: Model, expert_fmt: str, dense_fmt: str = DENSE_FORMAT) -> float:
     """Weight bytes = FFN params (routed experts and dense FFN layers) x expert bpw/8
     + spine (attention, shared experts, routers, embeddings, head) x dense bpw/8."""
-    ffn = m.routed_params() + m.dense_ffn_params()
-    return (ffn * bpw(expert_fmt, m.hidden) / 8
-            + (m.dense_params() - m.dense_ffn_params()) * bpw(spine_fmt_of(m, dense_fmt), m.hidden) / 8)
+    ffn = m.moe_layers * m.experts * expert_bytes(m, expert_fmt) + dense_ffn_bytes(m, expert_fmt)
+    return ffn + (m.dense_params() - m.dense_ffn_params()) * bpw(spine_fmt_of(m, dense_fmt), m.hidden) / 8
 
 
 def active_bytes_per_token(m: Model, expert_fmt: str, dense_fmt: str = DENSE_FORMAT) -> float:
-    ffn = (m.moe_layers * m.active * m.expert_params() + m.dense_ffn_params()) * bpw(expert_fmt, m.hidden) / 8
+    ffn = m.moe_layers * m.active * expert_bytes(m, expert_fmt) + dense_ffn_bytes(m, expert_fmt)
     spine = (m.dense_params() - m.dense_ffn_params() - m.vocab * m.hidden) * bpw(spine_fmt_of(m, dense_fmt), m.hidden) / 8
     return ffn + spine
 
@@ -319,8 +334,8 @@ def kv_tokens_fit(m: Model, expert_fmt: str, pool_bytes: float = POOL_GIB * GiB)
 def expected_max_load(balls: int, bins: int) -> float:
     """Expected maximum bin occupancy when `balls` routed experts land on `bins` dies uniformly.
 
-    Exact: E[max] = sum_{k>=1} P(max >= k); P(max <= k) by inclusion-exclusion over the bins is
-    heavy, so this enumerates compositions, which is cheap for balls <= 10 and bins <= 16.
+    Exact: a dynamic programme over the bins tracks (balls placed, max so far) with the multinomial
+    count of each placement; cheap for balls <= 10 and bins <= 16.
     """
     if bins <= 1:
         return float(balls)
@@ -498,8 +513,8 @@ def pool_bytes_per_token(m: Model, cl: Cluster, expert_fmt: str, placement: str,
     per-die: whole experts live on single dies; the busiest die streams E[max load] experts per layer.
     Dense FFN layers (if any) are always sliced and carry the expert format (they are FFN weights).
     """
-    exp_bytes = m.expert_params() * bpw(expert_fmt, m.hidden) / 8
-    dense_ffn = m.dense_ffn_params() * bpw(expert_fmt, m.hidden) / 8 / cl.dies
+    exp_bytes = expert_bytes(m, expert_fmt)
+    dense_ffn = dense_ffn_bytes(m, expert_fmt) / cl.dies
     if placement == "sliced":
         return m.moe_layers * m.active * exp_bytes / cl.dies + dense_ffn
     worst = expected_max_load(m.active, cl.dies) if m.active else 0.0
@@ -533,7 +548,8 @@ def decode_ms(m: Model, cl: Cluster, expert_fmt: str, host: str | None, ctx_toke
         gbs, _, cap_gb, _ = HOSTS[host]
         spine_s = (sp + kv_bytes) / (gbs * GB)
         link_s = m.layers * (HOST_LINK_RTT_S + 2 * m.hidden * 2 / (LINK_GBS * GB))
-        fits = (sp + kv_bytes) <= cap_gb * GB
+        ffn_bytes = footprint_bytes(m, expert_fmt, dense_fmt) - sp - m.vocab * m.hidden * bpw(spine_fmt_of(m, dense_fmt), m.hidden) / 8
+        fits = (sp + kv_bytes) <= cap_gb * GB and ffn_bytes <= cl.pool_gib() * GiB
     else:
         spine_s = (sp + kv_bytes) / (cl.cluster_sustained() * GB)
         link_s = 0.0
@@ -552,7 +568,7 @@ def overflow_decode_ms(m: Model, cl: Cluster, expert_fmt: str, host: str, ctx: i
     if fp <= pool:
         return {**d, "overflow_gib": 0.0, "nvme_ms": 0.0}
     frac = (fp - pool) / fp
-    routed_bytes = m.moe_layers * m.active * m.expert_params() * bpw(expert_fmt, m.hidden) / 8
+    routed_bytes = m.moe_layers * m.active * expert_bytes(m, expert_fmt)
     nvme_ms = frac * routed_bytes / (cl.nvme_gbs() * GB) * 1e3
     total = d["total_ms"] + nvme_ms
     return {**d, "overflow_gib": (fp - pool) / GiB, "nvme_ms": nvme_ms, "total_ms": total, "tok_s": 1e3 / total}
@@ -590,7 +606,7 @@ def expected_distinct(draws: int, population: int) -> float:
     return population * (1 - (1 - 1 / population) ** draws)
 
 
-def prefill_tok_s(m: Model, cl: Cluster, tier: Tier, host: str = "RTX 3090/4090 24 GB", chunk: int = 512,
+def prefill_tok_s(m: Model, cl: Cluster, tier: Tier, host: str | None = "RTX 3090/4090 24 GB", chunk: int = 512,
                   ctx: int = 8192) -> dict:
     """Prefill of a `chunk`-token batch processed K columns at a time (K = tier cap or the whole chunk).
 
@@ -599,15 +615,15 @@ def prefill_tok_s(m: Model, cl: Cluster, tier: Tier, host: str = "RTX 3090/4090 
       compute = K x active MACs per layer / (dies x MAC/s of the tier)
       layer   = max(stream, compute) + fabric sync
     host:     2 x spine params x chunk FLOP + attention scores 4 x chunk x ctx x hidden x attn layers,
-              at the host's TFLOP/s
+              at the host's TFLOP/s, or at the pool's tier MAC rate when host is None (attention on the pool)
     tok/s = chunk / (passes x sum of layers + host)
     """
     k = chunk if tier.k_cap is None else min(tier.k_cap, chunk)
     passes = math.ceil(chunk / k)
-    exp_bytes = m.expert_params() * bpw(tier.expert_fmt, m.hidden) / 8
+    exp_bytes = expert_bytes(m, tier.expert_fmt)
     distinct = expected_distinct(k * m.active, m.experts) if m.experts else 0.0
     per_die = cl.per_die_sustained() * GB
-    dense_ffn = m.dense_ffn_params() * bpw(tier.expert_fmt, m.hidden) / 8 / cl.dies
+    dense_ffn = dense_ffn_bytes(m, tier.expert_fmt) / cl.dies
     stream_s = (m.moe_layers * distinct * exp_bytes / cl.dies + dense_ffn) / per_die
     macs = k * (m.moe_layers * m.active * m.expert_params() + m.dense_ffn_params())
     compute_s = macs / (cl.dies * tier.mac_per_s_fn(cl.mts))
@@ -616,7 +632,8 @@ def prefill_tok_s(m: Model, cl: Cluster, tier: Tier, host: str = "RTX 3090/4090 
     n_attn = m.full_attn_layers if m.full_attn_layers is not None else m.layers
     host_flop = 2 * (m.dense_params() - m.dense_ffn_params() - m.vocab * m.hidden) * chunk \
         + 4 * chunk * (ctx + chunk / 2) * m.hidden * n_attn
-    host_s = host_flop / (HOSTS[host][1] * 1e12)
+    pool_flops = 2 * cl.dies * tier.mac_per_s_fn(cl.mts)
+    host_s = host_flop / (HOSTS[host][1] * 1e12 if host else pool_flops)
     total = passes * pass_s + host_s
     return {"k": k, "passes": passes, "stream_s": stream_s * passes, "compute_s": compute_s * passes,
             "host_s": host_s, "tok_s": chunk / total, "bound": "stream" if stream_s >= compute_s else "compute"}
@@ -729,7 +746,7 @@ def t_footprint() -> str:
             fit = "" if fb <= POOL_GIB else " (no fit)"
             r.append(f0(fb) + fit)
         rows.append(r)
-    return table(["Model (spine at Q8_0; FFN at the column format)"] + [f"{f} FFN GiB" for f in fmts], rows)
+    return table(["Model (footprint GiB: spine at Q8_0, or Q6_K where the model says so; FFN at the column format)"] + [f"FFN {f}" for f in fmts], rows)
 
 
 def t_kv() -> str:
@@ -888,7 +905,7 @@ def _decode_rows(attention_on: str, host: str, ctx: int) -> list[list[str]]:
                 d = decode_ms(m, cl, tier.expert_fmt, host, ctx, attention_on)
                 fit = "" if d["fits"] else (" (spine + KV exceed host memory)" if attention_on == "host" else " (weights + KV exceed the pool)")
                 mt_s = f1(mtp_tok_s(d["total_ms"], m, MTP_ACCEPT_MEAS["GLM-5.3-Flash exact MTP alone, temp 0"])) if tier.mtp else "-"
-                p = prefill_tok_s(m, cl, tier, host, ctx=ctx)
+                p = prefill_tok_s(m, cl, tier, host if attention_on == "host" else None, ctx=ctx)
                 rows.append([f"{cl.dies}x", m.name, tier.name.split(":")[0], tier.expert_fmt,
                              f0(footprint_bytes(m, tier.expert_fmt) / GiB),
                              f2(d["pool_ms"]), f2(d["sync_ms"]), f2(d["spine_ms"]) + fit, f2(d["link_ms"]),
@@ -987,7 +1004,7 @@ def t_calibration() -> str:
     gflops = BENCH_K4_CALL_GBS_MEAS * (2 * 256 / IQ4_XS_BYTES_PER_256) * 4
     rows = [
         ["Bench peak GB/s (2666 MT/s x 4 B)", f2(peak), f2(BENCH_UI_CLK_HZ * BENCH_BEAT_BYTES / GB), "ui_clk x 32 B"],
-        ["Stream floor beats/cycle", f"{SUSTAINED_FRAC:.4f}", "0.925", "H4 stream"],
+        ["Stream floor (fraction of peak = beats/cycle)", f"{SUSTAINED_FRAC:.4f}", f"{0.925:.3f}", "H4 stream"],
         ["Sustained GB/s", f2(sus), f2(BENCH_STREAM_GBS_MEAS), "H4 stream"],
         ["K=4 GFLOP/s at the measured 9.67 GB/s call rate", f1(gflops), f1(BENCH_K4_GFLOPS_MEAS), "m2-step1-measurements.md"],
     ]
@@ -1124,15 +1141,22 @@ class Proofs(unittest.TestCase):
         self.assertAlmostEqual(mtp_step_factor(k2, 3), 1 + 3 * 0.61)
         self.assertAlmostEqual(mtp_step_factor(MODELS[-1], 3), BENCH_K4_VS_K1_ENGINE)
 
-    def test_bench_tier1_prefill_equals_k_times_decode(self):
-        """With a K cap and a stream-bound pass, prefill tok/s is K x plain decode on the pool side."""
-        m = by_name("Kimi K2.5")
+    def test_k_capped_prefill_ratio(self):
+        """Dense: a K=4 stream-bound pass serves 4 columns for one weight read, so pool-side prefill is
+        4 x decode. MoE with 384 experts and 8 active: 4 columns touch ~30 distinct experts, so the pool-side
+        gain is only 32/30.4 = 1.05x per pass, i.e. prefill is far below 4 x decode."""
         cl = CLUSTERS[1]
         t = TIERS[0]
-        p = prefill_tok_s(m, cl, t, chunk=4)
-        d = decode_ms(m, cl, t.expert_fmt, "RTX 3090/4090 24 GB", 8192, "host")
-        pool_only = 4 / (p["stream_s"] + 0)   # tokens per second from the pool pass alone
-        self.assertGreater(pool_only, 1e3 / d["pool_ms"])   # 4 columns share expert reads
+        llama = MODELS[-1]
+        p = prefill_tok_s(llama, cl, t, chunk=4)
+        d = decode_ms(llama, cl, t.expert_fmt, "RTX 3090/4090 24 GB", 8192, "host")
+        self.assertAlmostEqual((4 / p["stream_s"]) / (1e3 / d["pool_ms"]), 4.0, places=6)
+        k2 = by_name("Kimi K2.5")
+        p = prefill_tok_s(k2, cl, t, chunk=4)
+        d = decode_ms(k2, cl, t.expert_fmt, "RTX 3090/4090 24 GB", 8192, "host")
+        ratio = (4 / p["stream_s"]) / (1e3 / d["pool_ms"])
+        self.assertGreater(ratio, 1.0)
+        self.assertLess(ratio, 1.2)   # 32 / 30.4 = 1.05 on the experts; the one dense FFN layer is shared by all 4 columns
 
     def test_render_doc_fills_every_block(self):
         src = "x\n<!-- TABLE:hosts -->\n<!-- /TABLE -->\ny\n<!-- TABLE:mtp -->\nold\n<!-- /TABLE -->\n"
