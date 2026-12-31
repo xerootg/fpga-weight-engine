@@ -12,7 +12,7 @@ are named so a reader on the box knows what to ask for, never copied here. Sourc
 
 Three passes were run against this index and `docs/hw-library/`: (1) every DS890, DS922 and PG150 number in
 ku5p-die.md and mig-ddr4.md against DS890 v4.10, DS922 v1.18, PG150 v1.4 and the Vivado 2026.1 DDR4 memory-part
-table (one mismatch: the GTY line rate is 28.21 Gb/s for our -2 part, not 32.75); (2) every UG579 v1.11, UG573
+table (one mismatch: the GTY line rate is 28.21 Gb/s for the -2 build part, not the -3 figure 32.75; our unit's grade is unverified, gap A1); (2) every UG579 v1.11, UG573
 v1.14, PG203 v3.1, PG247 v1.0, PG195 v4.2 and Micron Rev. N claim (36 match, the same one mismatch, 5 names that are
 RTL-only and not in any vendor document: `PER_RD_INTVL`, `TXN_FIFO_DEPTH`, the SmartConnect `C_*` generics, the
 "TB" package code, "prefetchable" in PG195); (3) every measured claim against a read-only sweep of the build box
@@ -55,10 +55,10 @@ overwritten by the M2 build), "the factory ran DDR4-2400", and the driver's upst
 | Clocks | 100 MHz system/DDR4 refclk on H23 (DIFF_POD12_DCI, 10 ns); PCIe refclk P7; PERST# K9. H24 and bank 66 are not named in the xdc (inferred from the pin pattern) | `third_party/fpga_sio/constraints/sys_clk.xdc`, `pcie.xdc` | good; H24/bank 66 [assumption] |
 | PCIe wiring | GTY quads 225 (lanes 4 to 7) and 226 (lanes 0 to 3); PCIE40E4_X0Y0 in clock region X3Y0 | hw-library/board.md | good |
 | PCIe as trained | **Gen3 x8 since 2026-12-25** on CPU root port 00:01.0: the GPU was removed and the card moved to its port. Every doc written before that date says Gen3 x4 behind the chipset. MaxPayload 256, MaxReadReq 512. | `lspci -vv` 2026-12-30 | fixed in hw-library/board.md and build-box.md; **still stale in the branch find-the-win doc and the Rust crate docs**; see gap A3 |
-| QSFP28 | 1 cage on **GTY quad 227** per the seller's schematic (via the gist), with a dedicated 100 MHz LVDS oscillator on that quad's refclk0 | the gist; hw-library/board.md now says quad 227 | update board.md; IBERT on our unit still owed (gap A4) |
+| QSFP28 | 1 cage on **GTY quad 227** per the seller's schematic (via the gist), with a dedicated 100 MHz LVDS oscillator on that quad's refclk0 | the gist; hw-library/board.md | IBERT on our unit still owed (gap A4) |
 | FMC HPC | Hazard: the schematic nets VDD12 to FMC pin C39, which VITA 57 defines as 3P3V (public: the Chester-Gillon board gist linked from `third_party/fpga_sio/README.md`). Never plug an FMC module in unmodified. Population: 4 GT lanes, 27 LVDS pairs, 24 HD-bank IO, 30 HP-bank IO at 1.8 V. | that gist; the listing; hw-library/board.md has the row but says "owner to fill in" | fix board.md (gap A5) |
 | LEDs, GbE PHY, user buttons, UART | Listing: 1 power LED + 6 user LEDs, 1 reset + 1 user button, gigabit PHY (part unknown), no UART. No pin numbers anywhere; the private open-toolchain blinky drives three bonded bank-66 pins that are not the board LEDs. | the seller's listing text (in a private chat log) | gap A6 |
-| Die resources, Fmax limits | DS890 and DS922 numbers (GTY corrected to 28.21 Gb/s for -2), DSP48E2 and URAM rules with UG579/UG573 page cites, the one CMAC (PG203 v3.1 pages) | hw-library/ku5p-die.md | fact-checked 2026-12-30 |
+| Die resources, Fmax limits | DS890 and DS922 numbers (GTY corrected to 28.21 Gb/s for the -2 build part; unit grade unverified, gap A1), DSP48E2 and URAM rules with UG579/UG573 page cites, the one CMAC (PG203 v3.1 pages) | hw-library/ku5p-die.md | fact-checked 2026-12-30 |
 | Board identity | DNA, SYSMON temperature, `USR_ACCESS` timestamp at BAR0 + 0x2000 | the private box notes; fpga_sio `qaudspi.xdc` | fine |
 | Schematic | none on disk. fpga_sio comments cite "XCKU5P-FFVB676.pdf", which we do not have. | — | gap A2 |
 
@@ -120,6 +120,7 @@ overwritten by the M2 build), "the factory ran DDR4-2400", and the driver's upst
 - Where the time goes and what cannot win: `docs/fpga-find-the-win-2026-12-18.md` (branch `m2/packed-dsp-core`), lessons-from-exact-moe-inference.md.
 
 ## 7. Plans not built (G)
+Also on main: `docs/ku5p-custom-board-max-ddr4.md` (2026-12-30), a design study for a custom KU5P board with the maximum DDR4, an SO-DIMM blade, an NVMe root port and 100G chaining; it is a plan, not a description of the card we have.
 
 m2.md (K-column goal), m2 fit studies and `hw/model/m2_cycle_model.py` (branch `m2/packed-dsp-core`), K = 128 prefill co-processor
 (the branch-only find-the-win doc §3.4; **no design document**), NVMe/P2P weight store (`m5-nvme-weight-store-feasibility.md`, branch),
