@@ -344,15 +344,15 @@ of 93, MLA-style 576 values per token) hold a KV cache, so a million tokens is 1
 <!-- TABLE:k3_context -->
 | Context | K3.1 KV GiB (23 DSA layers) | K3.1 tok/s, Strix Halo host | K3.1 tok/s, pool attention | dense-GQA KV GiB | dense tok/s, host | dense tok/s, pool |
 |---|---|---|---|---|---|---|
-| 8,192 | 0.1 | 4.9 | 5.3 | 1.5 | 4.2 | 4.6 |
-| 131,072 | 1.7 | 4.7 | 5.2 | 24.7 | 3.0 | 3.3 |
+| 8,192 | 0.1 | 4.9 | 5.3 | 1.5 | 4.5 | 4.9 |
+| 131,072 | 1.7 | 4.7 | 5.2 | 24.7 | 3.1 | 3.4 |
 | 1,000,000 | 13.1 | 3.9 | 4.2 | 188.5 | 1.0 (no fit) | 1.1 |
 <!-- /TABLE -->
 
 That is why this architecture suits a DDR4 pool at 1M context: the per-token KV read is 13.75 KiB x
 context, 14 GB at a million tokens, a 28% tax on the 50 GB weight stream; a dense-attention model of the
-same size would read 200 GB of KV per token at that depth, four times its weights, and would not fit a
-128 GB host past about 500k tokens.
+same size would read 200 GB of KV per token at that depth, four times its weights, and its 44 GB spine
+plus KV would outgrow a 120 GB host at about 400k tokens.
 
 ## 7. Sub-4-bit weights: the fabric's unfair advantage
 

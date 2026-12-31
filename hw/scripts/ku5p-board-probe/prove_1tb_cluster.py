@@ -833,7 +833,7 @@ def t_k3_context() -> str:
     dense_like = Model("same model with dense GQA attention in all 93 layers (contrast)", layers=93, hidden=7168,
                        vocab=163840, moe_layers=92, experts=896, active=16, shared=2, expert_inter=3072, expert_in=3584,
                        dense_layers=1, dense_inter=18432, attn="GQA", q_heads=96, kv_heads=8, head_dim=128,
-                       attn_extra_per_layer=300_000_000, spine_fmt="Q6_K")
+                       attn_extra_per_layer=250_000_000, spine_fmt="Q6_K")
     cl = CLUSTERS[1]
     rows = []
     for ctx in (8192, 131072, 1_000_000):
