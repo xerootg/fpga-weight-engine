@@ -14,6 +14,7 @@ foreach r [get_runs -quiet XCKU5P_SINGLE_QSFP_dma_ddr4_fwe_qsfp_0_0_synth_1] {
 }
 reset_run synth_1
 reset_run impl_1
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
 
 launch_runs impl_1 -to_step write_bitstream -jobs 2
 wait_on_run impl_1
@@ -67,7 +68,8 @@ write_debug_probes -force reports/m7_qsfp_100g.ltx
 set wns [get_property SLACK [get_timing_paths -delay_type max]]
 set whs [get_property SLACK [get_timing_paths -delay_type min]]
 set uram_cells [llength [get_cells -hierarchical -filter {PRIMITIVE_TYPE =~ BLOCKRAM.URAM.*}]]
-puts "BUILDNOTE WNS=$wns WHS=$whs URAM_CELLS=$uram_cells"
+set lutram_cells [llength [get_cells -hierarchical -filter {REF_NAME == RAM32M16}]]
+puts "BUILDNOTE WNS=$wns WHS=$whs URAM_CELLS=$uram_cells RAM32M16_CELLS=$lutram_cells"
 
 set impl_dir [get_property DIRECTORY [get_runs impl_1]]
 set bits [glob -nocomplain $impl_dir/*.bit]

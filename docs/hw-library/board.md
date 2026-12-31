@@ -14,7 +14,7 @@ Source tags as in [README.md](README.md). Pin facts come from the
 | PCIe hard block | PCIE40E4_X0Y0, clock region X3Y0 | [measured: Vivado site query `~/lab/sitequery/q.log`, 2026-12-10] |
 | QSFP28 cage | 1; **GTY Quad 227** (`GTYE4_CHANNEL_X0Y12..X0Y15` in clock region `X3Y3`), **`156.250000 MHz` refclk on `MGTREFCLK0_227` (`K7`/`K6`, measured `156.249712 MHz`)**; 3.3V management pins on HD Banks 86/87: `SCL=A9`, `SDA=H9`, `MOD_SEL_L=J9`, `RESET_L=A10`, `LP_MODE=E11`, `INTERRUPT_L=C9`, `MOD_PRSN_L=C14` (`hw/shell/xcku5p_single_qsfp.xdc`) | [measured: volatile-JTAG refclk counter + open-drain SFF-8636 I2C/GPIO probes, 2026-12-30] |
 | JTAG | Digilent FT232H cable to `hw_server` (`localhost:3121`) | [measured: hardware manager session] |
-| Configuration | `MT25QU128` 1.8V QSPI x4 boot flash (plus volatile JTAG override) | [measured: `XCKU5P_SINGLE_QSFP/constraints/qaudspi.xdc`] |
+| Configuration | `MT25QU128` 1.8V QSPI x4 boot flash (`51 MHz SPIx4`, programmable via `BAR0 + 0x0000` `host/qspi/fwe_qspi_flash.c`), zero-reboot `ICAPE3` `IPROG` hot-reload (`BAR0 + 0x5040..0x5050`, `host/scripts/qsfp/fwe-hot-reload`), plus volatile JTAG override | [measured: `XCKU5P_SINGLE_QSFP/constraints/qaudspi.xdc`, `fwe_qspi_flash`, `fwe_icap_reload`] |
 | FMC 12 V warning | Board schematic connects `VDD12` (12 V) to FMC pin `C39` (which VITA 57.1 defines as `3P3V`); plugging an FMC mezzanine that ties `C39` to its 3.3 V rail shorts 12 V to 3.3 V | [source: Chester Gillon `Notes_about_XCKU5P_Board.md` section 3] |
 
 ## GTY quads and clock regions
@@ -78,6 +78,17 @@ Unlike `XCKU5P_DUAL_QSFP` (which places Port A control pins in Bank 84), `XCKU5P
   The kernel's last messages are saved to EFI variables (`efi_pstore`) and archived at the next boot by
   `systemd-pstore` into `/var/lib/systemd/pstore/<id>/<n>/dmesg.txt` (root only). Read those first after any
   unexpected reset [measured: seattle-4, 2026-12-10].
-- PCIe hot plug works on the FPGA slot. The JTAG reload recipe (rmmod xdma, program, `echo 1 > /sys/bus/pci/rescan`,
-  insmod xdma) has worked every time, including after a host reset
-  [measured: `~/fwe-run/reload_and_test.sh` runs, 2026-12-10].
+- PCIe hot plug works on the FPGA slot. Two zero-reboot reload paths exist:
+  1. **QSPI flash + `ICAPE3` `IPROG` hot-reload (~1.3 s reload / ~2.0 s end-to-end, no JTAG cable required on the PCIe card):**
+     program and 100% SHA-256 readback-verify `MT25QU128` via `host/qspi/fwe_qspi_flash.c` (`BAR0 + 0x0000`), then run
+     `host/scripts/qsfp/fwe-hot-reload` (`host/qspi/fwe_icap_reload.c`). `fwe_icap_reload` verifies the Xilinx sync
+     word (`AA 99 55 66`) in flash at `WBSTAR` and soft-resets `axi_quad_spi_0` (`SRR = 0x0A`) so `STARTUPE3` releases
+     the SPI pins cleanly, pins the parent PCIe root port's runtime PM (`power/control = "on"`) so Linux `pcieport`
+     does not autosuspend the empty root port (~100 ms `D3hot`/`D3cold`) while the endpoint is detached, masks transient
+     `DLP`/`SDES`/`RxErr`/`ReplayTimeout` AER bits on the parent root port, arms the `78.125 MHz` `freerun_clk`
+     countdown (`BAR0 + 0x5040..0x5048`, magic `"IPRG"` + `"GO"`), unmaps `BAR0` and removes the PCIe device via sysfs
+     in `< 1 ms`, rescans PCIe after `51 MHz SPIx4` reload + MIG calibration, restores root-port AER masks and
+     `power/control`, reloads `xdma`, and verifies `Gen3 x8` + `MIG_STATUS = 0xA501` + `BOOTSTS.INTERNAL_PROG_0 = 1`
+     (`BAR0 + 0x5050`).
+  2. **Volatile JTAG reload:** when JTAG is attached directly to the card, `rmmod xdma`, batch `program_hw_devices`,
+     `echo 1 > /sys/bus/pci/rescan`, and `load-xdma.sh` reloads volatile SRAM without touching QSPI flash.

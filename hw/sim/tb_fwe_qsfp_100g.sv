@@ -204,6 +204,21 @@ module tb_fwe_qsfp_100g;
     logic [31:0] v, lmap, errs, bstat, cyc, pongs, gpin;
     int wait_iters;
 
+    logic        c1_iprog_seen      = 1'b0;
+    logic [31:0] c1_wbstar_at_iprog = 32'hDEAD_BEEF;
+
+    initial begin
+        #100ns;
+        u_card1.g_icap.u_icape3.SIM_CONFIGE3_INST.bootsts_reg[0] = 32'h1234_A505;
+    end
+
+    always @(negedge u_card1.g_icap.u_icape3.SIM_CONFIGE3_INST.iprog_b_0) begin
+        c1_iprog_seen      <= 1'b1;
+        c1_wbstar_at_iprog <= u_card1.g_icap.u_icape3.SIM_CONFIGE3_INST.wbstar_reg[0];
+        $display("ICAPE3_SIM_IPROG_FIRED at %0t: wbstar_reg=0x%08x", $time,
+                 u_card1.g_icap.u_icape3.SIM_CONFIGE3_INST.wbstar_reg[0]);
+    end
+
     initial begin
         repeat (20) @(posedge ui_clk);
         aresetn = 1'b1;
@@ -271,6 +286,57 @@ module tb_fwe_qsfp_100g;
             c2_read(12'h0C0 + w*4, v);
             assert (v == 32'hCAFE_0000 + w) else $fatal(1, "C2 USER word %0d mismatch: 0x%08x", w, v);
         end
+
+        // Verify ICAPE3 startup BOOTSTS readback + magic-unlocked IPROG hot-reload FSM
+        wait_iters = 0;
+        do begin
+            repeat (50) @(posedge ui_clk);
+            c1_read(12'h04C, v);
+            wait_iters++;
+        end while ((v[3] == 1'b0) && wait_iters < 200);
+        $display("C1_ICAP_STATUS = 0x%08x after %0d polls", v, wait_iters);
+        assert (v[0] == 1'b1 && v[3] == 1'b1) else $fatal(1, "ICAPE3 avail/bootsts_valid not set: 0x%08x", v);
+        assert (v[31:16] == 16'hA505) else $fatal(1, "ICAPE3 BOOTSTS[15:0] mismatch: got 0x%04x expected 0xA505", v[31:16]);
+        c1_read(12'h050, v);
+        assert (v == 32'h1234_A505) else $fatal(1, "ICAPE3 full BOOTSTS mismatch: got 0x%08x expected 0x1234A505", v);
+
+        // 1) Guard check: writing GO without "IPRG" unlock must NOT arm or fire IPROG
+        c1_write(12'h040, 32'h0040_0000);
+        c1_write(12'h044, 32'hBAD0_0000);
+        c1_write(12'h048, 32'h474F_8008);
+        repeat (200) @(posedge ui_clk);
+        c1_read(12'h04C, v);
+        assert (v[5] == 1'b0 && v[6] == 1'b0 && !c1_iprog_seen) else $fatal(1, "Guard failed: status=0x%08x iprog=%0b", v, c1_iprog_seen);
+
+        // 2) Cancel check: arm a 512-cycle countdown, verify armed=1 & unlock consumed, then cancel with 0x0
+        c1_write(12'h044, 32'h4950_5247); // "IPRG"
+        c1_read(12'h04C, v);
+        assert (v[4] == 1'b1) else $fatal(1, "Unlock bit did not set: 0x%08x", v);
+        c1_write(12'h048, 32'h474F_8200); // "GO" + 512 freerun_clk cycles
+        repeat (60) @(posedge ui_clk);
+        c1_read(12'h04C, v);
+        assert (v[4] == 1'b0 && v[5] == 1'b1 && !c1_iprog_seen) else $fatal(1, "Expected armed=1 unlocked=0: 0x%08x", v);
+        c1_write(12'h048, 32'h0000_0000); // Cancel
+        repeat (100) @(posedge ui_clk);
+        c1_read(12'h04C, v);
+        assert (v[5] == 1'b0 && !c1_iprog_seen) else $fatal(1, "Cancel failed: status=0x%08x iprog=%0b", v, c1_iprog_seen);
+
+        // 3) Real IPROG fire check: unlock + WBSTAR=0x00400000 + 16-cycle countdown -> must assert SIM_CONFIGE3 iprog_b_0 low!
+        // Note: once SIM_CONFIGE3 decodes CMD=IPROG (0x0F), it asserts iprog_b_0=0 and global glbl.GSR=1 (simulating FPGA wipe).
+        c1_write(12'h040, 32'h0040_0000);
+        c1_write(12'h044, 32'h4950_5247);
+        c1_write(12'h048, 32'h474F_8010);
+
+        wait_iters = 0;
+        while (!c1_iprog_seen && wait_iters < 400) begin
+            repeat (10) @(posedge ui_clk);
+            wait_iters++;
+        end
+
+        $display("POST_IPROG_CHECK: polls=%0d iprog_seen=%0b wbstar_at_iprog=0x%08x",
+                 wait_iters, c1_iprog_seen, c1_wbstar_at_iprog);
+        assert (c1_iprog_seen) else $fatal(1, "ICAPE3 IPROG did not fire!");
+        assert (c1_wbstar_at_iprog == 32'h0040_0000) else $fatal(1, "WBSTAR mismatch at IPROG: 0x%08x", c1_wbstar_at_iprog);
 
         $display("QSFP_100G_BENCH_ALL_PASS");
         $finish;

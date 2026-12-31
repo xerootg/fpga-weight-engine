@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Zero-reboot UltraScale+ QSPI -> ICAPE3 IPROG hot-reload wrapper.
+#
+# Performs a complete live FPGA reload from Micron MT25QU128 without rebooting or power-cycling
+# the host:
+#   1. Refuses if any process currently holds /dev/xdma* open (run inside `fwe-box run`).
+#   2. Optionally verifies flash prefix against an .mcs/.bin file before reloading (`--image`).
+#   3. Unloads `xdma`, runs `fwe_icap_reload trigger` (flash sync-word pre-flight, root-port AER
+#      masking, 350 ms hardware ICAPE3 countdown, BAR0 unmap + PCIe sysfs remove, 51 MHz SPIx4
+#      reload, PCIe rescan, Gen3 x8 + MIG_STATUS=0xA501 + BOOTSTS.INTERNAL_PROG_0=1 verification).
+#   4. Reloads `xdma` (`fwe-fpga-up` service or `host/scripts/xdma/load-xdma.sh`) and confirms
+#      `/dev/xdma0_{user,h2c_0,c2h_0}` are ready.
+#
+# Usage:
+#   fwe-hot-reload [--bdf 0000:BB:DD.F] [--wbstar 0x00000000] [--delay-ms 350] [--image file.mcs]
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(cd "$here/../../.." && pwd)
+icap_src="$repo_root/host/qspi/fwe_icap_reload.c"
+flash_src="$repo_root/host/qspi/fwe_qspi_flash.c"
+load_xdma_default="$repo_root/host/scripts/xdma/load-xdma.sh"
+
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/fwe-qspi"
+mkdir -p "$cache_dir"
+icap_bin="$cache_dir/fwe_icap_reload"
+flash_bin="$cache_dir/fwe_qspi_flash"
+
+bdf=""
+wbstar="0x00000000"
+delay_ms="350"
+image_path=""
+
+die() { echo "fwe-hot-reload: $*" >&2; exit 1; }
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bdf)      bdf="$2"; shift 2 ;;
+    --wbstar)   wbstar="$2"; shift 2 ;;
+    --delay-ms) delay_ms="$2"; shift 2 ;;
+    --image)    image_path="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+# 1. Build C helpers on demand when missing or older than source.
+if [ ! -x "$icap_bin" ] || [ "$icap_src" -nt "$icap_bin" ]; then
+  cc -O2 -Wall -Wextra -Werror "$icap_src" -o "$icap_bin"
+fi
+if [ -n "$image_path" ] && { [ ! -x "$flash_bin" ] || [ "$flash_src" -nt "$flash_bin" ]; }; then
+  cc -O2 -Wall -Wextra -Werror "$flash_src" -o "$flash_bin"
+fi
+
+# 2. Auto-discover single Xilinx (0x10ee) PCIe endpoint when --bdf is omitted.
+if [ -z "$bdf" ]; then
+  mapfile -t xdevs < <(
+    for d in /sys/bus/pci/devices/*; do
+      [ -f "$d/vendor" ] || continue
+      if [ "$(cat "$d/vendor" 2>/dev/null)" = "0x10ee" ]; then
+        basename "$d"
+      fi
+    done
+  )
+  [ "${#xdevs[@]}" -gt 0 ] || die "no Xilinx (0x10ee) PCIe device enumerated; specify --bdf or rescan PCIe"
+  [ "${#xdevs[@]}" -eq 1 ] || die "multiple Xilinx PCIe devices (${xdevs[*]}), pass --bdf explicitly"
+  bdf="${xdevs[0]}"
+fi
+
+[ -d "/sys/bus/pci/devices/$bdf" ] || die "PCIe device $bdf not found under /sys/bus/pci/devices"
+
+# 3. Refuse if any process has /dev/xdma* open.
+if compgen -G "/dev/xdma*" >/dev/null; then
+  openers=""
+  if command -v fuser >/dev/null 2>&1; then
+    openers=$( { as_root fuser /dev/xdma* 2>/dev/null || true; } | tr -s ' ' '\n' | grep -E '^[0-9]+$' | sort -un || true )
+  fi
+  if [ -n "$openers" ]; then
+    die "/dev/xdma* is open by PID(s): $(echo "$openers" | tr '\n' ' ')— run inside 'fwe-box run'"
+  fi
+fi
+
+# 4. Optional pre-reload 64 KiB prefix comparison against a target .mcs/.bin file.
+if [ -n "$image_path" ]; then
+  [ -f "$image_path" ] || die "image file not found: $image_path"
+  if [ -e /dev/xdma0_user ]; then
+    "$flash_bin" verify-prefix /dev/xdma0_user "$image_path"
+  else
+    as_root "$flash_bin" verify-prefix "/sys/bus/pci/devices/$bdf/resource0" "$image_path"
+  fi
+fi
+
+# 5. Unload xdma before triggering ICAPE3 IPROG.
+if [ -d /sys/module/xdma ]; then
+  echo "fwe-hot-reload: unloading xdma..."
+  as_root rmmod xdma || die "rmmod xdma failed"
+fi
+
+# 6. Execute atomic ICAPE3 hot-reload + PCIe remove/rescan + hardware BOOTSTS verification.
+as_root "$icap_bin" trigger "$bdf" --wbstar "$wbstar" --delay-ms "$delay_ms"
+
+# 7. Reload xdma with production poll_mode=1 / poll_cpus settings.
+if systemctl cat fwe-fpga-up.service >/dev/null 2>&1; then
+  echo "fwe-hot-reload: reloading xdma via fwe-fpga-up.service..."
+  as_root systemctl restart fwe-fpga-up.service
+else
+  load_xdma="${LOAD_XDMA:-$load_xdma_default}"
+  [ -x "$load_xdma" ] || die "neither fwe-fpga-up.service nor executable $load_xdma found"
+  echo "fwe-hot-reload: reloading xdma via $load_xdma..."
+  "$load_xdma"
+fi
+
+for n in /dev/xdma0_user /dev/xdma0_h2c_0 /dev/xdma0_c2h_0; do
+  [ -e "$n" ] || die "expected device node $n missing after xdma reload"
+done
+
+"$icap_bin" status /dev/xdma0_user
+echo "fwe-hot-reload: READY ($bdf reloaded in-place, zero host reboot)"

@@ -15,8 +15,9 @@
 `timescale 1ns / 1ps
 
 module fwe_qsfp_100g #(
-    parameter integer SIM_FAST_I2C  = 0,
-    parameter integer SIM_BYPASS_GT = 0
+    parameter integer SIM_FAST_I2C    = 0,
+    parameter integer SIM_BYPASS_GT   = 0,
+    parameter integer SIM_BYPASS_ICAP = 0
 ) (
     input  wire         clk,              // 333.25 MHz ddr4_0/c0_ddr4_ui_clk
     input  wire         aresetn,          // rst_ddr4_0_333M/peripheral_aresetn
@@ -149,6 +150,27 @@ module fwe_qsfp_100g #(
         logic [31:0] bench_stat;
         logic [31:0] rx_ok_cnt;
     } vio_telem_t;
+
+    typedef struct packed {
+        logic [31:0] bootsts;
+        logic [15:0] rem_hi16;
+        logic        fired;
+        logic        armed;
+        logic        bootsts_valid;
+        logic        prerror;
+        logic        prdone;
+        logic        avail;
+    } icap_stat_bundle_t;
+
+    function automatic logic [31:0] icap_swap32(input logic [31:0] w);
+        logic [31:0] r;
+        for (int by = 0; by < 4; by++) begin
+            for (int bi = 0; bi < 8; bi++) begin
+                r[by*8 + bi] = w[by*8 + (7 - bi)];
+            end
+        end
+        return r;
+    endfunction
 
     function automatic logic [121:0] scramble64(
         input logic [63:0] raw_d,
@@ -399,6 +421,320 @@ module fwe_qsfp_100g #(
         .src_in   (fr_stat_fr),
         .dest_clk (clk),
         .dest_out (fr_stat_ui)
+    );
+
+    // -------------------------------------------------------------------------
+    // 3B. ICAPE3 BOOTSTS Readback & Magic-Unlocked IPROG Hot-Reload (freerun_clk)
+    //     Runs on 78.125 MHz crystal-derived freerun_clk so countdown + IPROG
+    //     finish cleanly after Linux unmaps BAR0 and removes the PCIe function.
+    // -------------------------------------------------------------------------
+    localparam logic [31:0] ICAP_UNLOCK_MAGIC = 32'h4950_5247; // "IPRG"
+    localparam logic [15:0] ICAP_GO_MAGIC     = 16'h474F;      // "GO"
+
+    logic [31:0] reg_icap_wbstar_ui_q = 32'h0000_0000;
+    logic        icap_unlocked_ui_q   = 1'b0;
+    logic [31:0] icap_cmd_wbstar_ui_q = 32'h0000_0000;
+    logic [15:0] icap_cmd_delay_ui_q  = 16'd350;
+    logic [3:0]  icap_arm_hold_ui_q   = 4'd0;
+    logic        icap_arm_tog_ui_q    = 1'b0;
+    logic        icap_cancel_tog_ui_q = 1'b0;
+
+    wire [47:0] icap_cmd_bus_fr;
+    wire [31:0] icap_wbstar_cdc_fr = icap_cmd_bus_fr[47:16];
+    wire [15:0] icap_delay_cdc_fr  = icap_cmd_bus_fr[15:0];
+    wire        icap_arm_sync_fr;
+    wire        icap_cancel_sync_fr;
+
+    xpm_cdc_array_single #(
+        .DEST_SYNC_FF   (2),
+        .INIT_SYNC_FF   (1),
+        .SIM_ASSERT_CHK (0),
+        .SRC_INPUT_REG  (0),
+        .WIDTH          (48)
+    ) u_cdc_icap_cmd_ui2fr (
+        .src_clk  (clk),
+        .src_in   ({icap_cmd_wbstar_ui_q, icap_cmd_delay_ui_q}),
+        .dest_clk (freerun_clk),
+        .dest_out (icap_cmd_bus_fr)
+    );
+
+    xpm_cdc_single #(
+        .DEST_SYNC_FF   (3),
+        .INIT_SYNC_FF   (1),
+        .SIM_ASSERT_CHK (0),
+        .SRC_INPUT_REG  (0)
+    ) u_cdc_icap_arm_ui2fr (
+        .src_clk  (clk),
+        .src_in   (icap_arm_tog_ui_q),
+        .dest_clk (freerun_clk),
+        .dest_out (icap_arm_sync_fr)
+    );
+
+    xpm_cdc_single #(
+        .DEST_SYNC_FF   (3),
+        .INIT_SYNC_FF   (1),
+        .SIM_ASSERT_CHK (0),
+        .SRC_INPUT_REG  (0)
+    ) u_cdc_icap_cancel_ui2fr (
+        .src_clk  (clk),
+        .src_in   (icap_cancel_tog_ui_q),
+        .dest_clk (freerun_clk),
+        .dest_out (icap_cancel_sync_fr)
+    );
+
+    wire        icap_avail_raw;
+    wire        icap_prdone_raw;
+    wire        icap_prerror_raw;
+    wire [31:0] icap_o_raw;
+    logic       icap_csib_q  = 1'b1;
+    logic       icap_rdwrb_q = 1'b1;
+    logic [31:0] icap_din_q  = 32'hFFFF_FFFF;
+
+    generate
+        if (SIM_BYPASS_ICAP == 0) begin : g_icap
+            ICAPE3 #(
+                .DEVICE_ID         (32'h04A6_2093),
+                .ICAP_AUTO_SWITCH  ("DISABLE"),
+                .SIM_CFG_FILE_NAME ("NONE")
+            ) u_icape3 (
+                .AVAIL   (icap_avail_raw),
+                .O       (icap_o_raw),
+                .PRDONE  (icap_prdone_raw),
+                .PRERROR (icap_prerror_raw),
+                .CLK     (freerun_clk),
+                .CSIB    (icap_csib_q),
+                .I       (icap_din_q),
+                .RDWRB   (icap_rdwrb_q)
+            );
+        end else begin : g_no_icap
+            assign icap_avail_raw   = 1'b1;
+            assign icap_prdone_raw  = 1'b0;
+            assign icap_prerror_raw = 1'b0;
+            assign icap_o_raw       = 32'h0000_0000;
+        end
+    endgenerate
+
+    (* ASYNC_REG = "TRUE" *) logic [2:0] icap_flags_meta_fr_q = 3'b000, icap_flags_sync_fr_q = 3'b000;
+    always_ff @(posedge freerun_clk) begin
+        icap_flags_meta_fr_q <= {icap_prerror_raw, icap_prdone_raw, icap_avail_raw};
+        icap_flags_sync_fr_q <= icap_flags_meta_fr_q;
+    end
+    wire icap_avail_fr   = icap_flags_sync_fr_q[0];
+    wire icap_prdone_fr  = icap_flags_sync_fr_q[1];
+    wire icap_prerror_fr = icap_flags_sync_fr_q[2];
+
+    typedef enum logic [2:0] {
+        ICAP_WAIT_AVAIL,
+        ICAP_BOOT_RD,
+        ICAP_IDLE,
+        ICAP_COUNTDOWN,
+        ICAP_STREAM_IPROG
+    } icap_state_e;
+
+    icap_state_e icap_st_fr_q         = ICAP_WAIT_AVAIL;
+    logic [4:0]  icap_step_fr_q       = 5'd0;
+    logic        icap_arm_prev_fr_q   = 1'b0;
+    logic        icap_can_prev_fr_q   = 1'b0;
+    logic        icap_arm_pend_fr_q   = 1'b0;
+    logic [31:0] icap_wbstar_fr_q     = 32'h0000_0000;
+    logic [15:0] icap_delay_fr_q      = 16'd350;
+    logic [15:0] icap_rem_ticks_fr_q  = 16'd0;
+    logic [16:0] icap_ms_sub_fr_q     = 17'd0;
+    logic        icap_fast_cyc_fr_q   = 1'b0;
+    logic [31:0] bootsts_fr_q         = 32'h0000_0000;
+    logic        bootsts_valid_fr_q   = 1'b0;
+    logic        icap_fired_fr_q      = 1'b0;
+
+    wire icap_arm_pulse_fr    = !fr_por_rst_q && (icap_arm_sync_fr    != icap_arm_prev_fr_q);
+    wire icap_cancel_pulse_fr = !fr_por_rst_q && (icap_cancel_sync_fr != icap_can_prev_fr_q);
+    wire icap_armed_fr        = (icap_st_fr_q == ICAP_COUNTDOWN) || icap_arm_pend_fr_q;
+
+    always_ff @(posedge freerun_clk) begin
+        if (fr_por_rst_q) begin
+            icap_st_fr_q        <= ICAP_WAIT_AVAIL;
+            icap_step_fr_q      <= 5'd0;
+            icap_csib_q         <= 1'b1;
+            icap_rdwrb_q        <= 1'b1;
+            icap_din_q          <= 32'hFFFF_FFFF;
+            icap_arm_prev_fr_q  <= icap_arm_sync_fr;
+            icap_can_prev_fr_q  <= icap_cancel_sync_fr;
+            icap_arm_pend_fr_q  <= 1'b0;
+            icap_rem_ticks_fr_q <= 16'd0;
+            icap_ms_sub_fr_q    <= 17'd0;
+            icap_fast_cyc_fr_q  <= 1'b0;
+            bootsts_fr_q        <= 32'h0000_0000;
+            bootsts_valid_fr_q  <= 1'b0;
+            icap_fired_fr_q     <= 1'b0;
+        end else begin
+            icap_arm_prev_fr_q <= icap_arm_sync_fr;
+            icap_can_prev_fr_q <= icap_cancel_sync_fr;
+
+            if (icap_cancel_pulse_fr) begin
+                icap_arm_pend_fr_q <= 1'b0;
+            end else if (icap_arm_pulse_fr && icap_st_fr_q != ICAP_STREAM_IPROG) begin
+                icap_wbstar_fr_q   <= icap_wbstar_cdc_fr;
+                icap_delay_fr_q    <= icap_delay_cdc_fr;
+                icap_arm_pend_fr_q <= 1'b1;
+            end
+
+            case (icap_st_fr_q)
+                ICAP_WAIT_AVAIL: begin
+                    icap_csib_q  <= 1'b1;
+                    icap_rdwrb_q <= 1'b1;
+                    icap_din_q   <= 32'hFFFF_FFFF;
+                    if (icap_avail_fr) begin
+                        icap_step_fr_q <= 5'd0;
+                        icap_st_fr_q   <= ICAP_BOOT_RD;
+                    end
+                end
+
+                ICAP_BOOT_RD: begin
+                    icap_step_fr_q <= icap_step_fr_q + 5'd1;
+                    case (icap_step_fr_q)
+                        5'd0:  begin icap_csib_q <= 1'b1; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hFFFF_FFFF); end
+                        5'd1:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hFFFF_FFFF); end
+                        5'd2:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hFFFF_FFFF); end
+                        5'd3:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hAA99_5566); end
+                        5'd4:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2000_0000); end
+                        5'd5:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2802_C001); end // Read 1 word BOOTSTS (5'b10110)
+                        5'd6:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2000_0000); end
+                        5'd7:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2000_0000); end
+                        5'd8:  begin icap_csib_q <= 1'b1; icap_rdwrb_q <= 1'b0; icap_din_q <= 32'hFFFF_FFFF; end
+                        5'd9:  begin icap_csib_q <= 1'b1; icap_rdwrb_q <= 1'b1; icap_din_q <= 32'hFFFF_FFFF; end
+                        5'd10: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b1; end
+                        5'd11: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b1; end
+                        5'd12: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b1; end
+                        5'd13: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b1; end
+                        5'd14: begin
+                            // 4th rising clock edge after CSIB=0 during readback (UG570 Fig 61 / SIM_CONFIGE3)
+                            bootsts_fr_q <= icap_swap32(icap_o_raw);
+                            icap_csib_q  <= 1'b1;
+                            icap_rdwrb_q <= 1'b1;
+                        end
+                        5'd15: begin icap_csib_q <= 1'b1; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hFFFF_FFFF); end
+                        5'd16: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2000_0000); end
+                        5'd17: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h3000_8001); end
+                        5'd18: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h0000_000D); end // DESYNC
+                        5'd19: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2000_0000); end
+                        5'd20: begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2000_0000); end
+                        default: begin
+                            icap_csib_q        <= 1'b1;
+                            icap_rdwrb_q       <= 1'b1;
+                            icap_din_q         <= 32'hFFFF_FFFF;
+                            bootsts_valid_fr_q <= 1'b1;
+                            icap_step_fr_q     <= 5'd0;
+                            icap_st_fr_q       <= ICAP_IDLE;
+                        end
+                    endcase
+                end
+
+                ICAP_IDLE: begin
+                    icap_csib_q  <= 1'b1;
+                    icap_rdwrb_q <= 1'b1;
+                    icap_din_q   <= 32'hFFFF_FFFF;
+                    if (!icap_cancel_pulse_fr && (icap_arm_pend_fr_q || icap_arm_pulse_fr)) begin
+                        logic [15:0] d_arg;
+                        d_arg               = icap_arm_pulse_fr ? icap_delay_cdc_fr : icap_delay_fr_q;
+                        icap_wbstar_fr_q    <= icap_arm_pulse_fr ? icap_wbstar_cdc_fr : icap_wbstar_fr_q;
+                        icap_arm_pend_fr_q  <= 1'b0;
+                        icap_fast_cyc_fr_q  <= d_arg[15];
+                        icap_ms_sub_fr_q    <= d_arg[15] ? 17'd0 : 17'd78124;
+                        if (d_arg[15]) begin
+                            icap_rem_ticks_fr_q <= {1'b0, (d_arg[14:0] == 15'd0) ? 15'd16 : d_arg[14:0]};
+                        end else begin
+                            icap_rem_ticks_fr_q <= {1'b0, (d_arg[14:0] == 15'd0) ? 15'd350 : d_arg[14:0]};
+                        end
+                        icap_st_fr_q <= ICAP_COUNTDOWN;
+                    end
+                end
+
+                ICAP_COUNTDOWN: begin
+                    icap_csib_q  <= 1'b1;
+                    icap_rdwrb_q <= 1'b1;
+                    icap_din_q   <= 32'hFFFF_FFFF;
+                    if (icap_cancel_pulse_fr) begin
+                        icap_rem_ticks_fr_q <= 16'd0;
+                        icap_ms_sub_fr_q    <= 17'd0;
+                        icap_st_fr_q        <= ICAP_IDLE;
+                    end else if (icap_arm_pulse_fr) begin
+                        icap_wbstar_fr_q   <= icap_wbstar_cdc_fr;
+                        icap_arm_pend_fr_q <= 1'b0;
+                        icap_fast_cyc_fr_q <= icap_delay_cdc_fr[15];
+                        icap_ms_sub_fr_q   <= icap_delay_cdc_fr[15] ? 17'd0 : 17'd78124;
+                        if (icap_delay_cdc_fr[15]) begin
+                            icap_rem_ticks_fr_q <= {1'b0, (icap_delay_cdc_fr[14:0] == 15'd0) ? 15'd16 : icap_delay_cdc_fr[14:0]};
+                        end else begin
+                            icap_rem_ticks_fr_q <= {1'b0, (icap_delay_cdc_fr[14:0] == 15'd0) ? 15'd350 : icap_delay_cdc_fr[14:0]};
+                        end
+                    end else if (icap_rem_ticks_fr_q == 16'd0) begin
+                        icap_step_fr_q <= 5'd0;
+                        icap_st_fr_q   <= ICAP_STREAM_IPROG;
+                    end else if (icap_fast_cyc_fr_q || icap_ms_sub_fr_q == 17'd0) begin
+                        icap_rem_ticks_fr_q <= icap_rem_ticks_fr_q - 16'd1;
+                        icap_ms_sub_fr_q    <= icap_fast_cyc_fr_q ? 17'd0 : 17'd78124;
+                    end else begin
+                        icap_ms_sub_fr_q <= icap_ms_sub_fr_q - 17'd1;
+                    end
+                end
+
+                ICAP_STREAM_IPROG: begin
+                    // UG570 Table 89: IPROG Using ICAP (byte-wise bit-swapped)
+                    icap_step_fr_q <= icap_step_fr_q + 5'd1;
+                    case (icap_step_fr_q)
+                        5'd0:  begin icap_csib_q <= 1'b1; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hFFFF_FFFF); end
+                        5'd1:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hFFFF_FFFF); end
+                        5'd2:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hFFFF_FFFF); end
+                        5'd3:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'hAA99_5566); end
+                        5'd4:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2000_0000); end
+                        5'd5:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h3002_0001); end // Write 1 word WBSTAR (5'b10000)
+                        5'd6:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(icap_wbstar_fr_q); end
+                        5'd7:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h2000_0000); end
+                        5'd8:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h3000_8001); end // Write 1 word CMD (5'b00100)
+                        5'd9:  begin icap_csib_q <= 1'b0; icap_rdwrb_q <= 1'b0; icap_din_q <= icap_swap32(32'h0000_000F); end // IPROG (0x0F)
+                        5'd10, 5'd11, 5'd12, 5'd13, 5'd14, 5'd15: begin
+                            icap_csib_q  <= 1'b0;
+                            icap_rdwrb_q <= 1'b0;
+                            icap_din_q   <= icap_swap32(32'h2000_0000);
+                        end
+                        default: begin
+                            icap_csib_q     <= 1'b1;
+                            icap_rdwrb_q    <= 1'b1;
+                            icap_din_q      <= 32'hFFFF_FFFF;
+                            icap_fired_fr_q <= 1'b1;
+                            icap_step_fr_q  <= 5'd0;
+                            icap_st_fr_q    <= ICAP_IDLE;
+                        end
+                    endcase
+                end
+
+                default: icap_st_fr_q <= ICAP_IDLE;
+            endcase
+        end
+    end
+
+    icap_stat_bundle_t icap_stat_fr, icap_stat_ui;
+    assign icap_stat_fr = '{
+        bootsts:       bootsts_fr_q,
+        rem_hi16:      icap_rem_ticks_fr_q,
+        fired:         icap_fired_fr_q,
+        armed:         icap_armed_fr,
+        bootsts_valid: bootsts_valid_fr_q,
+        prerror:       icap_prerror_fr,
+        prdone:        icap_prdone_fr,
+        avail:         icap_avail_fr
+    };
+
+    xpm_cdc_array_single #(
+        .DEST_SYNC_FF   (3),
+        .INIT_SYNC_FF   (1),
+        .SIM_ASSERT_CHK (0),
+        .SRC_INPUT_REG  (0),
+        .WIDTH          ($bits(icap_stat_bundle_t))
+    ) u_cdc_icapstat_fr2ui (
+        .src_clk  (freerun_clk),
+        .src_in   (icap_stat_fr),
+        .dest_clk (clk),
+        .dest_out (icap_stat_ui)
     );
 
     // -------------------------------------------------------------------------
@@ -840,8 +1176,8 @@ module fwe_qsfp_100g #(
         end
     end
 
-    logic [3:0] perm_mask;
-    logic [1:0] log_src_phys [0:3];
+    logic [3:0]      perm_mask;
+    logic [3:0][1:0] log_src_phys;
     always_comb begin
         perm_mask = 4'h0;
         for (int k = 0; k < 4; k++) log_src_phys[k] = k[1:0];
@@ -852,7 +1188,48 @@ module fwe_qsfp_100g #(
     end
     wire all_lanes_perm_ok = (&rx_lane_up_q) && (perm_mask == 4'hF);
 
-    (* ram_style = "distributed" *) logic [65:0] deskew_mem [0:3][0:31];
+    // Stage R1B/R2: register physical-to-logical lane map + 4x4 crossbar + AM/IDLE pre-decode
+    // using packed vectors and explicit 4:1 case muxes (avoids xsim nested unpacked-array indexing
+    // and ensures every input into the 32x68 RAM32M16 LUTRAMs comes directly from FF Q pins).
+    logic [3:0][1:0] log_src_phys_q      = {2'd3, 2'd2, 2'd1, 2'd0};
+    logic            all_lanes_perm_ok_q = 1'b0;
+
+    wire [3:0] r1_is_am_phys = {
+        (r1_hdr_q[3] == 2'b10) && (r1_data_q[3][15:0] == {8'hA5, BLK_AM}),
+        (r1_hdr_q[2] == 2'b10) && (r1_data_q[2][15:0] == {8'hA5, BLK_AM}),
+        (r1_hdr_q[1] == 2'b10) && (r1_data_q[1][15:0] == {8'hA5, BLK_AM}),
+        (r1_hdr_q[0] == 2'b10) && (r1_data_q[0][15:0] == {8'hA5, BLK_AM})
+    };
+    wire [3:0] r1_is_idle_phys = {
+        (r1_hdr_q[3] == 2'b10) && (r1_data_q[3][7:0] == BLK_IDLE),
+        (r1_hdr_q[2] == 2'b10) && (r1_data_q[2][7:0] == BLK_IDLE),
+        (r1_hdr_q[1] == 2'b10) && (r1_data_q[1][7:0] == BLK_IDLE),
+        (r1_hdr_q[0] == 2'b10) && (r1_data_q[0][7:0] == BLK_IDLE)
+    };
+
+    logic [3:0]  r2_val_q     = 4'h0;
+    logic [3:0]  r2_is_am_q   = 4'h0;
+    logic [3:0]  r2_is_idle_q = 4'h0;
+    logic [1:0]  r2_hdr_q     [0:3];
+    logic [63:0] r2_data_q    [0:3];
+
+    initial begin
+        for (int k = 0; k < 4; k++) begin
+            r2_hdr_q[k]  = 2'b00;
+            r2_data_q[k] = 64'd0;
+        end
+    end
+
+    always_ff @(posedge rx_usrclk2) begin
+        if (rx_dom_rst) begin
+            all_lanes_perm_ok_q <= 1'b0;
+            log_src_phys_q      <= {2'd3, 2'd2, 2'd1, 2'd0};
+        end else begin
+            all_lanes_perm_ok_q <= all_lanes_perm_ok;
+            log_src_phys_q      <= log_src_phys;
+        end
+    end
+
     logic [4:0]  dsk_wr_ptr_q  [0:3];
     logic [4:0]  dsk_rd_ptr_q  [0:3];
     logic [4:0]  dsk_am_ptr_q  [0:3];
@@ -860,9 +1237,75 @@ module fwe_qsfp_100g #(
     logic [3:0]  dsk_am_seen_q  = 4'h0;
     logic [3:0]  dsk_spread_q   = 4'd0;
 
-    // Dedicated pipeline register stage after deskew_mem read for clean 390.625 MHz (2.56 ns) timing
-    logic [65:0] dsk_pipe_q [0:3];
+    // Per-lane 1D reset-free 32x68 distributed LUTRAM (infers 5x RAM32M16 per lane = 20 LUTRAMs total;
+    // bits [67:66] carry pre-decoded {is_idle, is_am} for 1-LUT Stage B consumption).
+    logic [67:0] dsk_pipe_q [0:3];
     logic        dsk_pipe_val_q = 1'b0;
+
+    generate
+        for (genvar gk = 0; gk < 4; gk++) begin : g_dsk_ram
+            logic        mux_val, mux_am, mux_idle;
+            logic [1:0]  mux_hdr;
+            logic [63:0] mux_data;
+            always_comb begin
+                case (log_src_phys_q[gk])
+                    2'd0: begin
+                        mux_val  = r1_val_q[0];
+                        mux_am   = r1_is_am_phys[0];
+                        mux_idle = r1_is_idle_phys[0];
+                        mux_hdr  = r1_hdr_q[0];
+                        mux_data = r1_data_q[0];
+                    end
+                    2'd1: begin
+                        mux_val  = r1_val_q[1];
+                        mux_am   = r1_is_am_phys[1];
+                        mux_idle = r1_is_idle_phys[1];
+                        mux_hdr  = r1_hdr_q[1];
+                        mux_data = r1_data_q[1];
+                    end
+                    2'd2: begin
+                        mux_val  = r1_val_q[2];
+                        mux_am   = r1_is_am_phys[2];
+                        mux_idle = r1_is_idle_phys[2];
+                        mux_hdr  = r1_hdr_q[2];
+                        mux_data = r1_data_q[2];
+                    end
+                    default: begin
+                        mux_val  = r1_val_q[3];
+                        mux_am   = r1_is_am_phys[3];
+                        mux_idle = r1_is_idle_phys[3];
+                        mux_hdr  = r1_hdr_q[3];
+                        mux_data = r1_data_q[3];
+                    end
+                endcase
+            end
+
+            always_ff @(posedge rx_usrclk2) begin
+                if (rx_dom_rst || !all_lanes_perm_ok_q) begin
+                    r2_val_q[gk] <= 1'b0;
+                end else begin
+                    r2_val_q[gk] <= mux_val;
+                end
+                r2_is_am_q[gk]   <= mux_am;
+                r2_is_idle_q[gk] <= mux_idle;
+                r2_hdr_q[gk]     <= mux_hdr;
+                r2_data_q[gk]    <= mux_data;
+            end
+
+            (* ram_style = "distributed" *) logic [67:0] dsk_lutram [0:31];
+            logic [67:0] rdata_q = 68'd0;
+            initial begin
+                for (int idx = 0; idx < 32; idx++) dsk_lutram[idx] = 68'd0;
+            end
+            always_ff @(posedge rx_usrclk2) begin
+                if (r2_val_q[gk]) begin
+                    dsk_lutram[dsk_wr_ptr_q[gk]] <= {r2_is_idle_q[gk], r2_is_am_q[gk], r2_hdr_q[gk], r2_data_q[gk]};
+                end
+                rdata_q <= dsk_lutram[dsk_rd_ptr_q[gk]];
+            end
+            assign dsk_pipe_q[gk] = rdata_q;
+        end
+    endgenerate
 
     logic        rem_rx_rdy_rx_q = 1'b1;
     logic        rem_ch_up_rx_q  = 1'b0;
@@ -887,20 +1330,28 @@ module fwe_qsfp_100g #(
         for (int k = 0; k < 4; k++) begin
             am_occ[k] = (dsk_wr_ptr_q[k] - dsk_am_ptr_q[k]) & 5'h1F;
             rd_occ[k] = (dsk_wr_ptr_q[k] - dsk_rd_ptr_q[k]) & 5'h1F;
-            if (am_occ[k] < 5'd3 || am_occ[k] > 5'd20) am_cushion_ok = 1'b0;
+            if (am_occ[k] < 5'd4 || am_occ[k] > 5'd19) am_cushion_ok = 1'b0;
             if (rd_occ[k] == 5'd0) rd_all_avail = 1'b0;
             if (am_occ[k] < min_occ) min_occ = am_occ[k];
             if (am_occ[k] > max_occ) max_occ = am_occ[k];
         end
     end
 
+    // Registered deskew alignment & error-drop pipeline stages (keeps 390.625 MHz / 2.56 ns <= 3 LUT levels)
+    logic       am_err_drop_q    = 1'b0;
+    logic       am_align_rdy_q   = 1'b0;
+    logic [3:0] am_spread_cand_q = 4'd0;
+
     always_ff @(posedge rx_usrclk2) begin
-        if (rx_dom_rst || !all_lanes_perm_ok) begin
-            rx_channel_up_q <= 1'b0;
-            dsk_am_seen_q   <= 4'h0;
-            dsk_pipe_val_q  <= 1'b0;
-            rx_afifo_wr_en  <= 1'b0;
-            rx_afifo_din    <= 260'd0;
+        if (rx_dom_rst || !all_lanes_perm_ok_q) begin
+            rx_channel_up_q  <= 1'b0;
+            am_err_drop_q    <= 1'b0;
+            am_align_rdy_q   <= 1'b0;
+            am_spread_cand_q <= 4'd0;
+            dsk_am_seen_q    <= 4'h0;
+            dsk_pipe_val_q   <= 1'b0;
+            rx_afifo_wr_en   <= 1'b0;
+            rx_afifo_din     <= 260'd0;
             if (rx_dom_rst) begin
                 rx_hard_err_q   <= 8'd0;
                 rem_rx_rdy_rx_q <= 1'b1;
@@ -913,37 +1364,33 @@ module fwe_qsfp_100g #(
                 dsk_rd_ptr_q[k] <= 5'd0;
                 dsk_am_ptr_q[k] <= 5'd0;
                 dsk_am_seq_q[k] <= 8'd0;
-                dsk_pipe_q[k]   <= 66'd0;
             end
         end else begin
             logic [3:0] am_seen_nxt;
-            logic       am_err_drop;
+            logic       new_am_written;
+            logic [4:0] sp_diff_comb;
             if (rx_clr_cnt) rx_hard_err_q <= 8'd0;
             rx_afifo_wr_en <= 1'b0;
-            am_err_drop    = 1'b0;
+            am_err_drop_q  <= 1'b0;
+            new_am_written = 1'b0;
+            sp_diff_comb   = max_occ - min_occ;
 
-            // Stage B: consume registered deskew_mem output
+            // Stage B: consume registered dsk_lutram output (isolated from Stage A pointer mux)
             if (dsk_pipe_val_q && rx_channel_up_q) begin
                 logic any_am, all_am_ok;
-                any_am = (dsk_pipe_q[0][65:64] == 2'b10 && dsk_pipe_q[0][15:0] == {8'hA5, BLK_AM}) ||
-                         (dsk_pipe_q[1][65:64] == 2'b10 && dsk_pipe_q[1][15:0] == {8'hA5, BLK_AM}) ||
-                         (dsk_pipe_q[2][65:64] == 2'b10 && dsk_pipe_q[2][15:0] == {8'hA5, BLK_AM}) ||
-                         (dsk_pipe_q[3][65:64] == 2'b10 && dsk_pipe_q[3][15:0] == {8'hA5, BLK_AM});
-                all_am_ok = (dsk_pipe_q[0][65:64] == 2'b10 && dsk_pipe_q[0][15:0] == {8'hA5, BLK_AM}) &&
-                            (dsk_pipe_q[1][65:64] == 2'b10 && dsk_pipe_q[1][15:0] == {8'hA5, BLK_AM}) &&
-                            (dsk_pipe_q[2][65:64] == 2'b10 && dsk_pipe_q[2][15:0] == {8'hA5, BLK_AM}) &&
-                            (dsk_pipe_q[3][65:64] == 2'b10 && dsk_pipe_q[3][15:0] == {8'hA5, BLK_AM}) &&
+                any_am    = dsk_pipe_q[0][66] | dsk_pipe_q[1][66] | dsk_pipe_q[2][66] | dsk_pipe_q[3][66];
+                all_am_ok = dsk_pipe_q[0][66] && dsk_pipe_q[1][66] &&
+                            dsk_pipe_q[2][66] && dsk_pipe_q[3][66] &&
                             (dsk_pipe_q[0][39:32] == dsk_pipe_q[1][39:32]) &&
                             (dsk_pipe_q[0][39:32] == dsk_pipe_q[2][39:32]) &&
                             (dsk_pipe_q[0][39:32] == dsk_pipe_q[3][39:32]);
 
                 if (any_am && !all_am_ok) begin
-                    am_err_drop     = 1'b1;
+                    am_err_drop_q   <= 1'b1;
                     rx_channel_up_q <= 1'b0;
-                    dsk_pipe_val_q  <= 1'b0;
                     if (rx_hard_err_q != 8'hFF && !rx_clr_cnt) rx_hard_err_q <= rx_hard_err_q + 8'd1;
                 end else if (!any_am) begin
-                    if (dsk_pipe_q[0][65:64] == 2'b10 && dsk_pipe_q[0][7:0] == BLK_IDLE) begin
+                    if (dsk_pipe_q[0][67]) begin
                         rem_rx_rdy_rx_q <= dsk_pipe_q[0][16];
                         rem_ch_up_rx_q  <= dsk_pipe_q[0][13];
                         rem_ln_up_rx_q  <= dsk_pipe_q[0][12:9];
@@ -964,43 +1411,39 @@ module fwe_qsfp_100g #(
                 end
             end
 
-            // Write incoming per-lane descrambled blocks into deskew_mem
-            am_seen_nxt = am_err_drop ? 4'h0 : dsk_am_seen_q;
+            // Advance per-lane deskew write pointers (actual RAM write is in g_dsk_ram)
+            am_seen_nxt = am_err_drop_q ? 4'h0 : dsk_am_seen_q;
             for (int k = 0; k < 4; k++) begin
-                logic [1:0]  sp;
-                logic [1:0]  lh;
-                logic [63:0] ld;
-                sp = log_src_phys[k];
-                lh = r1_hdr_q[sp];
-                ld = r1_data_q[sp];
-                if (r1_val_q[sp]) begin
-                    deskew_mem[k][dsk_wr_ptr_q[k]] <= {lh, ld};
-                    if (lh == 2'b10 && ld[15:0] == {8'hA5, BLK_AM}) begin
+                if (r2_val_q[k]) begin
+                    if (r2_is_am_q[k]) begin
                         dsk_am_ptr_q[k] <= dsk_wr_ptr_q[k];
-                        dsk_am_seq_q[k] <= ld[39:32];
+                        dsk_am_seq_q[k] <= r2_data_q[k][39:32];
                         am_seen_nxt[k]  = 1'b1;
+                        new_am_written  = 1'b1;
                     end
                     dsk_wr_ptr_q[k] <= dsk_wr_ptr_q[k] + 5'd1;
                 end
             end
             dsk_am_seen_q <= am_seen_nxt;
 
-            // Stage A: align pointers or fetch registered word from deskew_mem
+            // Pipeline alignment comparator into a single register so Stage A pointer load is 1 LUT level
+            am_align_rdy_q   <= !rx_channel_up_q && !am_err_drop_q && !new_am_written && am_seqs_match && am_cushion_ok;
+            am_spread_cand_q <= sp_diff_comb[3:0];
+
+            // Stage A: align pointers or advance dsk_lutram read pointers (rdata_q latches in g_dsk_ram)
             if (!rx_channel_up_q) begin
                 dsk_pipe_val_q <= 1'b0;
-                if (!am_err_drop && am_seqs_match && am_cushion_ok) begin
-                    logic [4:0] sp_diff;
-                    sp_diff = max_occ - min_occ;
+                if (!am_err_drop_q && !new_am_written && am_align_rdy_q) begin
                     for (int k = 0; k < 4; k++) begin
                         dsk_rd_ptr_q[k] <= dsk_am_ptr_q[k];
                     end
-                    dsk_spread_q    <= sp_diff[3:0];
+                    dsk_spread_q    <= am_spread_cand_q;
                     rx_channel_up_q <= 1'b1;
+                    am_align_rdy_q  <= 1'b0;
                 end
-            end else if (!am_err_drop) begin
+            end else begin
                 if (rd_all_avail) begin
                     for (int k = 0; k < 4; k++) begin
-                        dsk_pipe_q[k]   <= deskew_mem[k][dsk_rd_ptr_q[k]];
                         dsk_rd_ptr_q[k] <= dsk_rd_ptr_q[k] + 5'd1;
                     end
                     dsk_pipe_val_q <= 1'b1;
@@ -1623,6 +2066,17 @@ module fwe_qsfp_100g #(
     };
 
     wire [31:0] reg_gpio_in_ui = {25'd0, fr_stat_ui.gpio_pins};
+    wire [31:0] reg_icap_status_ui = {
+        icap_stat_ui.bootsts[15:0],
+        9'd0,
+        icap_stat_ui.fired,
+        icap_stat_ui.armed | (icap_arm_hold_ui_q != 4'd0),
+        icap_unlocked_ui_q,
+        icap_stat_ui.bootsts_valid,
+        icap_stat_ui.prerror,
+        icap_stat_ui.prdone,
+        icap_stat_ui.avail
+    };
 
     logic         aw_lat_q  = 1'b0;
     logic [11:0]  aw_addr_q = 12'd0;
@@ -1641,13 +2095,16 @@ module fwe_qsfp_100g #(
             s_axil_rvalid      <= 1'b0;
             s_axil_rresp       <= 2'b00;
             s_axil_rdata       <= 32'd0;
-            aw_lat_q           <= 1'b0;
-            w_lat_q            <= 1'b0;
-            reg_ctrl_ui_q      <= 32'h0000_0005;
-            axil_bench_start_q <= 1'b0;
-            axil_utx_send_q    <= 1'b0;
-            utx_wr_en          <= 1'b0;
-            urx_rd_en          <= 1'b0;
+            aw_lat_q             <= 1'b0;
+            w_lat_q              <= 1'b0;
+            reg_ctrl_ui_q        <= 32'h0000_0005;
+            reg_icap_wbstar_ui_q <= 32'h0000_0000;
+            icap_unlocked_ui_q   <= 1'b0;
+            icap_arm_hold_ui_q   <= 4'd0;
+            axil_bench_start_q   <= 1'b0;
+            axil_utx_send_q      <= 1'b0;
+            utx_wr_en            <= 1'b0;
+            urx_rd_en            <= 1'b0;
         end else begin
             s_axil_awready     <= 1'b0;
             s_axil_wready      <= 1'b0;
@@ -1656,6 +2113,13 @@ module fwe_qsfp_100g #(
             axil_utx_send_q    <= 1'b0;
             utx_wr_en          <= 1'b0;
             urx_rd_en          <= 1'b0;
+
+            if (icap_arm_hold_ui_q != 4'd0) begin
+                icap_arm_hold_ui_q <= icap_arm_hold_ui_q - 4'd1;
+                if (icap_arm_hold_ui_q == 4'd1) begin
+                    icap_arm_tog_ui_q <= ~icap_arm_tog_ui_q;
+                end
+            end
 
             if (s_axil_awvalid && !aw_lat_q && !s_axil_bvalid) begin
                 s_axil_awready <= 1'b1;
@@ -1686,6 +2150,19 @@ module fwe_qsfp_100g #(
                         // [0]=modsel_low, [1]=reset_low, [2]=lpmode_low, [4]=scl_low, [5]=sda_low
                         reg_ctrl_ui_q[2:0]   <= w_data_q[2:0];
                         reg_ctrl_ui_q[21:20] <= w_data_q[5:4];
+                    end
+                    8'h10: reg_icap_wbstar_ui_q <= w_data_q;
+                    8'h11: icap_unlocked_ui_q   <= (w_data_q == ICAP_UNLOCK_MAGIC);
+                    8'h12: begin
+                        icap_unlocked_ui_q <= 1'b0;
+                        if (w_data_q == 32'h0000_0000 || w_data_q[31:16] == 16'h434E) begin
+                            icap_arm_hold_ui_q    <= 4'd0;
+                            icap_cancel_tog_ui_q  <= ~icap_cancel_tog_ui_q;
+                        end else if (icap_unlocked_ui_q && w_data_q[31:16] == ICAP_GO_MAGIC && icap_arm_hold_ui_q == 4'd0) begin
+                            icap_cmd_wbstar_ui_q <= reg_icap_wbstar_ui_q;
+                            icap_cmd_delay_ui_q  <= w_data_q[15:0];
+                            icap_arm_hold_ui_q   <= 4'd12;
+                        end
                     end
                     8'h20, 8'h21, 8'h22, 8'h23, 8'h24, 8'h25, 8'h26, 8'h27: begin
                         utx_stg_q[aw_addr_q[4:2]] <= w_data_q;
@@ -1736,6 +2213,11 @@ module fwe_qsfp_100g #(
                     8'h0D: s_axil_rdata <= {26'd0, eff_ctrl_ui[21:20], 1'b0, eff_ctrl_ui[2:0]};
                     8'h0E: s_axil_rdata <= reg_gpio_in_ui;
                     8'h0F: s_axil_rdata <= ui_cyc_q;
+                    8'h10: s_axil_rdata <= reg_icap_wbstar_ui_q;
+                    8'h11: s_axil_rdata <= {31'd0, icap_unlocked_ui_q};
+                    8'h12: s_axil_rdata <= {icap_stat_ui.rem_hi16, icap_cmd_delay_ui_q};
+                    8'h13: s_axil_rdata <= reg_icap_status_ui;
+                    8'h14: s_axil_rdata <= icap_stat_ui.bootsts;
                     8'h28: s_axil_rdata <= {6'd0, utx_cnt, 14'd0, utx_full, utx_empty};
                     8'h30, 8'h31, 8'h32, 8'h33, 8'h34, 8'h35, 8'h36, 8'h37: begin
                         s_axil_rdata <= urx_lat_q[s_axil_araddr[4:2]*32 +: 32];
@@ -1783,7 +2265,9 @@ module fwe_qsfp_100g #(
     assign vio_probe_in0 = vio_in_fr.link_status;
     assign vio_probe_in1 = vio_in_fr.mig_and_map;
     assign vio_probe_in2 = vio_in_fr.err_cnts;
-    assign vio_probe_in3 = {25'd0, gpio_sync_fr_q};
+    assign vio_probe_in3 = {bootsts_fr_q[15:0], 2'b00, icap_fired_fr_q, icap_armed_fr,
+                            bootsts_valid_fr_q, icap_prerror_fr, icap_prdone_fr, icap_avail_fr,
+                            1'b0, gpio_sync_fr_q};
     assign vio_probe_in4 = vio_in_fr.tx_pkt_cnt;
     assign vio_probe_in5 = vio_in_fr.pong_cnt;
     assign vio_probe_in6 = vio_in_fr.bench_cyc;
