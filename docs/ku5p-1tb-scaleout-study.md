@@ -18,10 +18,17 @@ Tags: `[measured]` on the bench card or the owner's production boxes, `[vivado]`
 - **Sixteen dies beat eight on the same sticks by 2.25x.** One stick per die runs the IP at DDR4-2400;
   two sticks per die drop to DDR4-2133 (four ranks per channel), and there are half as many channels.
   Cluster sustained read: 284 GB/s (16 dies) against 126 GB/s (8 dies), see §2.
+- **Kimi K3.1 Pro (2.8T, 104B active) is the flagship case, and it is bandwidth-bound by its own
+  spine, not by the pool.** The 594 GB UD-IQ1_S file fits in 1 TiB with 475 GiB to spare; a 2-bit
+  expert tier with the owner's Q6_K spine is 684 GiB and still fits; native MXFP4 (1,386 GiB) needs the
+  32-stick 2 TiB build. But 104B active parameters are 50 GB per token with a Q6_K spine, so 16 dies
+  deliver 5.4 tok/s plain and 5.9 with MTP, the same as the DGX Spark's RAM-resident ceiling (6.2) and
+  three times its SSD-bound 1.93. The owner's 10 to 20 tok/s needs 24 to 32 single-stick dies, or a Q4
+  spine, or both: 32 dies with a Q4_K_M spine model at 13 plain, 14.5 with MTP (§6.4).
 - **A 1T MoE fits with room to spare.** Kimi K2.5 at IQ4_XS experts and a Q8_0 spine is 513 GiB;
   DeepSeek-V3 at Q8_0 everything is 664 GiB. At 2-bit experts Kimi K2.5 is 252 to 284 GiB, so the pool
-  holds three to four such models at once, or a 3.7 to 4.2 trillion parameter MoE. Kimi K3 (2.8T) fits
-  only below IQ3_XXS (§6).
+  holds three to four such models at once, or a 3.7 to 4.2 trillion parameter MoE. Kimi K3.1 Pro (2.8T) fits
+  from IQ3_XXS down, with KV room only from 2-bit (§6.3, §6.4).
 - **Decode, one stream, 16 dies, 3090-class host doing attention (§8.1):** Kimi K2.5 18.8 tok/s at
   IQ4_XS and 31 at 2-bit; DeepSeek-V3 17 and 27; Qwen3-235B 27 and 43; GLM-5.3-Flash 48 and 77;
   Qwen3-Next-80B 193 and 265; Llama-3.1-405B dense 1.4 and 2.6. These assume the experts are
@@ -57,6 +64,7 @@ they are not re-used:
 | "92.5% MIG sustained read" for the LRDIMM channels | used, but as an extrapolation | the 92.5% was measured on a 32-bit single-rank component channel; refresh and DQS overhead are the same mechanism on a DIMM, rank switching on a 4-rank LRDIMM is not in it (§4) |
 | Kimi K3 at "~530 GiB IQ4_XS" | Kimi K3 is 2.8T `[measured, brief]`: 1,401 GiB at IQ4_XS | the 1T figures belong to Kimi K2.5 (K2 architecture); the roster says which is which (§6) |
 | Prefill "not bottlenecked at K=4" in Tier 3 | true only with the DSP array | Tier 1 and Tier 2 prefill = 4 x decode because the pass is stream-bound and repeats every 4 columns (§8.4) |
+| Kimi K3.1 Pro "13 to 15 tok/s with MTP on 16 dies" | 5.9 with the Q6_K spine; 7.3 with a Q4_K_M spine | 104B active parameters: the spine alone is 45 GB per token at Q6_K, and MTP on a MoE is a 10% lever (§6.4, §8.3) |
 | "CPTC 2.2 to 3.1 bpw" and "CPTC-2.5b" | the shipped codec is 2-bit (2.04 to 2.13 bpw with its row scale) | higher-rate trellis variants are not written; the 2-bit one is modelled (§7) |
 
 ## 2. Hardware: eight dies with two sticks, or sixteen with one
@@ -182,6 +190,7 @@ Two rosters are fitted, not published: GLM-5.3-Flash (expert size chosen to repr
 <!-- TABLE:roster -->
 | Model | Layers | Experts | Attention | Params B (from dims) | Active B (from dims) | Published total / active B | Routed share % | KV KiB per token (q8_0) | Dims source |
 |---|---|---|---|---|---|---|---|---|---|
+| Kimi K3.1 Pro (2.8T MoE, flagship case) | 93 | 92 x 896 (16+2 used) | MLA | 2,773.5 | 98.2 | 2800 / 104 | 98.2 | 14 | [brief] 93 layers, 896 experts top-16 + 2 shared, expert hidden 3072 in a 3584 latent, hidden 7168, 96 heads, KDA + gated DSA; [measured] 896 experts / 16 used; the per-layer attention extra (300M) is fitted so active lands on 104B and the UD-IQ1_S file on 594 GB |
 | Kimi K2.5 (K2 architecture, 1T MoE) | 61 | 60 x 384 (8+1 used) | MLA | 1,026.4 | 31.7 | 1043 / 32 | 98.9 | 36 | [literature] Kimi K2 config.json (K2.5 reuses it) |
 | DeepSeek-V3 / R1 (671B MoE) | 61 | 58 x 256 (8+1 used) | MLA | 671.0 | 36.6 | 671 / 37 | 97.4 | 36 | [literature] DeepSeek-V3 config.json / technical report |
 | Qwen3-235B-A22B | 94 | 94 x 128 (8+0 used) | GQA | 235.1 | 21.6 | 235 / 22 | 96.6 | 100 | [literature] Qwen3 config.json |
@@ -196,6 +205,7 @@ Two rosters are fitted, not published: GLM-5.3-Flash (expert size chosen to repr
 <!-- TABLE:footprint -->
 | Model (spine at Q8_0; FFN at the column format) | Q8_0 FFN GiB | Q6_K FFN GiB | IQ4_XS FFN GiB | IQ3_XXS FFN GiB | IQ2_XS FFN GiB | CPTC-2b FFN GiB |
 |---|---|---|---|---|---|---|
+| Kimi K3.1 Pro (2.8T MoE, flagship case) | 2,733 (no fit) | 2,118 (no fit) | 1,386 (no fit) | 1,008 | 771 | 684 |
 | Kimi K2.5 (K2 architecture, 1T MoE) | 1,016 | 786 | 513 | 373 | 284 | 252 |
 | DeepSeek-V3 / R1 (671B MoE) | 664 | 516 | 340 | 249 | 192 | 171 |
 | Qwen3-235B-A22B | 233 | 181 | 120 | 89 | 69 | 62 |
@@ -214,6 +224,7 @@ K2.5 whole-model bpw in the capacity table.
 <!-- TABLE:kv -->
 | Model | KV KiB/token | Free after IQ4_XS | Free after IQ2_XS | Free after CPTC-2b |
 |---|---|---|---|---|
+| Kimi K3.1 Pro (2.8T MoE, flagship case) | 13.7 | no fit | 253 GiB = 19.3 M tokens | 340 GiB = 26.0 M tokens |
 | Kimi K2.5 (K2 architecture, 1T MoE) | 36.5 | 511 GiB = 14.7 M tokens | 740 GiB = 21.3 M tokens | 772 GiB = 22.2 M tokens |
 | DeepSeek-V3 / R1 (671B MoE) | 36.5 | 684 GiB = 19.7 M tokens | 832 GiB = 23.9 M tokens | 853 GiB = 24.5 M tokens |
 | Qwen3-235B-A22B | 99.9 | 904 GiB = 9.5 M tokens | 955 GiB = 10.0 M tokens | 962 GiB = 10.1 M tokens |
@@ -230,13 +241,112 @@ that never leaves DDR4.
 ### 6.3 Capacity at 2-bit
 
 <!-- TABLE:capacity_2bit -->
-| Expert format | Expert bpw | Whole-model bpw (Kimi K2.5, spine Q8_0) | Kimi K2.5 GiB | Copies of Kimi K2.5 in 1 TiB | Largest MoE that fits, T params | Kimi K3 (2.8T) GiB |
+| Expert format | Expert bpw | Whole-model bpw (Kimi K2.5, spine Q8_0) | Kimi K2.5 GiB | Copies of Kimi K2.5 in 1 TiB | Largest MoE that fits, T params | Kimi K3.1 Pro GiB (Q6_K spine) |
 |---|---|---|---|---|---|---|
-| IQ4_XS | 4.25 | 4.30 | 513 | 1.99 | 2.05 | 1,401 (no fit) |
-| IQ3_XXS | 3.06 | 3.12 | 373 | 2.75 | 2.82 | 1,017 |
-| IQ2_XS | 2.31 | 2.38 | 284 | 3.60 | 3.70 | 775 |
-| CPTC-2b | 2.04 | 2.11 | 252 | 4.07 | 4.17 | 687 |
+| IQ4_XS | 4.25 | 4.30 | 513 | 1.99 | 2.05 | 1,386 (no fit) |
+| IQ3_XXS | 3.06 | 3.12 | 373 | 2.75 | 2.82 | 1,008 |
+| IQ2_XS | 2.31 | 2.38 | 284 | 3.60 | 3.70 | 771 |
+| CPTC-2b | 2.04 | 2.11 | 252 | 4.07 | 4.17 | 684 |
 <!-- /TABLE -->
+
+### 6.4 Flagship: Kimi K3.1 Pro
+
+What is known: 2.8T total, 104B active `[brief]`; 896 routed experts per layer with 16 used
+`[measured, routing trace]`; the owner served the Unsloth UD-IQ1_S file (594 GB, Q6_K spine kept) on a
+128 GB DGX Spark at 1.93 tok/s, SSD-bound, streaming about 44 GB per token, with a RAM-resident ceiling of
+4 to 6 tok/s and the note that 10 to 20 needs a bigger box `[measured, squeeze ledger]`. The layer
+geometry in the roster (93 layers, 1 dense + 92 latent-MoE, expert hidden 3072 in a 3584 latent, hidden
+7168, 96 heads, KDA + gated DSA) comes from the brief and is checked only against those anchors: the
+script's parameter count from the dimensions lands within 1% of 2.8T, the attention extra per layer is
+fitted so the active count lands near 104B, and the test asserts the UD-IQ1_S footprint within 5% of
+594 GB and the bytes per token within 15% of 44 GB. The 1.61 bpw of "UD-IQ1_S" is the effective rate that
+makes the file 594 GB with a Q6_K spine (nominal IQ1_S is 1.56; the Unsloth mix lifts some tensors).
+
+<!-- TABLE:k3_spark -->
+| Case | File GB | GB per token | tok/s | Source |
+|---|---|---|---|---|
+| Measured DGX Spark, 128 GB, SSD-bound | 594 | 44.0 | 1.93 | [measured] |
+| Spark RAM-resident ceiling (273 GB/s / 44 GB) | 594 | 44.0 | 6.20 | ledger says 4 to 6 |
+| Model, UD-IQ1_S, 16 dies, Strix Halo host | 589 | 50.2 | 5.15 | this script |
+<!-- /TABLE -->
+
+**Fit.** Spine at Q6_K throughout (the owner's rule for this model):
+
+<!-- TABLE:k3_fit -->
+| Expert format (spine Q6_K) | Expert bpw | Footprint GB | Footprint GiB | Active GB per token | 8 dies x 2 stick(s) = 1024 GiB | 16 dies x 1 stick(s) = 1024 GiB | 16 dies x 2 stick(s) = 2048 GiB |
+|---|---|---|---|---|---|---|---|
+| UD-IQ1_S | 1.61 | 589 | 549 | 50.2 | fits, 475 GiB free | fits, 475 GiB free | fits, 1,499 GiB free |
+| CPTC-2b | 2.07 | 734 | 684 | 52.8 | fits, 340 GiB free | fits, 340 GiB free | fits, 1,364 GiB free |
+| IQ2_XS | 2.31 | 828 | 771 | 54.5 | fits, 253 GiB free | fits, 253 GiB free | fits, 1,277 GiB free |
+| IQ3_XXS | 3.06 | 1,083 | 1,008 | 59.0 | fits, 16 GiB free | fits, 16 GiB free | fits, 1,040 GiB free |
+| MXFP4 | 4.25 | 1,488 | 1,386 | 66.3 | 362 GiB overflow | 362 GiB overflow | fits, 662 GiB free |
+<!-- /TABLE -->
+
+Native MXFP4 (4-bit mantissas with one shared 8-bit exponent per block of 32) does not fit sixteen
+sticks; it fits the 16-die dual-slot build (32 sticks, 2 TiB, DDR4-2133) with 662 GiB spare, and it maps
+onto the DSP48E2 as an integer dot product with one exponent shift per block, no per-sub-block fp32 in
+the LUTs. Every other format fits 1 TiB. IQ3_XXS fits with 16 GiB to spare, which leaves no KV room.
+
+**Throughput.** Host for the spine: the Strix Halo class box (the 24 GB GPU cannot hold a 45 GB spine).
+MXFP4 rows on the 1 TiB builds assume the overflow is streamed from the NVMe array at every token
+(uniform expert hotness; a hot-set cache does better).
+
+<!-- TABLE:k3_throughput -->
+| Dies x sticks | Experts | GiB | NVMe overflow GiB | pool ms | NVMe ms | host spine+KV ms | sync+link ms | K=1 tok/s | MTP K=3 tok/s (a=0.84) | Prefill Tier 1 tok/s | Prefill Tier 3 tok/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8x2 | UD-IQ1_S | 549 | 0 | 78.10 | 0.00 | 157.87 | 1.51 | 4.2 | 4.6 | 5 | 78 |
+| 8x2 | CPTC-2b | 684 | 0 | 98.76 | 0.00 | 157.87 | 1.51 | 3.9 | 4.2 | 5 | 66 |
+| 8x2 | IQ2_XS | 771 | 0 | 112.06 | 0.00 | 157.87 | 1.51 | 3.7 | 4.0 | 5 | 60 |
+| 8x2 | IQ3_XXS | 1,008 | 0 | 148.45 | 0.00 | 157.87 | 1.51 | 3.2 | 3.6 | 5 | 49 |
+| 8x2 | MXFP4 | 1,386 | 362 | 206.18 | 240.81 | 157.87 | 1.51 | 1.6 | 1.8 | - | - |
+| 16x1 | UD-IQ1_S | 549 | 0 | 34.71 | 0.00 | 157.87 | 1.56 | 5.2 | 5.6 | 11 | 123 |
+| 16x1 | CPTC-2b | 684 | 0 | 43.88 | 0.00 | 157.87 | 1.56 | 4.9 | 5.4 | 11 | 109 |
+| 16x1 | IQ2_XS | 771 | 0 | 49.80 | 0.00 | 157.87 | 1.56 | 4.8 | 5.2 | 11 | 102 |
+| 16x1 | IQ3_XXS | 1,008 | 0 | 65.97 | 0.00 | 157.87 | 1.56 | 4.4 | 4.9 | 11 | 87 |
+| 16x1 | MXFP4 | 1,386 | 362 | 91.62 | 120.41 | 157.87 | 1.56 | 2.7 | 3.0 | - | - |
+| 16x2 | UD-IQ1_S | 549 | 0 | 39.05 | 0.00 | 157.87 | 1.56 | 5.0 | 5.5 | 10 | 116 |
+| 16x2 | CPTC-2b | 684 | 0 | 49.38 | 0.00 | 157.87 | 1.56 | 4.8 | 5.3 | 10 | 103 |
+| 16x2 | IQ2_XS | 771 | 0 | 56.03 | 0.00 | 157.87 | 1.56 | 4.6 | 5.1 | 10 | 96 |
+| 16x2 | IQ3_XXS | 1,008 | 0 | 74.22 | 0.00 | 157.87 | 1.56 | 4.3 | 4.7 | 10 | 80 |
+| 16x2 | MXFP4 | 1,386 | 0 | 103.09 | 0.00 | 157.87 | 1.56 | 3.8 | 4.2 | 10 | 64 |
+<!-- /TABLE -->
+
+The pool is not the limit: on 16 dies the routed experts cost 35 to 50 ms per token, the Q6_K spine on a
+256 GB/s host costs 158 ms. Moving the spine onto the pool (§8.5 style, all 284 GB/s shared) gives 5.4
+tok/s at 2-bit experts. Reaching the owner's goal is a bandwidth question with three levers, swept here
+with attention and spine on the pool and 2-bit experts:
+
+<!-- TABLE:k3_path -->
+| Dies (1 stick each) | Pool GiB | Sustained GB/s | Spine format | GB per token (CPTC-2b experts) | Footprint GiB | K=1 tok/s, pool attention | MTP K=3 tok/s |
+|---|---|---|---|---|---|---|---|
+| 16 | 1,024 | 284.2 | Q6_K | 52.8 | 684 | 5.4 | 5.9 |
+| 16 | 1,024 | 284.2 | Q4_K_M | 42.5 | 674 | 6.6 | 7.3 |
+| 24 | 1,536 | 426.3 | Q6_K | 52.8 | 684 | 8.0 | 8.8 |
+| 24 | 1,536 | 426.3 | Q4_K_M | 42.5 | 674 | 10.0 | 10.9 |
+| 32 | 2,048 | 568.4 | Q6_K | 52.8 | 684 | 10.7 | 11.7 |
+| 32 | 2,048 | 568.4 | Q4_K_M | 42.5 | 674 | 13.3 | 14.5 |
+<!-- /TABLE -->
+
+Twenty-four single-stick dies (1.5 TiB, 426 GB/s) with a Q4_K_M spine reach 10 tok/s plain; thirty-two
+(2 TiB, 568 GB/s) reach 13 plain and 14.5 with MTP. Keeping the Q6_K spine costs a quarter of that. The
+2-bit expert tier over UD-IQ1_S is a quality move at a small bandwidth cost (52.8 against 50.2 GB per
+token), because 90% of the bytes per token are now the spine, not the experts.
+
+**Long context.** KDA layers keep a fixed recurrent state and only the gated-DSA layers (modelled as 23
+of 93, MLA-style 576 values per token) hold a KV cache, so a million tokens is 13 GiB of KV, against
+189 GiB for the same model with dense GQA attention in every layer:
+
+<!-- TABLE:k3_context -->
+| Context | K3.1 KV GiB (23 DSA layers) | K3.1 tok/s, Strix Halo host | K3.1 tok/s, pool attention | dense-GQA KV GiB | dense tok/s, host | dense tok/s, pool |
+|---|---|---|---|---|---|---|
+| 8,192 | 0.1 | 4.9 | 5.4 | 1.5 | 4.5 | 4.9 |
+| 131,072 | 1.7 | 4.8 | 5.2 | 24.7 | 3.1 | 3.4 |
+| 1,000,000 | 13.1 | 3.9 | 4.2 | 188.5 | 1.0 (no fit) | 1.1 |
+<!-- /TABLE -->
+
+That is why this architecture suits a DDR4 pool at 1M context: the per-token KV read is 13 KiB x
+context, under 15 GB at a million tokens, a 5% tax on the 50 GB weight stream; a dense-attention model of
+the same size would spend more on KV than on weights and would not fit a 128 GB host at all.
 
 ## 7. Sub-4-bit weights: the fabric's unfair advantage
 
@@ -257,6 +367,8 @@ assumes for every MoE: 2-bit experts, 8-bit spine.
 | IQ2_XS | 2.31 | 1.84 | no local KLD; in production as the expert tier of the owner's 2-bit GLM-5.3-Flash | measured-live |
 | IQ2_XXS | 2.06 | 2.06 | no local KLD; QTIP 2-bit (trellis) Llama-2-7B ppl 6.08 vs FP16 5.12 is the 2-bit reference | literature |
 | CPTC-2b | 2.04 | 2.09 | shipped codec; +0.87 dB SQNR over flat 2-bit Lloyd-Max; no KLD measured | measured |
+| UD-IQ1_S | 1.61 | 2.64 | effective bpw of the 594 GB Kimi K3 file with its Q6_K spine (derived below); served at 1.93 tok/s SSD-bound on the owner's DGX Spark | measured-live |
+| MXFP4 | 4.25 | 1.00 | native QAT format of Kimi K3.1 Pro: 4-bit mantissas, one 8-bit shared exponent per 32 (4.25 bpw); no requantisation loss | literature |
 <!-- /TABLE -->
 
 The quality column is the honest one. The local corpus has literature KLD for the k-quants and IQ4/IQ3 on
@@ -324,6 +436,9 @@ Hosts considered:
 <!-- TABLE:decode_host -->
 | Dies | Model | Tier | Experts | GiB | pool ms | sync ms | host spine+KV ms | link ms | K=1 tok/s | MTP K=3 tok/s (a=0.84) | Prefill tok/s (512 chunk) | Prefill bound |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 1 | IQ4_XS | 1,386 | 206.18 | 0.36 | 43.18 (spine + KV exceed host memory) | 1.15 | 4.0 | - | 5 | stream (K=4) |
+| 8x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 2 | CPTC-2b | 684 | 98.76 | 0.36 | 43.18 (spine + KV exceed host memory) | 1.15 | 7.0 | 7.6 | 10 | stream (K=4) |
+| 8x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 3 | CPTC-2b | 684 | 98.76 | 0.36 | 43.18 (spine + KV exceed host memory) | 1.15 | 7.0 | 7.6 | 82 | stream (K=512) |
 | 8x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 1 | IQ4_XS | 513 | 90.58 | 0.24 | 11.85 | 0.75 | 9.7 | - | 12 | stream (K=4) |
 | 8x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 2 | CPTC-2b | 252 | 43.39 | 0.24 | 11.85 | 0.75 | 17.8 | 19.4 | 24 | stream (K=4) |
 | 8x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 3 | CPTC-2b | 252 | 43.39 | 0.24 | 11.85 | 0.75 | 17.8 | 19.4 | 218 | stream (K=512) |
@@ -342,9 +457,12 @@ Hosts considered:
 | 8x | Qwen4-35B-A3B | Tier 1 | IQ4_XS | 18 | 4.34 | 0.09 | 1.51 | 0.44 | 156.9 | - | 240 | stream (K=4) |
 | 8x | Qwen4-35B-A3B | Tier 2 | CPTC-2b | 10 | 2.17 | 0.09 | 1.51 | 0.44 | 237.9 | 257.1 | 470 | stream (K=4) |
 | 8x | Qwen4-35B-A3B | Tier 3 | CPTC-2b | 10 | 2.17 | 0.09 | 1.51 | 0.44 | 237.9 | 257.1 | 4,906 | stream (K=512) |
-| 8x | Llama-3.1-405B (dense) | Tier 1 | IQ4_XS | 238 | 1,387.10 | 0.87 | 86.37 (KV does not fit) | 1.94 | 0.7 | - | 3 | stream (K=4) |
-| 8x | Llama-3.1-405B (dense) | Tier 2 | CPTC-2b | 153 | 657.85 | 0.87 | 86.37 (KV does not fit) | 1.94 | 1.3 | 4.1 | 3 | compute (K=4) |
-| 8x | Llama-3.1-405B (dense) | Tier 3 | CPTC-2b | 153 | 657.85 | 0.87 | 86.37 (KV does not fit) | 1.94 | 1.3 | 4.1 | 33 | compute (K=512) |
+| 8x | Llama-3.1-405B (dense) | Tier 1 | IQ4_XS | 238 | 1,387.10 | 0.87 | 86.37 (spine + KV exceed host memory) | 1.94 | 0.7 | - | 3 | stream (K=4) |
+| 8x | Llama-3.1-405B (dense) | Tier 2 | CPTC-2b | 153 | 657.85 | 0.87 | 86.37 (spine + KV exceed host memory) | 1.94 | 1.3 | 4.1 | 3 | compute (K=4) |
+| 8x | Llama-3.1-405B (dense) | Tier 3 | CPTC-2b | 153 | 657.85 | 0.87 | 86.37 (spine + KV exceed host memory) | 1.94 | 1.3 | 4.1 | 33 | compute (K=512) |
+| 16x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 1 | IQ4_XS | 1,386 | 91.62 | 0.41 | 43.18 (spine + KV exceed host memory) | 1.15 | 7.3 | - | 11 | stream (K=4) |
+| 16x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 2 | CPTC-2b | 684 | 43.88 | 0.41 | 43.18 (spine + KV exceed host memory) | 1.15 | 11.3 | 12.4 | 23 | stream (K=4) |
+| 16x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 3 | CPTC-2b | 684 | 43.88 | 0.41 | 43.18 (spine + KV exceed host memory) | 1.15 | 11.3 | 12.4 | 159 | stream (K=512) |
 | 16x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 1 | IQ4_XS | 513 | 40.25 | 0.27 | 11.85 | 0.75 | 18.8 | - | 26 | stream (K=4) |
 | 16x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 2 | CPTC-2b | 252 | 19.28 | 0.27 | 11.85 | 0.75 | 31.1 | 33.9 | 53 | stream (K=4) |
 | 16x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 3 | CPTC-2b | 252 | 19.28 | 0.27 | 11.85 | 0.75 | 31.1 | 33.9 | 424 | stream (K=512) |
@@ -363,9 +481,9 @@ Hosts considered:
 | 16x | Qwen4-35B-A3B | Tier 1 | IQ4_XS | 18 | 1.93 | 0.11 | 1.51 | 0.44 | 251.1 | - | 525 | stream (K=4) |
 | 16x | Qwen4-35B-A3B | Tier 2 | CPTC-2b | 10 | 0.96 | 0.11 | 1.51 | 0.44 | 331.2 | 358.1 | 1,003 | stream (K=4) |
 | 16x | Qwen4-35B-A3B | Tier 3 | CPTC-2b | 10 | 0.96 | 0.11 | 1.51 | 0.44 | 331.2 | 358.1 | 7,780 | stream (K=512) |
-| 16x | Llama-3.1-405B (dense) | Tier 1 | IQ4_XS | 238 | 616.39 | 0.93 | 86.37 (KV does not fit) | 1.94 | 1.4 | - | 6 | stream (K=4) |
-| 16x | Llama-3.1-405B (dense) | Tier 2 | CPTC-2b | 153 | 292.33 | 0.93 | 86.37 (KV does not fit) | 1.94 | 2.6 | 8.0 | 7 | compute (K=4) |
-| 16x | Llama-3.1-405B (dense) | Tier 3 | CPTC-2b | 153 | 292.33 | 0.93 | 86.37 (KV does not fit) | 1.94 | 2.6 | 8.0 | 59 | compute (K=512) |
+| 16x | Llama-3.1-405B (dense) | Tier 1 | IQ4_XS | 238 | 616.39 | 0.93 | 86.37 (spine + KV exceed host memory) | 1.94 | 1.4 | - | 6 | stream (K=4) |
+| 16x | Llama-3.1-405B (dense) | Tier 2 | CPTC-2b | 153 | 292.33 | 0.93 | 86.37 (spine + KV exceed host memory) | 1.94 | 2.6 | 8.0 | 7 | compute (K=4) |
+| 16x | Llama-3.1-405B (dense) | Tier 3 | CPTC-2b | 153 | 292.33 | 0.93 | 86.37 (spine + KV exceed host memory) | 1.94 | 2.6 | 8.0 | 59 | compute (K=512) |
 <!-- /TABLE -->
 
 Reading the Kimi K2.5 row on 16 dies: 40 ms of the 53 ms token is the pool streaming 8 experts x 60
@@ -378,12 +496,14 @@ term, which is why the second configuration (16 channels) wins by the bandwidth 
 <!-- TABLE:placement -->
 | Dies | Model | E[busiest die experts/layer] whole-expert | experts/die/layer sliced | pool ms sliced | pool ms whole-expert | tok/s sliced | tok/s whole-expert |
 |---|---|---|---|---|---|---|---|
+| 8x | Kimi K3.1 Pro (2.8T MoE, flagship case) | 4.20 | 2.00 | 206.18 | 431.28 | 4.0 | 2.1 |
 | 8x | Kimi K2.5 (K2 architecture, 1T MoE) | 2.60 | 1.00 | 90.58 | 232.60 | 9.7 | 4.1 |
 | 8x | DeepSeek-V3 / R1 (671B MoE) | 2.60 | 1.00 | 90.95 | 228.24 | 9.1 | 4.1 |
 | 8x | Qwen3-235B-A22B | 2.60 | 1.00 | 59.70 | 155.06 | 14.2 | 6.0 |
 | 8x | GLM-5.3-Flash (owner's live 2-bit model) | 2.60 | 1.00 | 34.14 | 88.66 | 25.1 | 10.6 |
 | 8x | Qwen3-Next-80B-A3B | 3.02 | 1.25 | 6.35 | 15.34 | 115.0 | 56.5 |
 | 8x | Qwen4-35B-A3B | 2.60 | 1.00 | 4.34 | 11.27 | 156.9 | 75.2 |
+| 16x | Kimi K3.1 Pro (2.8T MoE, flagship case) | 3.08 | 1.00 | 91.62 | 280.49 | 7.3 | 3.1 |
 | 16x | Kimi K2.5 (K2 architecture, 1T MoE) | 2.06 | 0.50 | 40.25 | 163.76 | 18.8 | 5.7 |
 | 16x | DeepSeek-V3 / R1 (671B MoE) | 2.06 | 0.50 | 40.42 | 159.81 | 17.0 | 5.6 |
 | 16x | Qwen3-235B-A22B | 2.06 | 0.50 | 26.53 | 109.46 | 26.9 | 8.3 |
@@ -443,6 +563,9 @@ not the limit at this context; at 128k it is.
 <!-- TABLE:decode_fpga -->
 | Dies | Model | Tier | Experts | GiB | pool ms | sync ms | pool spine+KV ms | link ms | K=1 tok/s | MTP K=3 tok/s (a=0.84) | Prefill tok/s (512 chunk) | Prefill bound |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 1 | IQ4_XS | 1,386 | 206.18 | 0.36 | 319.99 (weights + KV exceed the pool) | 0.00 | 1.9 | - | 5 | stream (K=4) |
+| 8x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 2 | CPTC-2b | 684 | 98.76 | 0.36 | 319.99 | 0.00 | 2.4 | 2.6 | 10 | stream (K=4) |
+| 8x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 3 | CPTC-2b | 684 | 98.76 | 0.36 | 319.99 | 0.00 | 2.4 | 2.6 | 82 | stream (K=512) |
 | 8x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 1 | IQ4_XS | 513 | 90.58 | 0.24 | 87.81 | 0.00 | 5.6 | - | 12 | stream (K=4) |
 | 8x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 2 | CPTC-2b | 252 | 43.39 | 0.24 | 87.81 | 0.00 | 7.6 | 8.3 | 24 | stream (K=4) |
 | 8x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 3 | CPTC-2b | 252 | 43.39 | 0.24 | 87.81 | 0.00 | 7.6 | 8.3 | 218 | stream (K=512) |
@@ -464,6 +587,9 @@ not the limit at this context; at 128k it is.
 | 8x | Llama-3.1-405B (dense) | Tier 1 | IQ4_XS | 238 | 1,387.10 | 0.87 | 640.09 | 0.00 | 0.5 | - | 3 | stream (K=4) |
 | 8x | Llama-3.1-405B (dense) | Tier 2 | CPTC-2b | 153 | 657.85 | 0.87 | 640.09 | 0.00 | 0.8 | 2.3 | 3 | compute (K=4) |
 | 8x | Llama-3.1-405B (dense) | Tier 3 | CPTC-2b | 153 | 657.85 | 0.87 | 640.09 | 0.00 | 0.8 | 2.3 | 33 | compute (K=512) |
+| 16x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 1 | IQ4_XS | 1,386 | 91.62 | 0.41 | 142.19 (weights + KV exceed the pool) | 0.00 | 4.3 | - | 11 | stream (K=4) |
+| 16x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 2 | CPTC-2b | 684 | 43.88 | 0.41 | 142.19 | 0.00 | 5.4 | 5.9 | 23 | stream (K=4) |
+| 16x | Kimi K3.1 Pro (2.8T MoE, flagship case) | Tier 3 | CPTC-2b | 684 | 43.88 | 0.41 | 142.19 | 0.00 | 5.4 | 5.9 | 159 | stream (K=512) |
 | 16x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 1 | IQ4_XS | 513 | 40.25 | 0.27 | 39.02 | 0.00 | 12.6 | - | 26 | stream (K=4) |
 | 16x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 2 | CPTC-2b | 252 | 19.28 | 0.27 | 39.02 | 0.00 | 17.1 | 18.6 | 53 | stream (K=4) |
 | 16x | Kimi K2.5 (K2 architecture, 1T MoE) | Tier 3 | CPTC-2b | 252 | 19.28 | 0.27 | 39.02 | 0.00 | 17.1 | 18.6 | 424 | stream (K=512) |
@@ -579,7 +705,8 @@ rates used above rest on the same IP's 4-rank LRDIMM validation with the stock 3
   every expert once per step for all columns may do better. Measure once the K-column verify exists.
 - Tier 3 clock and packing (500 MHz, two products per DSP48E2) are to be proven by the packed-DSP core
   build, not assumed.
-- Add GLM-5 (full) and Kimi K3 to the roster when their configs are public.
+- Add GLM-5 (full) when its config is public; replace the Kimi K3.1 Pro geometry taken from the brief
+  with the published config and re-run the anchors (file size, bytes per token).
 
 ## Reproduce
 
