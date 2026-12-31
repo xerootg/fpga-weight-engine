@@ -11,7 +11,7 @@ version, table or page); `[measured: Vivado 2026.1 probe]` is what the Vivado 20
 PG150 v1.4) or the device database actually accepted on the bench box in a projectless in-memory run (scripts in
 `hw/scripts/ku5p-board-probe/`); `[market: …]` is a distributor or manufacturer page seen on 2026-12-30;
 `[assumption: …]` is not verified. Derived numbers (GB/s, GiB, byte groups, configuration times) are recomputed by
-`hw/scripts/ku5p-board-probe/tables.py`; IP outputs in §10 are copied from the probe logs
+`hw/scripts/ku5p-board-probe/tables.py`; IP outputs in §10 are transcribed from the probe logs, which are not shipped; re-run the scripts to regenerate them
 (one definition per metric), not typed by hand. Peak GB/s means data bits × transfer rate, decimal gigabytes;
 the measured MIG read efficiency on the current board is 72% of that ([mig-ddr4.md](hw-library/mig-ddr4.md)).
 
@@ -43,7 +43,7 @@ The ceiling, per XCKU5P, through one MIG controller (3 of the 4 HP banks):
 | Two controllers on one die | Yes, 16 byte groups allow 64-bit + 16-bit or 2 × 32-bit, never 2 × 64-bit | §5 [calc: pin-group arithmetic; a two-controller instantiation was not probed] |
 
 The blade (§8): four XCKU5P-2FFVB676, one or two SO-DIMM sockets each, one M.2 NVMe per die on the PCIe hard block
-as a Gen3 x4 root port, two on-board 100G Aurora links per die forming a ring, one QSFP28 per die, no CPU on the
+as a Gen3 x4 root port, two on-board 100G Aurora links per die forming a ring, one 100GbE QSFP28 per die (a one-die board adds a second cage for the Aurora chain link, §8.2), no CPU on the
 board, tethered by one 100G cable to the XCKU5P card in the host. Aggregate with four dies and one 32 GB stick
 each: 128 GiB and 68.3 GB/s; with two sticks each: 256 GiB and 51.2 GB/s; a used Alveo U200 / BCU1525 is
 64 GiB and 76.8 GB/s (§8.1). The single biggest line in the BOM is the FPGA itself: XCKU5P-2FFVB676E is about
@@ -97,13 +97,13 @@ All rows [measured: Vivado 2026.1 probe on xcku5p-ffvb676-2-e, `ddr4:2.2`, `vali
 | Setting | Accepted on XCKU5P | Note |
 |---|---|---|
 | Memory type | Components, SODIMMs, UDIMMs, RDIMMs, LRDIMMs | |
-| Data width, components | 8, 16, 32, 64, 72 (x8 and x16); x4 components 8-32 only and no AXI [datasheet: IP rules file `ddr4_custom_part_rc.csv`; x4 not validated, §10.2] | 80 is rejected even though PG150 lists 80 for components in general [datasheet: PG150 v1.4 p. 18] |
+| Data width, components | 8, 16, 32, 64, 72 (x8 and x16); x4 components 8-32 only and no AXI [rules: the IP's own custom-part rule set, which Vivado echoes on a bad CSV; x4 not validated, §10.2] | 80 is rejected even though PG150 lists 80 for components in general [datasheet: PG150 v1.4 p. 18] |
 | Data width, modules | 64, 72 | |
 | Ranks | components 1 (or 2 for TwinDie parts), DIMMs 1 or 2, LRDIMM 2 or 4 | PG150 Table 116: no quad-rank DDR4 RDIMM; LRDIMM 4R allowed [datasheet: PG150 v1.4 pp. 236-238] |
 | Dual slot | SODIMM/UDIMM/RDIMM with 1R or 2R modules; LRDIMM 4R dual slot on UltraScale+ | §4.3 for the measured result |
 | Clamshell | Components, single rank only; CS width becomes 2, rank width stays 1 | capacity unchanged |
 | 3DS | RDIMM with StackHeight 2 or 4; `ddr4_c[1:0]` pins added; AXI width grows by log2(stack) | 128 GB M393AAK40B41-CTC: AXI 37 bits |
-| Row / address bits | row 14-18; A17 (18 address pins) only for x4 devices | 16 Gb x4 needs 18 rows; x8/x16 16 Gb need 17 [datasheet: IP rules file; the row-18 RDIMM and LRDIMM customs in §10.3 exercise it] |
+| Row / address bits | row 14-18; A17 (18 address pins) only for x4 devices | 16 Gb x4 needs 18 rows; x8/x16 16 Gb need 17 [rules: IP custom-part rule set; the row-18 RDIMM and LRDIMM customs in §10.3 exercise it] |
 | AXI address width | log2(ranks) + log2(stack) + row + col + bank + bg + log2(payload) − 3, maximum 37 = 128 GiB | [datasheet: PG150 Table 59] |
 | Custom part | CSV via `C0.DDR4_CustomParts`; a 16 Gb monolithic x8 part (row 17) validates; AXI 34 bits at 64-bit = 16 GiB | no stock 16 Gb monolithic part is in the IP's list |
 | Minimum period accepted | 1R components 750 ps (2666); clamshell 750; ≥ 6 TwinDie 2R components 938 (2133); 2R SODIMM/RDIMM 938; 128 GB 3DS RDIMM 938; 4R LRDIMM single slot 833 (2400) | agrees with DS922 Table 27 and its notes 2-5 |
@@ -314,7 +314,11 @@ its own region or up to two regions away, so 225, 226 or 227 [datasheet: PG203, 
 | 224 | X0Y0-3 | **PCIe Gen3 x4 root port → one M.2 NVMe** (3.9 GB/s raw, ~3.5 GB/s on a 970 EVO Plus class drive) | FMC (unused) |
 | 225 | X0Y4-7 | ring link A: Aurora 64B66B 4 × 25.78 = 100 Gb/s payload (12.5 GB/s) to the left neighbour | PCIe lanes 4-7 |
 | 226 | X0Y8-11 | ring link B to the right neighbour | PCIe lanes 0-3 |
-| 227 | X0Y12-15 | **QSFP28, CMAC 100GbE + RS-FEC** (or Aurora) to the next blade or to the host card | QSFP28 (verified 2026-12-30) |
+
+On a one-die board (Spin 1, §8.9) there is no neighbour on the PCB, so the quad 226 ring link leaves through a
+second QSFP28 cage as Aurora, which is how one-die boards chain; the CMAC port on quad 227 stays the only Ethernet
+port per die.
+| 227 | X0Y12-15 | **QSFP28, CMAC 100GbE + RS-FEC** (or Aurora) to the next blade or to the host card | QSFP28 (assumed in the board notes, not yet exercised) |
 
 Per-die link budget [tables.py]: one quad at 25.78125 Gb/s = 103.1 Gb/s raw, 100.0 Gb/s after 64b/66b,
 12.5 GB/s; two quads 25 GB/s. Four dies in a ring with one QSFP28 each gives 400 Gb/s of external I/O; the
