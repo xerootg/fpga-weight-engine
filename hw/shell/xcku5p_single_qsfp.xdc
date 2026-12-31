@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Silicon-verified QSFP28 GTY Quad 227 + 3.3V management constraints for XCKU5P_SINGLE_QSFP
 # (xcku5p-ffvb676-2-i). Verified on live hardware via pull-up/pull-down input probing,
-# SFF-8636 I2C alarm-mask IntL toggling, Page 03h hardware LP_MODE gating, and CMACE4_X0Y0 QPLL0 lock.
+# SFF-8636 I2C alarm-mask IntL toggling, Page 03h hardware LP_MODE gating, and Quad 227 QPLL0 lock.
 #
 # High-speed SERDES:
-#   - GTY Quad 227: GTYE4_CHANNEL_X0Y12..X0Y15 (Clock Region X3Y3, co-located with CMACE4_X0Y0)
+#   - GTY Quad 227: GTYE4_CHANNEL_X0Y12..X0Y15 (Clock Region X3Y3)
 #     RX0..3 P/N: D2/D1, C4/C3, B2/B1, A4/A3
 #     TX0..3 P/N: F7/F6, E5/E4, D7/D6, B7/B6
 #   - Reference clock: MGTREFCLK0_227 on K7 (P) / K6 (N) = 156.250000 MHz (measured 156.249712 MHz)

@@ -144,21 +144,24 @@ cmd_run() {
   printf 'pid %s user %s since %s label %s\n' "$$" "$(id -un)" "$(date '+%F %T')" "$label" >"$HOLDER"
   log "LOCK  $label"
 
-  if [ $card -eq 1 ]; then
-    local u; u=$(card_users)
-    if [ -n "$u" ]; then
-      log "refusing: the card is open elsewhere:"$'\n'"$u"
-      : >"$HOLDER"; exit 3
-    fi
-  fi
-
   local was_active=0
   [ "$(serve_state)" = active ] && was_active=1
   if [ $keep_serve -eq 0 ]; then
     log "stopping $UNIT"
     sudo systemctl stop "$UNIT"
-    # Give the GPU driver a moment to release VRAM.
+    # Give the GPU/XDMA handles a moment to close cleanly.
     sleep 3
+  fi
+
+  if [ $card -eq 1 ]; then
+    local u; u=$(card_users)
+    if [ -n "$u" ]; then
+      log "refusing: the card is open elsewhere:"$'\n'"$u"
+      if [ $restore -eq 1 ] && [ $keep_serve -eq 0 ] && [ $was_active -eq 1 ]; then
+        restore_serve || true
+      fi
+      : >"$HOLDER"; exit 3
+    fi
   fi
 
   local rc

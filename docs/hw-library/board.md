@@ -12,7 +12,7 @@ Source tags as in [README.md](README.md). Pin facts come from the
 | PCIe (edge) | Gen3 x8 wired: GTY quads 225 (lanes 4–7) and 226 (lanes 0–3), refclk on P7, PERST# on K9 | [measured: fpga_sio `XCKU5P_SINGLE_QSFP/constraints/pcie.xdc`] |
 | PCIe as trained in seattle-4 | **Gen3 x4** (8 GT/s): "31.504 Gb/s available PCIe bandwidth, limited by 8.0 GT/s PCIe x4 link at 0000:00:1c.0 (capable of 63.008 Gb/s with 8.0 GT/s PCIe x8 link)" | [measured: seattle-4 kernel log, 2026-12-10 00:58] |
 | PCIe hard block | PCIE40E4_X0Y0, clock region X3Y0 | [measured: Vivado site query `~/lab/sitequery/q.log`, 2026-12-10] |
-| QSFP28 cage | 1; **GTY Quad 227** (`GTYE4_CHANNEL_X0Y12..X0Y15` in clock region `X3Y3`, co-located with `CMACE4_X0Y0`), **`156.250000 MHz` refclk on `MGTREFCLK0_227` (`K7`/`K6`, measured `156.249712 MHz`)**; 3.3V management pins on HD Banks 86/87: `SCL=A9`, `SDA=H9`, `MOD_SEL_L=J9`, `RESET_L=A10`, `LP_MODE=E11`, `INTERRUPT_L=C9`, `MOD_PRSN_L=C14` (`hw/shell/xcku5p_single_qsfp.xdc`) | [measured: volatile-JTAG refclk counter + open-drain SFF-8636 I2C/GPIO probes, 2026-12-30] |
+| QSFP28 cage | 1; **GTY Quad 227** (`GTYE4_CHANNEL_X0Y12..X0Y15` in clock region `X3Y3`), **`156.250000 MHz` refclk on `MGTREFCLK0_227` (`K7`/`K6`, measured `156.249712 MHz`)**; 3.3V management pins on HD Banks 86/87: `SCL=A9`, `SDA=H9`, `MOD_SEL_L=J9`, `RESET_L=A10`, `LP_MODE=E11`, `INTERRUPT_L=C9`, `MOD_PRSN_L=C14` (`hw/shell/xcku5p_single_qsfp.xdc`) | [measured: volatile-JTAG refclk counter + open-drain SFF-8636 I2C/GPIO probes, 2026-12-30] |
 | JTAG | Digilent FT232H cable to `hw_server` (`localhost:3121`) | [measured: hardware manager session] |
 | Configuration | `MT25QU128` 1.8V QSPI x4 boot flash (plus volatile JTAG override) | [measured: `XCKU5P_SINGLE_QSFP/constraints/qaudspi.xdc`] |
 | FMC 12 V warning | Board schematic connects `VDD12` (12 V) to FMC pin `C39` (which VITA 57.1 defines as `3P3V`); plugging an FMC mezzanine that ties `C39` to its 3.3 V rail shorts 12 V to 3.3 V | [source: Chester Gillon `Notes_about_XCKU5P_Board.md` section 3] |
@@ -32,10 +32,12 @@ Source tags as in [README.md](README.md). Pin facts come from the
 PCIe pins and channels agree: `pcie.xdc` puts RX lanes 0–3 on F2, H2, K2, M2 (channels X0Y11..X0Y8) and lanes 4–7
 on P2, T2, V2, Y2 (X0Y7..X0Y4).
 
-**100G link placement verified on Quad 227.** PG203 requires the CAUI-4 lanes to come from one quad in the CMAC's
-clock region or up to two regions above or below [datasheet: PG203, CMAC/GT selection rules]. Quad 227 (`X0Y12..X0Y15`)
-shares clock region `X3Y3` directly with `CMACE4_X0Y0` and has a live `156.25 MHz` differential oscillator on
-`MGTREFCLK0_227` (`K7`/`K6`, measured `156,249,712 Hz` against the `100.000 MHz` `H23`/`H24` system clock).
+**100G link placement verified on Quad 227.** Quad 227 (`X0Y12..X0Y15` in clock region `X3Y3`) has a live `156.25 MHz`
+differential oscillator on `MGTREFCLK0_227` (`K7`/`K6`, measured `156,249,712 Hz` against the `100.000 MHz` `H23`/`H24`
+system clock). The M7 unified shell (`hw/shell/m7_qsfp_100g_build.tcl`, `hw/rtl/fwe_qsfp_100g.sv`) drives all 4 lanes at
+exact `25.78125 Gbps/lane` (`103.125 Gbps` aggregate) using Vivado BASIC-licensed `gtwizard_ultrascale:1.7` fractional-N
+`QPLL0` (`N = 82.5`) + GTYE4's hard Asynchronous 64B/66B Gearbox (`390.625 MHz` `tx_usrclk2`/`rx_usrclk2`) mapped at
+`BAR0 + 0x5000`.
 
 ## QSFP28 3.3V management pin map (`XCKU5P_SINGLE_QSFP`)
 
