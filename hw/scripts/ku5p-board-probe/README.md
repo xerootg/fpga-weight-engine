@@ -14,6 +14,8 @@ CSV files in a scratch directory and export `PROBE_DIR` pointing at it. They onl
 | `05_pcie_quads_cmac.tcl` | which GTY quad the root port accepts per width; whether the CMAC generates under the Basic licence |
 | `custom_parts.csv` | custom memory parts that the IP accepts (PG150 / AR 63462 format) |
 | `custom_parts_all_including_invalid.csv` | the same plus the rows the rule set rejects, and one accepted row for a die that does not exist (see report §10.3) |
+| `06_lrdimm_64gb_4rx4.tcl` | the 64 GB 4Rx4 8 Gb-DDP LRDIMM, one and two slots, 512-bit AXI (scale-out study §11) |
+| `prove_1tb_cluster.py` | every table of `docs/ku5p-1tb-scaleout-study.md`; `test` runs the calibration proofs, `write`/`check` fill and verify the doc's table blocks |
 | `tables.py` | the derived numbers (GB/s, GiB, byte groups, configuration times) |
 | `cp_ok.csv`, `cp_CUSTOM_*.csv` | the exact per-run inputs of probe 4 (`04_sodimm_custom_parts.tcl` reads them from `$PROBE_DIR`) |
 
