@@ -1,7 +1,10 @@
 # Weight formats: IQ4_XS and trellis candidates
 
 What each format costs to decode on the KU5P, and whether a CPU reference exists for bit-exact refgen. Source tags
-as in [README.md](README.md): `[datasheet: …]` covers papers and upstream code as well as vendor documents.
+as in [README.md](README.md): `[datasheet: …]` is vendor documents only; `[paper: …]` cites the arXiv papers listed in
+[references.md](references.md) (CPTC = arXiv:2611.22019, QTIP = arXiv:2406.11235, XOR-Trellis = arXiv:2610.00432);
+`[code: …]` cites ggml, ik_llama.cpp or the papers' reference code. Retagged 2026-12-30; the citations themselves are
+unchanged and the numbers inside them were not re-checked.
 
 **Research direction.** A related-work survey (owner, 2026-12-10) found no FPGA implementation of trellis-quantized
 LLM weight decoding; all published results target GPUs or, for CPTC, a custom accelerator (Trainium 4). This is the
@@ -11,9 +14,9 @@ project's main research direction. **M1 is not changed by anything here; this fi
 
 | Item | Value | Source |
 |---|---|---|
-| Block | 256 weights: fp16 `d`, 16-bit `scales_h`, 4 B `scales_l`, 128 B of 4-bit indices = 136 B | [datasheet: ggml `block_iq4_xs`] |
+| Block | 256 weights: fp16 `d`, 16-bit `scales_h`, 4 B `scales_l`, 128 B of 4-bit indices = 136 B | [code: ggml `block_iq4_xs`] |
 | Bits per weight | 4.25 | 136 × 8 / 256 |
-| Decode | index → one of 16 int8 values (`kvalues_iq4nl`); 6-bit sub-block scale per 32 weights | [datasheet: ggml] |
+| Decode | index → one of 16 int8 values (`kvalues_iq4nl`); 6-bit sub-block scale per 32 weights | [code: ggml `kvalues_iq4nl`] |
 | Engine hot path | 64 weights per 32-byte beat; `dot64` does 64 int8 × int8 products in fabric, 0 DSPs | [measured: `util_hier.rpt`, 2026-12-09] |
 | Bit-exact reference | ggml AVX2 `vec_dot_iq4_xs_q8_K`; M1 matches it on 24/24 Verilator runs and 103M random fp32_fma vectors | [measured: M1 verification, HANDOFF-2026-12-09] |
 
@@ -32,18 +35,18 @@ project's main research direction. **M1 is not changed by anything here; this fi
 
 - **Bitshift trellises (CPTC, QTIP, XOR-Trellis):** a trellis with L-bit state, K bits per weight and V weights per
   step advances K·V bits per step. The state for step *m* is the L-bit (here 16-bit) window of the code bitstream at
-  bit *m·K·V*, and each step emits V weights [datasheet: QTIP arXiv:2406.11235 §3.1; CPTC arXiv:2611.22019 §3.2].
+  bit *m·K·V*, and each step emits V weights [paper: QTIP arXiv:2406.11235 §3.1; CPTC arXiv:2611.22019 §3.2].
   - **Scalar decoders (V = 1):** CPTC, QTIP 1MAD and 3INST, XOR-Trellis. One weight per step; windows every K bits.
   - **Vector decoder (V = 2):** QTIP HYB. Two weights per step; windows every 2K bits, so a beat holds half as many
-    decoder steps as weights [datasheet: QTIP §3.1.2; reference code builds transitions with `K * V`].
+    decoder steps as weights [paper: QTIP §3.1.2] [code: QTIP reference, `K * V` transitions].
   - Every step of a 256-bit beat can be decoded at once, each decoder taking a fixed slice of the beat plus L − K·V
     bits carried over from the previous beat. Tail-biting blocks also need the block's first L − K·V bits at the
     block's end.
 - **IQ*_KT:** each group of weights has its own seed, and weight *j* of the group is `seed · A^j mod 2^32` with
-  A = 0xCBAC1FED [datasheet: ik_llama `convert.cu` `trellis_next_int`].
+  A = 0xCBAC1FED [code: ik_llama `convert.cu` `trellis_next_int`].
   - Group sizes in the current code: **IQ2_KT and IQ3_KT, 8 weights per seed** (one 16-bit `ql` seed plus 4096,
     loop `j < 8`). **IQ4_KT, 4 weights per seed**, two seeds per 8 weights (15-bit index plus an offset of 4096 or
-    36,864, loop `j < 4`) [datasheet: `dequantize_group_iq2t`, `dequantize_block_iq3_kt`, `dequantize_block_iq4_kt`].
+    36,864, loop `j < 4`) [code: ik_llama `dequantize_group_iq2t`, `dequantize_block_iq3_kt`, `dequantize_block_iq4_kt`].
     PR #113's "IQ3_KT: groups of 4, L=12" describes the earlier version.
   - The serial chain in the code becomes one multiply by a per-position constant, so all weights of a group decode in
     parallel without restarting the recurrence mid-group.
@@ -52,12 +55,12 @@ project's main research direction. **M1 is not changed by anything here; this fi
 
 | Format | Per decoded value | Output | Stated in |
 |---|---|---|---|
-| **CPTC** (Q=6, L=16) | `x0 = top6(a0·q mod 2^16)`, `x1 = top6(a1·q mod 2^16)`, `i = x0 + x1` (7 bits), `T[i]` through a mirror fold into a 64-entry, 64-byte half table | 1 byte: E2M5, or INT8 at no cost up to K=4 (0.03 bits at K=6) | [datasheet: CPTC Alg. 1, Fig. 2, §3.3] |
-| **QTIP 1MAD** | 32-bit LCG `a·x + b` on the 16-bit state; sum of the 4 bytes; scale `(x − 510)/147.8` | 11-bit signed integer before scaling | [datasheet: QTIP Alg. 1] |
-| **QTIP 3INST** | 32-bit LCG; XOR each 16-bit half with an FP16 magic constant; FP16 add of the halves | FP16 | [datasheet: QTIP Alg. 2] |
-| **QTIP HYB** (Q=9, V=2) | `X² + X`; 9 bits index a 512 × 2 FP16 table (2 KiB); sign flip from bit 15; **2 weights per decode** | 2 × FP16 (table fine-tunable) | [datasheet: QTIP Alg. 3, §3.1.2] |
-| **XOR-Trellis** (K=2) | 4 masked parities of the 14-bit history (masks 0x1089, 0x2112, 0x0A24, 0x2441) choose one of 4 fixed FP4 palettes and permute the 2-bit branch; palette lookup | FP4; every palette value is a multiple of 0.5, so ×2 gives a 5-bit integer, −12..12 | [datasheet: XOR-Trellis arXiv:2610.00432 §3.3, Eq. 2] |
-| **IQ*_KT** | `val = seed · A^j mod 2^32` (seed ≤ 17 bits); sum of the four 6-bit fields of `val & 0x3f3f3f3f`, minus 126; IQ3_KT takes the absolute value and a sign bit | int8, −126..126 | [datasheet: ik_llama `convert.cu`; PR #505] |
+| **CPTC** (Q=6, L=16) | `x0 = top6(a0·q mod 2^16)`, `x1 = top6(a1·q mod 2^16)`, `i = x0 + x1` (7 bits), `T[i]` through a mirror fold into a 64-entry, 64-byte half table | 1 byte: E2M5, or INT8 at no cost up to K=4 (0.03 bits at K=6) | [paper: CPTC Alg. 1, Fig. 2, §3.3] |
+| **QTIP 1MAD** | 32-bit LCG `a·x + b` on the 16-bit state; sum of the 4 bytes; scale `(x − 510)/147.8` | 11-bit signed integer before scaling | [paper: QTIP Alg. 1] |
+| **QTIP 3INST** | 32-bit LCG; XOR each 16-bit half with an FP16 magic constant; FP16 add of the halves | FP16 | [paper: QTIP Alg. 2] |
+| **QTIP HYB** (Q=9, V=2) | `X² + X`; 9 bits index a 512 × 2 FP16 table (2 KiB); sign flip from bit 15; **2 weights per decode** | 2 × FP16 (table fine-tunable) | [paper: QTIP Alg. 3, §3.1.2] |
+| **XOR-Trellis** (K=2) | 4 masked parities of the 14-bit history (masks 0x1089, 0x2112, 0x0A24, 0x2441) choose one of 4 fixed FP4 palettes and permute the 2-bit branch; palette lookup | FP4; every palette value is a multiple of 0.5, so ×2 gives a 5-bit integer, −12..12 | [paper: XOR-Trellis arXiv:2610.00432 §3.3, Eq. 2] |
+| **IQ*_KT** | `val = seed · A^j mod 2^32` (seed ≤ 17 bits); sum of the four 6-bit fields of `val & 0x3f3f3f3f`, minus 126; IQ3_KT takes the absolute value and a sign bit | int8, −126..126 | [code: ik_llama `convert.cu`; PR #505] |
 
 ### Cost per decode lane on the KU5P
 
@@ -113,23 +116,23 @@ QTIP-3INST).
 
 | Format | ~2 bits | ~3 bits | ~4 bits | Setting |
 |---|---|---|---|---|
-| CPTC | KL 0.2202; W2 ppl 8.238 | KL 0.0387; 6.797 | KL 0.0095; 6.566 | Llama-3.1-8B-Instruct, YAQA pipeline (RHT), no fine-tuning; BF16 W2 6.502 [datasheet: CPTC Table 4] |
-| CPTC, **Qwen3.8-27B (our model)** | KL 0.2630; C4 7.192 | KL 0.1060; C4 6.870 | KL 0.0563; C4 6.817 | single preliminary run, YAQA pipeline, no fine-tuning; BF16 C4 6.800; HYB at the same rates: KL 0.3063 / 0.1175 / 0.0719 [datasheet: CPTC Table 22, App. C.5] |
-| QTIP 1MAD / 3INST | W2 7.05 / 6.82 | 5.38 / 5.40 | 5.17 / 5.17 | Llama-2-7B, context 4096, no fine-tuning; FP16 5.12 [datasheet: QTIP Table 3] |
-| QTIP HYB | W2 7.33 | 6.01 | 5.67 | Llama-3-8B, context 8192; BF16 5.54 [datasheet: QTIP Table 7] [assumption: with QuIP#-style fine-tuning, which QTIP's main results use; Table 3 is explicitly without] |
-| XOR-Trellis | W2 8.00; C4 11.34 (at 2.25 bpw) | not stated | not stated | Llama-3.1-8B, context 4096, no RHT, no fine-tuning; BF16 5.84 / 8.43; QTIP-3INST under the same setting 8.48 / 11.93 [datasheet: XOR-Trellis Table 1] |
-| IQ*_KT | IQ2_KT (2.125 bpw): ppl 6.36 against f16 4.94 (28.7% error) | not stated numerically (figure only) | not stated numerically ("on par" with the earlier IQ4_KT) | Llama-2-7B, llama.cpp perplexity, measured with the earlier 3INST-style decoder [datasheet: ik_llama PRs #113 and #505] |
+| CPTC | KL 0.2202; W2 ppl 8.238 | KL 0.0387; 6.797 | KL 0.0095; 6.566 | Llama-3.1-8B-Instruct, YAQA pipeline (RHT), no fine-tuning; BF16 W2 6.502 [paper: CPTC Table 4] |
+| CPTC, **Qwen3.8-27B (our model)** | KL 0.2630; C4 7.192 | KL 0.1060; C4 6.870 | KL 0.0563; C4 6.817 | single preliminary run, YAQA pipeline, no fine-tuning; BF16 C4 6.800; HYB at the same rates: KL 0.3063 / 0.1175 / 0.0719 [paper: CPTC Table 22, App. C.5] |
+| QTIP 1MAD / 3INST | W2 7.05 / 6.82 | 5.38 / 5.40 | 5.17 / 5.17 | Llama-2-7B, context 4096, no fine-tuning; FP16 5.12 [paper: QTIP Table 3] |
+| QTIP HYB | W2 7.33 | 6.01 | 5.67 | Llama-3-8B, context 8192; BF16 5.54 [paper: QTIP Table 7] [assumption: with QuIP#-style fine-tuning, which QTIP's main results use; Table 3 is explicitly without] |
+| XOR-Trellis | W2 8.00; C4 11.34 (at 2.25 bpw) | not stated | not stated | Llama-3.1-8B, context 4096, no RHT, no fine-tuning; BF16 5.84 / 8.43; QTIP-3INST under the same setting 8.48 / 11.93 [paper: XOR-Trellis Table 1] |
+| IQ*_KT | IQ2_KT (2.125 bpw): ppl 6.36 against f16 4.94 (28.7% error) | not stated numerically (figure only) | not stated numerically ("on par" with the earlier IQ4_KT) | Llama-2-7B, llama.cpp perplexity, measured with the earlier 3INST-style decoder [code: ik_llama PRs #113 and #505] |
 
 ### System costs beyond the decoder
 
 - **Hadamard rotations.** CPTC's and QTIP's reported results use random Hadamard transforms (RHT, incoherence
   processing), so activations must be rotated on the way in and outputs on the way out. For Qwen3.8-27B the
   17,408-wide MLP dimension has no power-of-two Hadamard; CPTC uses an order-68 Paley construction
-  [datasheet: CPTC App. C.5]. [assumption: this can stay on the CPU, which produces and consumes the activation
+  [paper: CPTC App. C.5]. [assumption: this can stay on the CPU, which produces and consumes the activation
   vectors, at O(n log n) adds per vector.] XOR-Trellis's headline results are rotation-free, and IQ*_KT uses
   per-block scales with no rotation.
 - **Encoders.** All of these need a Viterbi search to quantize (CPTC under two minutes for an 8B model on one GPU
-  [datasheet: CPTC §5.3]; IQ*_KT 2.5–4.5 minutes for Llama-3.1-8B on a 32-core CPU [datasheet: ik_llama PR #113]).
+  [paper: CPTC §5.3]; IQ*_KT 2.5–4.5 minutes for Llama-3.1-8B on a 32-core CPU [code: ik_llama PR #113]).
   Offline, once per model.
 
 ### First reading
