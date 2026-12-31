@@ -19,7 +19,7 @@ row("A soldered", "clamshell, any width", 8, 16, 64, 1, 2666, "Vivado accepted 7
 # Topology B: modules
 row("B SO-DIMM", "1 slot, 32 GB 2Rx8 16 Gb (laptop stick)", 8, 16, 64, 2, 2133, "DS922 T27 2-rank DIMM; Vivado min 938 ps", "primary choice")
 row("B SO-DIMM", "1 slot, 16 GB 1Rx8 16 Gb", 8, 16, 64, 1, 2400, "DS922 T27 1-rank DIMM; Vivado min 833 ps", "faster, half the capacity")
-row("B SO-DIMM", "2 slots, 2 x 32 GB 2Rx8 (stacked sockets)", 8, 16, 64, 4, 1600, "DS922 T27 4-rank DIMM row (note 5: 2 rank 2 slot)", "PENDING Vivado dual-slot check")
+row("B SO-DIMM", "2 slots, 2 x 32 GB 2Rx8 (stacked sockets)", 8, 16, 64, 4, 1600, "DS922 T27 4-rank DIMM row (note 5: 2 rank 2 slot)", "Vivado: min 1250 ps, AXI 36 (probe 4)")
 row("B SO-DIMM", "2 slots, 2 x 16 GB 1Rx8", 8, 16, 64, 2, 2133, "DS922 T27 note 4: 1 rank 2 slot = 2-rank rate", "")
 row("B UDIMM", "1 slot, 32 GB ECC 2Rx8", 8, 16, 64, 2, 2133, "DS922 T27 2-rank DIMM", "288-pin socket; same silicon as SO-DIMM")
 row("B RDIMM", "1 slot, 64 GB 2Rx4 16 Gb", 4, 16, 64, 2, 2133, "DS922 T27 2-rank DIMM; Vivado min 938 ps", "RCD on module; x4 RDIMM keeps AXI")
@@ -47,7 +47,7 @@ for lanes, rate, name in ((4, 25.78125, "one quad, 25.78125 Gb/s (-2 FFVB676)"),
     print(f"{name}: raw {raw:.1f} Gb/s, 64b/66b payload {pay:.1f} Gb/s = {pay/8:.2f} GB/s")
 pcie3x4 = 4*8*128/130/8
 print(f"PCIe Gen3 x4: {pcie3x4:.2f} GB/s raw payload; x8 {2*pcie3x4:.2f}; four dies x4 each = {4*pcie3x4:.1f} GB/s")
-# config time: KU5P bitstream bits (UG570 table) -> filled from agent; placeholder
+# config time: KU5P bitstream bits (UG570 table)
 bits = 123_449_056  # XCKU5P, UG570 Table 1-1
 for name, bps in (("SelectMAP x32 @ 60 MHz (0.85 V limit)", 32*60e6), ("slave serial @ 60 MHz", 60e6), ("QSPI x4 @ 60 MHz", 4*60e6), ("JTAG @ 30 MHz", 30e6)):
     print(f"config {name}: {bits/bps*1000:.0f} ms")

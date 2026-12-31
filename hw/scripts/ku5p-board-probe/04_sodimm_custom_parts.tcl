@@ -14,7 +14,7 @@ create_ip -name ddr4 -vendor xilinx.com -library ip -version 2.2 -module_name dd
 set ip [get_ips ddr4_t]
 setp $ip CONFIG.C0.DDR4_AxiSelection true CONFIG.C0.DDR4_TimePeriod 1250
 puts "=== LOAD valid custom CSV"
-setp $ip CONFIG.C0.DDR4_isCustom true CONFIG.C0.DDR4_CustomParts /tmp/ku5p_probe/cp_ok.csv
+setp $ip CONFIG.C0.DDR4_isCustom true CONFIG.C0.DDR4_CustomParts $::env(PROBE_DIR)/cp_ok.csv
 if {[catch {set_property CONFIG.C0.DDR4_MemoryPart NOPE $ip} e]} { puts "CUSTOM_PARTS_LOADED: [string range [string map {\n { }} $e] 0 600]" }
 set tests {
  {sodimm_custom_32GB_2Rx8_16Gb_1slot {C0.DDR4_MemoryType SODIMMs C0.DDR4_MemoryPart CUSTOM_SODIMM_2Rx8_16Gb_32GB C0.DDR4_DataWidth 64 C0.DDR4_Slot Single C0.DDR4_TimePeriod 938}}
@@ -43,12 +43,12 @@ foreach t $tests {
 puts "=== INVALID CSVs (expect rejection, want the reason)"
 foreach f {cp_CUSTOM_16Gb_x4_mono.csv cp_CUSTOM_SODIMM_2Rx8_32Gb_row18_64GB.csv cp_CUSTOM_SODIMM_4Rx8_16Gb_64GB.csv} {
   puts "--- $f"
-  setp $ip CONFIG.C0.DDR4_Slot Single CONFIG.C0.DDR4_TimePeriod 1250 CONFIG.C0.DDR4_MemoryType SODIMMs CONFIG.C0.DDR4_CustomParts /tmp/ku5p_probe/$f
+  setp $ip CONFIG.C0.DDR4_Slot Single CONFIG.C0.DDR4_TimePeriod 1250 CONFIG.C0.DDR4_MemoryType SODIMMs CONFIG.C0.DDR4_CustomParts $::env(PROBE_DIR)/$f
   if {[catch {set_property CONFIG.C0.DDR4_MemoryPart NOPE $ip} e]} { puts "  PARTS NOW: [string range [string map {\n { }} $e] 0 500]" }
 }
 puts "=== PORT LIST for custom SODIMM 2Rx8 dual slot"
-setp $ip CONFIG.C0.DDR4_CustomParts /tmp/ku5p_probe/cp_ok.csv CONFIG.C0.DDR4_MemoryType SODIMMs CONFIG.C0.DDR4_MemoryPart CUSTOM_SODIMM_2Rx8_16Gb_32GB CONFIG.C0.DDR4_DataWidth 64 CONFIG.C0.DDR4_Slot Dual CONFIG.C0.DDR4_TimePeriod 1250
+setp $ip CONFIG.C0.DDR4_CustomParts $::env(PROBE_DIR)/cp_ok.csv CONFIG.C0.DDR4_MemoryType SODIMMs CONFIG.C0.DDR4_MemoryPart CUSTOM_SODIMM_2Rx8_16Gb_32GB CONFIG.C0.DDR4_DataWidth 64 CONFIG.C0.DDR4_Slot Dual CONFIG.C0.DDR4_TimePeriod 1250
 show $ip
 if {[catch {generate_target instantiation_template [get_files -of_objects [get_ips ddr4_t] -filter {FILE_TYPE == IP}]} e]} { puts "GEN_FAIL $e" }
-foreach ff [glob -nocomplain -directory /tmp/ku5p_probe -types f .gen/*/*/*/ddr4_t/ddr4_t.veo .gen/*/*/*/*/ddr4_t/ddr4_t.veo .srcs/*/*/ddr4_t/ddr4_t.veo] { puts "VEO $ff"; set fh [open $ff]; set txt [read $fh]; close $fh; foreach l [split $txt \n] { if {[regexp {\.(c0_ddr4_|c0_sys_clk|sys_rst)} $l]} { puts "PORT [string trim $l]" } } }
+foreach ff [glob -nocomplain -directory $::env(PROBE_DIR) -types f .gen/*/*/*/ddr4_t/ddr4_t.veo .gen/*/*/*/*/ddr4_t/ddr4_t.veo .srcs/*/*/ddr4_t/ddr4_t.veo] { puts "VEO $ff"; set fh [open $ff]; set txt [read $fh]; close $fh; foreach l [split $txt \n] { if {[regexp {\.(c0_ddr4_|c0_sys_clk|sys_rst)} $l]} { puts "PORT [string trim $l]" } } }
 puts "=== DONE"

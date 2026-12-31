@@ -1,0 +1,2 @@
+Part type,Part name,Rank,StackHeight,CA Mirror,Data mask,Address width,Row width,Column width,Bank width,Bank group width,CS width,CKE width,ODT width,CK width,Memory speed grade,Memory density,Component density,Memory device width,Memory component width,Data bits per strobe,IO Voltages,Data widths,Ping pong datawidths,Min period,Max period,Model speed grade
+Components,CUSTOM_16Gb_x4_mono,1,1,0,0,18,18,10,2,2,1,1,1,1,075E,16Gb,16Gb,4,4,4,1.2V,"8,16,24,32","16,32",750,1600,DDR4_750_Timing

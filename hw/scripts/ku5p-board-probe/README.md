@@ -13,8 +13,9 @@ CSV files under `/tmp/ku5p_probe/` (or edit the paths). They only call `create_p
 | `04_sodimm_custom_parts.tcl` | SO-DIMM one and two slots with custom 16 Gb-based parts, invalid-part rejection reasons, generated port list |
 | `05_pcie_quads_cmac.tcl` | which GTY quad the root port accepts per width; whether the CMAC generates under the Basic licence |
 | `custom_parts.csv` | custom memory parts that the IP accepts (PG150 / AR 63462 format) |
-| `custom_parts_all_including_invalid.csv` | the same plus rows the rule set rejects, kept for the record |
-| `tables.py` | every number in the report's tables |
+| `custom_parts_all_including_invalid.csv` | the same plus the rows the rule set rejects, and one accepted row for a die that does not exist (see report §10.3) |
+| `tables.py` | the derived numbers (GB/s, GiB, byte groups, configuration times) |
+| `cp_ok.csv`, `cp_CUSTOM_*.csv` | the exact per-run inputs of probe 4 (`04_sodimm_custom_parts.tcl` reads them from `$PROBE_DIR`) |
 
 Gotchas: do not define a Tcl proc named `try` (Vivado's own apps use it and fail with "Unable to load Tcl app
 xilinx::xsim"); `get_iobanks` needs `open_io_design` after `set_property design_mode PinPlanning`; set
