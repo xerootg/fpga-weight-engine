@@ -86,7 +86,7 @@ FORMATS = {
     "IQ2_XS":   (2.31,  "no local KLD; in production as the expert tier of the owner's 2-bit GLM-5.3-Flash", "measured-live"),
     "IQ2_XXS":  (2.06,  "no local KLD; QTIP 2-bit (trellis) Llama-2-7B ppl 6.08 vs FP16 5.12 is the 2-bit reference", "literature"),
     "CPTC-2b":  (None,  "shipped codec; +0.87 dB SQNR over flat 2-bit Lloyd-Max; no KLD measured", "measured"),
-    "UD-IQ1_S": (1.61,  "effective bpw of the 594 GB Kimi K3 file with its Q6_K spine (derived below); served at 1.93 tok/s SSD-bound on the owner's DGX Spark", "measured-live"),
+    "UD-IQ1_S": (1.61,  "effective expert bpw FITTED so the Kimi K3 file with a Q6_K spine is 594 GB (nominal IQ1_S 1.56; the Unsloth mix lifts some tensors); served at 1.93 tok/s SSD-bound on the owner's DGX Spark", "fitted to a measured file size"),
     "MXFP4":    (4.25,  "native QAT format of Kimi K3.1 Pro: 4-bit mantissas, one 8-bit shared exponent per 32 (4.25 bpw); no requantisation loss", "literature"),
 }
 SPARK_GBS = 273.0                        # [measured] DGX Spark LPDDR5X streaming ceiling used in the squeeze ledger
@@ -198,9 +198,15 @@ class Model:
     def router_params(self) -> int:
         return self.moe_layers * self.hidden * self.experts
 
+    def latent_proj_params(self) -> int:
+        """Latent MoE: hidden -> latent before the experts and latent -> hidden after (per MoE layer)."""
+        if not self.expert_in or self.expert_in == self.hidden:
+            return 0
+        return self.moe_layers * 2 * self.hidden * self.expert_in
+
     def total_params(self) -> int:
         return (self.routed_params() + self.shared_params() + self.dense_ffn_params()
-                + self.attn_params() + self.embed_params() + self.router_params())
+                + self.attn_params() + self.embed_params() + self.router_params() + self.latent_proj_params())
 
     def dense_params(self) -> int:
         """Everything that is read for every token (stays at the dense format)."""
@@ -226,10 +232,10 @@ MODELS: list[Model] = [
     Model("Kimi K3.1 Pro (2.8T MoE, flagship case)", layers=93, hidden=7168, vocab=163840, moe_layers=92,
           experts=896, active=16, shared=2, expert_inter=3072, expert_in=3584, dense_layers=1, dense_inter=18432,
           attn="MLA", q_heads=96, q_lora=1536, kv_lora=512, qk_rope=64, qk_nope=128, v_dim=128,
-          mla_kv_elems=512 + 64, full_attn_layers=23, attn_extra_per_layer=300_000_000, spine_fmt="Q6_K",
+          mla_kv_elems=512 + 64, full_attn_layers=23, attn_extra_per_layer=250_000_000, spine_fmt="Q6_K",
           published_total_b=2800, published_active_b=104,
-          source="[brief] 93 layers, 896 experts top-16 + 2 shared, expert hidden 3072 in a 3584 latent, hidden 7168, 96 heads, KDA + gated DSA; [measured] 896 experts / 16 used; the per-layer attention extra (300M) is fitted so active lands on 104B and the UD-IQ1_S file on 594 GB",
-          dims_note="latent-MoE dims from the brief, attention extra fitted to the published 104B active and the measured 594 GB file"),
+          source="[brief] 93 layers, 896 experts top-16 + 2 shared, expert hidden 3072 in a 3584 latent, hidden 7168, 96 heads, KDA + gated DSA; [measured] 896 experts / 16 used. Attention is modelled with the MLA shape in every layer (the KDA layers' projections are of that size) plus a fitted 250M per layer for KDA gates, the DSA indexer and conv kernels; latent projections are counted explicitly. 23 layers keep a KV cache [assumption]",
+          dims_note="latent-MoE dims from the brief; the 250M per-layer attention extra is a fit (active parameters, 594 GB file)"),
     Model("Kimi K2.5 (K2 architecture, 1T MoE)", layers=61, hidden=7168, vocab=163840, moe_layers=60,
           experts=384, active=8, shared=1, expert_inter=2048, dense_layers=1, dense_inter=18432,
           attn="MLA", q_heads=64, q_lora=1536, kv_lora=512, qk_rope=64, qk_nope=128, v_dim=128,
@@ -468,7 +474,7 @@ class Cluster:
         return bytes_ / (self.nvme_gbs() * GB)
 
     def topology(self) -> Topology:
-        return topo_hypercube(3, LINK_GBS) if self.dies == 8 else topo_moebius(16, LINK_GBS)
+        return topo_hypercube(3, LINK_GBS) if self.dies == 8 else topo_moebius(self.dies, LINK_GBS)
 
 
 CLUSTERS = [
@@ -543,20 +549,22 @@ def decode_ms(m: Model, cl: Cluster, expert_fmt: str, host: str | None, ctx_toke
     sync_s = m.layers * layer_sync_s(topo, m.hidden * 2, hop_lat)
     sp = spine_bytes(m, dense_fmt)
     kv_bytes = ctx_tokens * m.kv_bytes_per_token()
-    fits = True
+    ffn_bytes = footprint_bytes(m, expert_fmt, dense_fmt) - sp - m.vocab * m.hidden * bpw(spine_fmt_of(m, dense_fmt), m.hidden) / 8
     if attention_on == "host":
         gbs, _, cap_gb, _ = HOSTS[host]
         spine_s = (sp + kv_bytes) / (gbs * GB)
         link_s = m.layers * (HOST_LINK_RTT_S + 2 * m.hidden * 2 / (LINK_GBS * GB))
-        ffn_bytes = footprint_bytes(m, expert_fmt, dense_fmt) - sp - m.vocab * m.hidden * bpw(spine_fmt_of(m, dense_fmt), m.hidden) / 8
-        fits = (sp + kv_bytes) <= cap_gb * GB and ffn_bytes <= cl.pool_gib() * GiB
+        fits_host = (sp + kv_bytes) <= cap_gb * GB
+        fits_pool = ffn_bytes <= cl.pool_gib() * GiB
     else:
         spine_s = (sp + kv_bytes) / (cl.cluster_sustained() * GB)
         link_s = 0.0
-        fits = (footprint_bytes(m, expert_fmt, dense_fmt) + kv_bytes) <= cl.pool_gib() * GiB
+        fits_host = True
+        fits_pool = (footprint_bytes(m, expert_fmt, dense_fmt) + kv_bytes) <= cl.pool_gib() * GiB
     total = pool_s + sync_s + spine_s + link_s
     return {"pool_ms": pool_s * 1e3, "sync_ms": sync_s * 1e3, "spine_ms": spine_s * 1e3,
-            "link_ms": link_s * 1e3, "total_ms": total * 1e3, "tok_s": 1e3 / (total * 1e3), "fits": fits}
+            "link_ms": link_s * 1e3, "total_ms": total * 1e3, "tok_s": 1e3 / (total * 1e3),
+            "fits": fits_host and fits_pool, "fits_host": fits_host, "fits_pool": fits_pool}
 
 
 def overflow_decode_ms(m: Model, cl: Cluster, expert_fmt: str, host: str, ctx: int) -> dict:
@@ -570,8 +578,10 @@ def overflow_decode_ms(m: Model, cl: Cluster, expert_fmt: str, host: str, ctx: i
     frac = (fp - pool) / fp
     routed_bytes = m.moe_layers * m.active * expert_bytes(m, expert_fmt)
     nvme_ms = frac * routed_bytes / (cl.nvme_gbs() * GB) * 1e3
-    total = d["total_ms"] + nvme_ms
-    return {**d, "overflow_gib": (fp - pool) / GiB, "nvme_ms": nvme_ms, "total_ms": total, "tok_s": 1e3 / total}
+    dram_pool_ms = d["pool_ms"] - frac * (routed_bytes / cl.dies) / (cl.per_die_sustained() * GB) * 1e3
+    total = d["total_ms"] - d["pool_ms"] + dram_pool_ms + nvme_ms
+    return {**d, "overflow_gib": (fp - pool) / GiB, "nvme_ms": nvme_ms, "pool_ms": dram_pool_ms,
+            "total_ms": total, "tok_s": 1e3 / total}
 
 
 def mtp_tokens_per_step(accept: float, k: int = MTP_K) -> float:
@@ -807,7 +817,7 @@ def t_k3_throughput() -> str:
         for f in K3_FORMATS:
             d = overflow_decode_ms(k3, cl, f, host, 8192)
             mt = mtp_tok_s(d["total_ms"], k3, MTP_ACCEPT_MEAS["GLM-5.3-Flash exact MTP alone, temp 0"])
-            t1 = prefill_tok_s(k3, cl, TIERS[0], host) if d["overflow_gib"] == 0 else None
+            t1 = prefill_tok_s(k3, cl, Tier("t1", f, tier1_mac_per_s, 4, False, False), host) if d["overflow_gib"] == 0 else None
             t3 = Tier("t3", f, lambda mts: tier3_mac_per_s(), None, True, True)
             p3 = prefill_tok_s(k3, cl, t3, host) if d["overflow_gib"] == 0 else None
             rows.append([f"{cl.dies}x{cl.sticks_per_die}", f, f0(footprint_bytes(k3, f) / GiB),
@@ -860,7 +870,7 @@ def t_k3_spark() -> str:
     cl16 = CLUSTERS[1]
     rows = [
         ["Measured DGX Spark, 128 GB, SSD-bound", f0(SPARK_K3_FILE_GB), f1(SPARK_K3_GB_PER_TOKEN), f2(SPARK_K3_TOK_S), "[measured]"],
-        ["Spark RAM-resident ceiling (273 GB/s / 44 GB)", f0(SPARK_K3_FILE_GB), f1(SPARK_K3_GB_PER_TOKEN), f2(SPARK_GBS / SPARK_K3_GB_PER_TOKEN), "ledger says 4 to 6"],
+        ["Spark RAM-resident ceiling (273 GB/s / 44 GB)", f0(SPARK_K3_FILE_GB), f1(SPARK_K3_GB_PER_TOKEN), f2(SPARK_GBS / SPARK_K3_GB_PER_TOKEN), "arithmetic; the ledger rounds it to 4 to 6"],
         ["Model, UD-IQ1_S, 16 dies, Strix Halo host", f0(footprint_bytes(k3, "UD-IQ1_S") / GB), f1(active_bytes_per_token(k3, "UD-IQ1_S") / GB),
          f2(decode_ms(k3, cl16, "UD-IQ1_S", "Strix Halo 128 GB box", 8192)["tok_s"]), "this script"],
     ]
@@ -903,12 +913,13 @@ def _decode_rows(attention_on: str, host: str, ctx: int) -> list[list[str]]:
         for m in MODELS:
             for tier in TIERS:
                 d = decode_ms(m, cl, tier.expert_fmt, host, ctx, attention_on)
-                fit = "" if d["fits"] else (" (spine + KV exceed host memory)" if attention_on == "host" else " (weights + KV exceed the pool)")
+                fit = "" if d["fits_host"] else " (spine + KV exceed host memory)"
+                pool_fit = "" if d["fits_pool"] else " (weights exceed the pool: not runnable)"
                 mt_s = f1(mtp_tok_s(d["total_ms"], m, MTP_ACCEPT_MEAS["GLM-5.3-Flash exact MTP alone, temp 0"])) if tier.mtp else "-"
                 p = prefill_tok_s(m, cl, tier, host if attention_on == "host" else None, ctx=ctx)
                 rows.append([f"{cl.dies}x", m.name, tier.name.split(":")[0], tier.expert_fmt,
                              f0(footprint_bytes(m, tier.expert_fmt) / GiB),
-                             f2(d["pool_ms"]), f2(d["sync_ms"]), f2(d["spine_ms"]) + fit, f2(d["link_ms"]),
+                             f2(d["pool_ms"]) + pool_fit, f2(d["sync_ms"]), f2(d["spine_ms"]) + fit, f2(d["link_ms"]),
                              f1(d["tok_s"]), mt_s, f0(p["tok_s"]), f"{p['bound']} (K={p['k']})"])
     return rows
 
@@ -1167,7 +1178,9 @@ class Proofs(unittest.TestCase):
         self.assertNotIn("old", out)
         self.assertEqual(render_doc(out), out)
 
-    def test_k3_anchors_match_spark_measurements(self):
+    def test_k3_fit_is_consistent_with_spark_measurements(self):
+        """The UD-IQ1_S bpw is fitted to the 594 GB file, so the file-size check is a consistency check of the
+        fit; the bytes-per-token and active-parameter checks are the independent ones."""
         k3 = by_name("Kimi K3.1")
         self.assertLess(abs(footprint_bytes(k3, "UD-IQ1_S") / GB - SPARK_K3_FILE_GB) / SPARK_K3_FILE_GB, 0.05)
         self.assertLess(abs(active_bytes_per_token(k3, "UD-IQ1_S") / GB - SPARK_K3_GB_PER_TOKEN) / SPARK_K3_GB_PER_TOKEN, 0.15)
@@ -1182,6 +1195,19 @@ class Proofs(unittest.TestCase):
         self.assertGreater(fp, POOL_GIB * GiB)
         self.assertLess(fp, CLUSTER_2TIB.pool_gib() * GiB)
         self.assertLess(footprint_bytes(k3, "IQ2_XS"), POOL_GIB * GiB)
+
+    def test_overflow_moves_bytes_rather_than_adding(self):
+        k3 = by_name("Kimi K3.1")
+        cl = CLUSTERS[1]
+        d = decode_ms(k3, cl, "MXFP4", "Strix Halo 128 GB box", 8192, "host")
+        o = overflow_decode_ms(k3, cl, "MXFP4", "Strix Halo 128 GB box", 8192)
+        self.assertGreater(o["overflow_gib"], 0)
+        self.assertLess(o["pool_ms"], d["pool_ms"])
+        self.assertGreater(o["total_ms"], d["total_ms"])
+
+    def test_topology_scales_with_dies(self):
+        self.assertEqual(Cluster("x", 24, 1, SINGLE_SLOT_MTS).topology().n, 24)
+        self.assertEqual(Cluster("x", 32, 1, SINGLE_SLOT_MTS).topology().degree(), 3)
 
     def test_tables_render(self):
         for name, fn in TABLES.items():
