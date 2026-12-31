@@ -100,7 +100,7 @@ attempt {
   puts "=== CUSTOM PART attempt (format guess; CustomParts CSV path is the official route)"
   attempt { puts "CustomParts allowed: [list_property_value CONFIG.C0.DDR4_CustomParts $ip]" }
   attempt { puts "isCustom allowed: [list_property_value CONFIG.C0.DDR4_isCustom $ip]" }
-  cfg $ip custom_try CONFIG.C0.DDR4_MemoryType Components CONFIG.C0.DDR4_Slot Single CONFIG.C0.DDR4_Ecc false CONFIG.C0.DDR4_DataWidth 64 CONFIG.C0.DDR4_isCustom true CONFIG.C0.DDR4_CustomParts /tmp/ku5p_probe/custom_parts.csv CONFIG.C0.DDR4_MemoryPart CUSTOM_16Gb_x8_mono
+  cfg $ip custom_try CONFIG.C0.DDR4_MemoryType Components CONFIG.C0.DDR4_Slot Single CONFIG.C0.DDR4_Ecc false CONFIG.C0.DDR4_DataWidth 64 CONFIG.C0.DDR4_isCustom true CONFIG.C0.DDR4_CustomParts $::env(PROBE_DIR)/custom_parts.csv CONFIG.C0.DDR4_MemoryPart CUSTOM_16Gb_x8_mono
   cfg $ip custom_16Gb_x8_clam_72 CONFIG.C0.DDR4_DataWidth 72 CONFIG.C0.DDR4_Clamshell true
   cfg $ip custom_16Gb_x16_clam_64 CONFIG.C0.DDR4_MemoryPart CUSTOM_16Gb_x16_mono CONFIG.C0.DDR4_DataWidth 64 CONFIG.C0.DDR4_Clamshell true
   cfg $ip custom_16Gb_x4_1R_32 CONFIG.C0.DDR4_MemoryPart CUSTOM_16Gb_x4_mono CONFIG.C0.DDR4_DataWidth 32 CONFIG.C0.DDR4_Clamshell false

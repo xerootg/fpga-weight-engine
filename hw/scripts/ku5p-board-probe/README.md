@@ -2,7 +2,7 @@
 
 Scripts behind `docs/ku5p-custom-board-max-ddr4.md`. Each runs in a few minutes with no synthesis and about
 3 GB of RAM: `vivado -mode batch -nolog -nojournal -source <script>` from a scratch directory that contains the
-CSV files under `/tmp/ku5p_probe/` (or edit the paths). They only call `create_project -in_memory`, `create_ip`,
+CSV files in a scratch directory and export `PROBE_DIR` pointing at it. They only call `create_project -in_memory`, `create_ip`,
 `set_property`, `validate_ip`, `open_io_design` and `generate_target instantiation_template`.
 
 | Script | What it records |

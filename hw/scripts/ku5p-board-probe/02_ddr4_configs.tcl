@@ -52,7 +52,7 @@ set tests {
  {lrdimm_32GB_4R_72         {C0.DDR4_TimePeriod 1250 C0.DDR4_MemoryType LRDIMMs C0.DDR4_MemoryPart MTA72ASS4G72LZ-2G3 C0.DDR4_DataWidth 72 C0.DDR4_Ecc true C0.DDR4_TimePeriod 833}}
  {lrdimm_dual               {C0.DDR4_Slot Dual}}
  {lrdimm_dual_938           {C0.DDR4_TimePeriod 938 C0.DDR4_Slot Dual}}
- {custom_16Gb_x8_1R_72      {C0.DDR4_Slot Single C0.DDR4_TimePeriod 1250 C0.DDR4_MemoryType Components C0.DDR4_isCustom true C0.DDR4_CustomParts /tmp/ku5p_probe/custom_parts.csv C0.DDR4_MemoryPart CUSTOM_16Gb_x8_mono C0.DDR4_DataWidth 72 C0.DDR4_Ecc false C0.DDR4_TimePeriod 750}}
+ {custom_16Gb_x8_1R_72      {C0.DDR4_Slot Single C0.DDR4_TimePeriod 1250 C0.DDR4_MemoryType Components C0.DDR4_isCustom true C0.DDR4_CustomParts $::env(PROBE_DIR)/custom_parts.csv C0.DDR4_MemoryPart CUSTOM_16Gb_x8_mono C0.DDR4_DataWidth 72 C0.DDR4_Ecc false C0.DDR4_TimePeriod 750}}
  {custom_16Gb_x8_clam_72    {C0.DDR4_Clamshell true}}
  {custom_16Gb_x16_1R_72     {C0.DDR4_Clamshell false C0.DDR4_MemoryPart CUSTOM_16Gb_x16_mono C0.DDR4_DataWidth 72}}
  {custom_16Gb_x16_clam_72   {C0.DDR4_Clamshell true}}
