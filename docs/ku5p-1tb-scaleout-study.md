@@ -82,7 +82,7 @@ ui_clk = MT/s / 8, one PCIe Gen3 x4 root port with one M.2 NVMe, three free GTY 
 Pin peak is MT/s x 8 data bytes; sustained applies the measured refresh + DQS + residual floor (§4).
 Cold load is the whole 1 TiB from the NVMe drives in parallel. The per-die rates:
 `[vivado]` LRDIMM 4-rank one slot validates at 833 ps (DDR4-2400), two slots at 938 ps (DDR4-2133), report
-§10.2; the 64 GB 8 Gb-DDP 4Rx4 part itself is re-validated in §11.
+§10.2; the 64 GB 8 Gb-DDP 4Rx4 part itself validates the same way in §11.
 
 Compute per configuration, two engines:
 
@@ -686,11 +686,21 @@ AcceleRate rating.
 ## 11. Vivado anchor for the 64 GB 4Rx4 stick
 
 <!-- PROBE6 -->
-The probe for the 64 GB 4Rx4 8 Gb-DDP LRDIMM (`hw/scripts/ku5p-board-probe/06_lrdimm_64gb_4rx4.tcl`) is
-queued behind another build on the shared bench box and had not run when this revision was written. The
-rates used above rest on the same IP's 4-rank LRDIMM validation with the stock 32 GB 4Rx4 part (report
-§10.2: one slot 833 ps, two slots 938 ps) and on DS922 Table 27 (4-rank DIMM, one slot, -2: 2400 at
-0.90 V). The probe result replaces this paragraph when it lands.
+Projectless Vivado 2026.1 probe on xcku5p-ffvb676-2-e, `ddr4:2.2`, AXI enabled
+(`hw/scripts/ku5p-board-probe/06_lrdimm_64gb_4rx4.tcl`, run 2026-12-30). The IP's stock LRDIMM list
+already holds the 64 GB 4Rx4 8 Gb-DDP part, MTA72ASS8G72LZ-2G3 (the PC4-2666V -2G6D2 and the Samsung
+M386A8K40BM2-CTD are the same geometry under other names and are not in the list; the IP sets the rate,
+not the stick's label):
+
+| Case | Accepted periods (ps) | Chosen | AXI address bits | Ranks / CS / CKE / ODT / CK | AXI data width | ui_clk |
+|---|---|---|---|---|---|---|
+| One stick, 72-bit, ECC on | 833, 938, 1071, 1250, 1600 | **833 = DDR4-2400** | **36 = 64 GiB** | 4 / 4 / 2 / 2 / 1 | 512 accepted (also 256, 64) | 300 MHz |
+| Two sticks (Slot Dual), 72-bit, ECC on | 938, 1071, 1250, 1600 | **938 = DDR4-2133** | **37 = 128 GiB** | 4 / 8 / 4 / 4 / 2 | 512 accepted | 266.67 MHz |
+
+Both configurations return VALIDATE_OK; 750 ps is refused in both (the 4-rank DIMM row of DS922 Table 27).
+This is exactly the pair of rates the tables above use: 2400 for the 16-die single-stick build, 2133 for
+the dual-slot builds. The 512-bit AXI at ui_clk = memory clock / 4 carries 64 bytes per cycle, which equals
+the pin rate (19.2 GB/s at 2400, 17.1 at 2133), so the user interface is not the bottleneck.
 <!-- /PROBE6 -->
 
 ## 12. Open items
