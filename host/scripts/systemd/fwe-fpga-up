@@ -1,23 +1,63 @@
 #!/usr/bin/env bash
-# Bring the FPGA up after boot: program the engine bitstream over JTAG with Vivado in
-# batch mode, rescan PCIe so the card enumerates, then load the patched xdma driver
+# Bring the FPGA up after boot: if the PCIe card is already enumerated from its QSPI
+# boot flash (and FWE_FORCE_JTAG is not 1), skip JTAG programming and ensure the patched
+# xdma driver is loaded; otherwise program the engine bitstream over JTAG with Vivado in
+# batch mode, rescan PCIe so the card enumerates, then load xdma
 # (load-xdma.sh, poll mode, completion threads off the compute CPUs).
+#
+# Skipping JTAG when PCIe is already enumerated avoids clobbering a second JTAG-attached
+# card (or failing boot when the USB JTAG cable is unplugged or attached to Card #2).
+#
 # Run by fwe-fpga-up.service as the user that owns the Vivado install; it uses sudo for
 # rmmod, the PCIe rescan and load-xdma.sh's own root steps.
 # Environment:
-#   VIVADO_SETTINGS  Vivado settings64.sh
-#   FWE_PROG_TCL     Vivado batch script that programs the device (open_hw_manager,
-#                    connect_hw_server, program_hw_devices ...)
-#   LOAD_XDMA        path to host/scripts/xdma/load-xdma.sh
+#   LOAD_XDMA        path to host/scripts/xdma/load-xdma.sh (always required)
+#   VIVADO_SETTINGS  Vivado settings64.sh (required when JTAG programming runs)
+#   FWE_PROG_TCL     Vivado batch script that programs the device (required when JTAG runs)
 #   FWE_PCI_ID       vendor:device of the card (default 10ee: any Xilinx function)
+#   FWE_FORCE_JTAG   set to 1 to force JTAG reprogramming even if FWE_PCI_ID is on PCIe
 set -euo pipefail
 
 log() { echo "fwe-fpga-up: $*"; }
 die() { echo "fwe-fpga-up: $*" >&2; exit 1; }
-for v in VIVADO_SETTINGS FWE_PROG_TCL LOAD_XDMA; do
+
+[ -n "${LOAD_XDMA:-}" ] && [ -f "${LOAD_XDMA}" ] || die "LOAD_XDMA is not set or not a file"
+pci_id=${FWE_PCI_ID:-10ee:}
+force_jtag=${FWE_FORCE_JTAG:-0}
+
+xdma_ready() {
+  [ -d /sys/module/xdma ] \
+    && [ "$(cat /sys/module/xdma/parameters/poll_mode 2>/dev/null || true)" = "1" ] \
+    && [ -e /dev/xdma0_user ] \
+    && [ -e /dev/xdma0_h2c_0 ] \
+    && [ -e /dev/xdma0_c2h_0 ]
+}
+
+if [ "$force_jtag" != "1" ]; then
+  if ! lspci -d "$pci_id" 2>/dev/null | grep -q .; then
+    echo 1 | sudo tee /sys/bus/pci/rescan >/dev/null
+    for _ in $(seq 4); do
+      lspci -d "$pci_id" 2>/dev/null | grep -q . && break
+      sleep 0.5
+    done
+  fi
+  if lspci -d "$pci_id" 2>/dev/null | grep -q .; then
+    log "PCIe card already enumerated from flash; skipping JTAG (set FWE_FORCE_JTAG=1 to force)"
+    lspci -d "$pci_id"
+    if xdma_ready; then
+      log "xdma already loaded (poll_mode=1 poll_cpus=$(cat /sys/module/xdma/parameters/poll_cpus 2>/dev/null || true))"
+    else
+      log "loading xdma"
+      "$LOAD_XDMA"
+    fi
+    log "done"
+    exit 0
+  fi
+fi
+
+for v in VIVADO_SETTINGS FWE_PROG_TCL; do
   [ -n "${!v:-}" ] && [ -f "${!v}" ] || die "$v is not set or not a file"
 done
-pci_id=${FWE_PCI_ID:-10ee:}
 
 # The driver must not be bound while the device is reprogrammed.
 if [ -d /sys/module/xdma ]; then

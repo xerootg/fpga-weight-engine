@@ -49,18 +49,16 @@ lock_holder() {
 }
 
 card_users() {
-  # pid and command of every process with an xdma node open.
-  local users=""
+  # pid and command of every process with an xdma node open (including capability-elevated units).
+  local users="" pid
   if command -v fuser >/dev/null 2>&1; then
     # shellcheck disable=SC2086
-    users=$(fuser $XDMA_GLOB 2>/dev/null | tr -s ' ' '\n' | sort -un)
+    users=$( { sudo -n fuser $XDMA_GLOB 2>/dev/null || fuser $XDMA_GLOB 2>/dev/null; } | tr -s ' ' '\n' | grep -E '^[0-9]+$' | sort -un )
   else
-    for p in /proc/[0-9]*; do
-      ls -l "$p/fd" 2>/dev/null | grep -q '/dev/xdma0_' && users+="${p#/proc/}"$'\n'
-    done
+    users=$( { sudo -n find /proc/[0-9]*/fd -lname "$XDMA_GLOB" 2>/dev/null || find /proc/[0-9]*/fd -lname "$XDMA_GLOB" 2>/dev/null; } | cut -d/ -f3 | grep -E '^[0-9]+$' | sort -un )
   fi
   for pid in $users; do
-    [ -r "/proc/$pid/cmdline" ] && printf '%s %s\n' "$pid" "$(tr '\0' ' ' <"/proc/$pid/cmdline" | cut -c1-100)"
+    ps -p "$pid" -o pid=,args= 2>/dev/null | sed 's/^ *//' | cut -c1-110
   done
 }
 

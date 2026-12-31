@@ -24,7 +24,7 @@ optionally `fuser` (psmisc) and `nvidia-smi` for `status`.
 | `fwe-box wait [-t S]` | block until the lock is free |
 | `fwe-box run [-l LABEL] [-t S] [--keep-serve] [--card] -- CMD...` | take the lock, stop the serving unit (unless `--keep-serve`), run `CMD`, start the unit again, wait until it answers `401` without a key, release the lock. Exit code is the command's; `4` means the command passed but the service did not come back |
 | `fwe-box card-check` | exit 0 when no process has an xdma node open, 1 otherwise, listing them |
-| `fwe-box reprogram` | under the lock: restart the boot programming unit and check that BAR0 reads the engine ID `FWE1` |
+| `fwe-box reprogram` | under the lock: restart the boot programming unit (`fwe-fpga-up`, which skips JTAG when the PCIe card is already enumerated from QSPI flash unless `FWE_FORCE_JTAG=1` and the JTAG cable is attached to the PCIe card) and check that BAR0 reads the engine ID `FWE1` |
 
 ## Rules the tool enforces
 

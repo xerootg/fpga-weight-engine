@@ -12,32 +12,45 @@ Source tags as in [README.md](README.md). Pin facts come from the
 | PCIe (edge) | Gen3 x8 wired: GTY quads 225 (lanes 4–7) and 226 (lanes 0–3), refclk on P7, PERST# on K9 | [measured: fpga_sio `XCKU5P_SINGLE_QSFP/constraints/pcie.xdc`] |
 | PCIe as trained in seattle-4 | **Gen3 x4** (8 GT/s): "31.504 Gb/s available PCIe bandwidth, limited by 8.0 GT/s PCIe x4 link at 0000:00:1c.0 (capable of 63.008 Gb/s with 8.0 GT/s PCIe x8 link)" | [measured: seattle-4 kernel log, 2026-12-10 00:58] |
 | PCIe hard block | PCIE40E4_X0Y0, clock region X3Y0 | [measured: Vivado site query `~/lab/sitequery/q.log`, 2026-12-10] |
-| QSFP28 cage | 1; **GTY quad not documented in fpga_sio** (the single-QSFP constraints cover PCIe, QSPI and DDR4 only). It must be quad 224 or 227, the two not used by PCIe | [measured: fpga_sio constraint list]; quad unknown |
-| JTAG | Digilent FT232H cable to hw_server on seattle-4 (localhost:3121) | [measured: `/tmp/prog4.tcl` and HANDOFF-2026-12-09] |
-| Configuration | volatile JTAG load; **power cycle or host reset reloads the factory flash design**, which enumerates as "Serial controller" instead of the engine's "Memory controller" | [measured: lspci after the 2026-12-10 resets] |
-| FMC 12 V warning | **Owner to fill in.** Mentioned in the owner's library brief (2026-12-10), but no repo, handoff or STATUS note I can see records the details | — |
+| QSFP28 cage | 1; **GTY Quad 227** (`GTYE4_CHANNEL_X0Y12..X0Y15` in clock region `X3Y3`, co-located with `CMACE4_X0Y0`), **`156.250000 MHz` refclk on `MGTREFCLK0_227` (`K7`/`K6`, measured `156.249712 MHz`)**; 3.3V management pins on HD Banks 86/87: `SCL=A9`, `SDA=H9`, `MOD_SEL_L=J9`, `RESET_L=A10`, `LP_MODE=E11`, `INTERRUPT_L=C9`, `MOD_PRSN_L=C14` (`hw/shell/xcku5p_single_qsfp.xdc`) | [measured: volatile-JTAG refclk counter + open-drain SFF-8636 I2C/GPIO probes, 2026-12-30] |
+| JTAG | Digilent FT232H cable to `hw_server` (`localhost:3121`) | [measured: hardware manager session] |
+| Configuration | `MT25QU128` 1.8V QSPI x4 boot flash (plus volatile JTAG override) | [measured: `XCKU5P_SINGLE_QSFP/constraints/qaudspi.xdc`] |
+| FMC 12 V warning | Board schematic connects `VDD12` (12 V) to FMC pin `C39` (which VITA 57.1 defines as `3P3V`); plugging an FMC mezzanine that ties `C39` to its 3.3 V rail shorts 12 V to 3.3 V | [source: Chester Gillon `Notes_about_XCKU5P_Board.md` section 3] |
 
 ## GTY quads and clock regions
 
-[measured: Vivado 2026.1 device query, `~/lab/sitequery/q.log`, 2026-12-10]
+[measured: Vivado 2026.1 device query + GTY refclk frequency counter probe, 2026-12-30]
 
 | Quad | Site | Clock region | Channels | Used by |
 |---|---|---|---|---|
-| 224 | GTYE4_COMMON_X0Y0 | X3Y0 | X0Y0–X0Y3 | QSFP? |
+| 224 | GTYE4_COMMON_X0Y0 | X3Y0 | X0Y0–X0Y3 | FMC HPC |
 | 225 | GTYE4_COMMON_X0Y1 | X3Y1 | X0Y4–X0Y7 | PCIe lanes 7..4 |
-| 226 | GTYE4_COMMON_X0Y2 | X3Y2 | X0Y8–X0Y11 | PCIe lanes 3..0 |
-| 227 | GTYE4_COMMON_X0Y3 | X3Y3 | X0Y12–X0Y15 | QSFP? |
-| CMAC | CMACE4_X0Y0 | **X3Y3** | | unused |
+| 226 | GTYE4_COMMON_X0Y2 | X3Y2 | X0Y8–X0Y11 | PCIe lanes 3..0 (100 MHz refclk on `P7`/`P6`) |
+| 227 | GTYE4_COMMON_X0Y3 | X3Y3 | X0Y12–X0Y15 | **QSFP28** (156.25 MHz refclk on `K7`/`K6`) |
+| CMAC | CMACE4_X0Y0 | **X3Y3** | | 100G Ethernet + RS-FEC (co-located with Quad 227) |
 
 PCIe pins and channels agree: `pcie.xdc` puts RX lanes 0–3 on F2, H2, K2, M2 (channels X0Y11..X0Y8) and lanes 4–7
 on P2, T2, V2, Y2 (X0Y7..X0Y4).
 
-**A 100G link needs the QSFP on quad 227.** PG203 requires the CAUI-4 lanes to come from one quad in the CMAC's
-clock region or up to two regions above or below [datasheet: PG203, CMAC/GT selection rules]. Quad 227 shares X3Y3
-with the CMAC; quad 224 (X3Y0) is three regions away.
-[assumption: the single-QSFP board wires the QSFP to quad 227, by analogy with the dual-QSFP board, whose IBERT
-example uses channels X0Y8–X0Y15 (quads 226 and 227). Not verified: needs the board schematic or vendor XDC, or an
-IBERT run on quads 224 and 227 with a loopback module.]
+**100G link placement verified on Quad 227.** PG203 requires the CAUI-4 lanes to come from one quad in the CMAC's
+clock region or up to two regions above or below [datasheet: PG203, CMAC/GT selection rules]. Quad 227 (`X0Y12..X0Y15`)
+shares clock region `X3Y3` directly with `CMACE4_X0Y0` and has a live `156.25 MHz` differential oscillator on
+`MGTREFCLK0_227` (`K7`/`K6`, measured `156,249,712 Hz` against the `100.000 MHz` `H23`/`H24` system clock).
+
+## QSFP28 3.3V management pin map (`XCKU5P_SINGLE_QSFP`)
+
+Unlike `XCKU5P_DUAL_QSFP` (which places Port A control pins in Bank 84), `XCKU5P_SINGLE_QSFP` routes Bank 84 to FMC
+(all 24 Bank 84 pins float when no FMC card is fitted) and places all slow-speed QSFP28 signals in 3.3V HD Banks 86 & 87:
+
+| Signal | Pin | Bank | I/O standard | Board pull | Verified behavior |
+|---|---|---|---|---|---|
+| `QSFP_I2C_SCL` | `A9` | 86 | `LVCMOS33` (open-drain) | External pull-up to 3.3V | SFF-8636 `0x50` I2C clock |
+| `QSFP_I2C_SDA` | `H9` | 86 | `LVCMOS33` (open-drain) | External pull-up to 3.3V | SFF-8636 `0x50` I2C data |
+| `QSFP_MOD_SEL_L` | `J9` | 86 | `LVCMOS33` (open-drain) | External pull-up to 3.3V | `1` = `0x50` NACKs; `0` = `0x50` ACKs |
+| `QSFP_RESET_L` | `A10` | 86 | `LVCMOS33` (open-drain) | External pull-up to 3.3V | `0` = module hardware reset (`0x50` NACKs); `1` = normal |
+| `QSFP_LP_MODE` | `E11` | 86 | `LVCMOS33` (open-drain) | External pull-up to 3.3V | `1` = Low-Power (lasers off); `0` = High-Power (lasers enabled) |
+| `QSFP_INTERRUPT_L` | `C9` | 86 | `LVCMOS33` (input) | External pull-up to 3.3V | Driven `0` on unmasked SFF-8636 alarm; rises to `1` when masked/cleared |
+| `QSFP_MOD_PRSN_L` | `C14` | 87 | `LVCMOS33` (input) | Module ties to `GND` | Reads `0` under internal `PULLUP` when module is inserted |
 
 ## Host-side facts and incidents
 
