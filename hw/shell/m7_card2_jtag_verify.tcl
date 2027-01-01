@@ -98,9 +98,9 @@ proc dump_card2_vio {tag vio p_arr_name} {
     puts $out
 }
 
-# --- Open-drain SFF-8636 I2C bit-bang over VIO (vio_probe_out0[31]=1, [2]=lpmode_low, [0]=modsel_low, [20]=scl_low, [21]=sda_low; vio_probe_in3[6]=sda_in, [5]=scl_in) ---
+# --- Open-drain SFF-8636 I2C bit-bang over VIO (vio_probe_out0[31]=1, [17]=freeze_auto_pol, [2]=lpmode_low, [0]=modsel_low, [20]=scl_low, [21]=sda_low; vio_probe_in3[6]=sda_in, [5]=scl_in) ---
 proc bb_drive {p_out scl sda} {
-    set v 0x80000005
+    set v 0x80020005
     if {!$scl} { set v [expr {$v | (1 << 20)}] }
     if {!$sda} { set v [expr {$v | (1 << 21)}] }
     set_vout $p_out $v

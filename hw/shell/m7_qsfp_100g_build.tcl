@@ -97,21 +97,80 @@ export_qsfp_pin IO qsfp_lp_mode_io
 export_qsfp_pin I  qsfp_interrupt_l
 export_qsfp_pin I  qsfp_mod_prsn_l
 
-# 3. Map fwe_qsfp_0/s_axil onto axi_smc_1/M06_AXI at BAR0 + 0x5000 (4 KiB)
+# 3. Map fwe_qsfp_0/s_axil onto axi_smc_1/M06_AXI at BAR0 + 0x5000 (4 KiB),
+#    and wire fwe_qsfp_0/m_axi + fwe_qsfp_0/m_axil on pure single-clock 333.25 MHz ui_clk
+#    SmartConnects so BOTH Card #1 (on PCIe) and Card #2 (standalone off-PCIe, where
+#    xdma_0/axi_aclk is stopped and xdma_0/axi_aresetn is 0) come out of reset cleanly.
 set_property CONFIG.NUM_MI 7 [get_bd_cells axi_smc_1]
 connect_bd_intf_net [get_bd_intf_pins axi_smc_1/M06_AXI] [get_bd_intf_pins fwe_qsfp_0/s_axil]
 
+# 3a. Decouple xdma_0/M_AXI (250 MHz PCIe clock) through 1-to-1 axi_smc_xdma so the main
+#     256-bit data switchboard axi_smc runs on a single always-live clock (333.25 MHz ui_clk).
+delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins axi_smc/S00_AXI]]
+disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins axi_smc/aclk1]]   [get_bd_pins axi_smc/aclk1]
+disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins axi_smc/aresetn]] [get_bd_pins axi_smc/aresetn]
+
+create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 axi_smc_xdma
+set_property -dict [list CONFIG.NUM_SI 1 CONFIG.NUM_MI 1 CONFIG.NUM_CLKS 2] [get_bd_cells axi_smc_xdma]
+connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk] [get_bd_pins axi_smc_xdma/aclk]
+connect_bd_net [get_bd_pins xdma_0/axi_aclk]       [get_bd_pins axi_smc_xdma/aclk1]
+connect_bd_net [get_bd_pins axi_smc_rst_and/Res]   [get_bd_pins axi_smc_xdma/aresetn]
+
+set_property -dict [list CONFIG.NUM_SI 3 CONFIG.NUM_MI 2 CONFIG.NUM_CLKS 1] [get_bd_cells axi_smc]
+connect_bd_net [get_bd_pins rst_ddr4_0_333M/peripheral_aresetn] [get_bd_pins axi_smc/aresetn]
+connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI]         [get_bd_intf_pins axi_smc_xdma/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins axi_smc_xdma/M00_AXI] [get_bd_intf_pins axi_smc/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins fwe_qsfp_0/m_axi]     [get_bd_intf_pins axi_smc/S02_AXI]
+
+# 3b. Multiplex axi_smc_1/M05_AXI (host BAR0 + 0x6000) and fwe_qsfp_0/m_axil (remote 100G peer)
+#     into fwe_0/s_axil on a pure single-clock 333.25 MHz ui_clk SmartConnect.
+delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins fwe_0/s_axil]]
+create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 axi_smc_fwe_lite
+set_property -dict [list CONFIG.NUM_SI 2 CONFIG.NUM_MI 1 CONFIG.NUM_CLKS 1] [get_bd_cells axi_smc_fwe_lite]
+connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk]              [get_bd_pins axi_smc_fwe_lite/aclk]
+connect_bd_net [get_bd_pins rst_ddr4_0_333M/peripheral_aresetn] [get_bd_pins axi_smc_fwe_lite/aresetn]
+connect_bd_intf_net [get_bd_intf_pins axi_smc_1/M05_AXI]        [get_bd_intf_pins axi_smc_fwe_lite/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins fwe_qsfp_0/m_axil]        [get_bd_intf_pins axi_smc_fwe_lite/S01_AXI]
+connect_bd_intf_net [get_bd_intf_pins axi_smc_fwe_lite/M00_AXI] [get_bd_intf_pins fwe_0/s_axil]
+
+set ddr4_seg [get_bd_addr_segs ddr4_0/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK]
+set uram_seg_b [get_bd_addr_segs -of_objects [get_bd_intf_pins fwe_uram_0/s_axi_b]]
+set fwe_seg  [get_bd_addr_segs -of_objects [get_bd_intf_pins fwe_0/s_axil]]
 set qsfp_seg [get_bd_addr_segs -of_objects [get_bd_intf_pins fwe_qsfp_0/s_axil]]
+
 assign_bd_address -offset 0x00005000 -range 0x00001000 \
     -target_address_space [get_bd_addr_spaces xdma_0/M_AXI_LITE] $qsfp_seg -force
+assign_bd_address -offset 0x00006000 -range 0x00002000 \
+    -target_address_space [get_bd_addr_spaces xdma_0/M_AXI_LITE] $fwe_seg -force
+assign_bd_address -offset 0x00006000 -range 0x00002000 \
+    -target_address_space [get_bd_addr_spaces fwe_qsfp_0/m_axil] $fwe_seg -force
+
+assign_bd_address -offset 0x00000000 -range 0x80000000 \
+    -target_address_space [get_bd_addr_spaces xdma_0/M_AXI] $ddr4_seg -force
+assign_bd_address -offset 0x80000000 -range 0x00200000 \
+    -target_address_space [get_bd_addr_spaces xdma_0/M_AXI] $uram_seg_b -force
+assign_bd_address -offset 0x00000000 -range 0x80000000 \
+    -target_address_space [get_bd_addr_spaces fwe_qsfp_0/m_axi] $ddr4_seg -force
+assign_bd_address -offset 0x80000000 -range 0x00200000 \
+    -target_address_space [get_bd_addr_spaces fwe_qsfp_0/m_axi] $uram_seg_b -force
 
 validate_bd_design
+foreach intf {s_axil m_axi m_axil} {
+    set cd [get_property CONFIG.CLK_DOMAIN [get_bd_intf_pins fwe_qsfp_0/$intf]]
+    set hz [get_property CONFIG.FREQ_HZ    [get_bd_intf_pins fwe_qsfp_0/$intf]]
+    puts "BUILDNOTE fwe_qsfp_0/$intf CLK_DOMAIN=$cd FREQ_HZ=$hz"
+    if {$hz != 333250000 || ![string match "*ddr4_0*ui_clk*" $cd]} {
+        error "fwe_qsfp_0/$intf clock domain mismatch: CLK_DOMAIN=$cd FREQ_HZ=$hz"
+    }
+}
 save_bd_design
 
 foreach sp [list [get_bd_addr_spaces xdma_0/M_AXI_LITE] \
                  [get_bd_addr_spaces xdma_0/M_AXI] \
                  [get_bd_addr_spaces xdma_0/M_AXI_BYPASS] \
-                 [get_bd_addr_spaces fwe_0/m_axi]] {
+                 [get_bd_addr_spaces fwe_0/m_axi] \
+                 [get_bd_addr_spaces fwe_qsfp_0/m_axi] \
+                 [get_bd_addr_spaces fwe_qsfp_0/m_axil]] {
     foreach s [get_bd_addr_segs -of_objects $sp] {
         puts "BUILDNOTE MAP $sp [get_property OFFSET $s] [get_property RANGE $s] $s"
     }
@@ -219,6 +278,7 @@ if {$m7_mode eq "validate"} {
 }
 
 foreach r [get_runs] { catch {set_property AUTO_INCREMENTAL_CHECKPOINT 0 $r} }
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs $m7_jobs
 wait_on_run impl_1
 set status [get_property STATUS [get_runs impl_1]]

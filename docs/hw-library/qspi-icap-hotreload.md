@@ -26,9 +26,9 @@ fwe-box run -l "flash and hot-reload PCIe card" --card -- bash -c '
 - Passing `--image /path/to/image.mcs` (or `.bin`) to `fwe-hot-reload` reads 256 bytes from QSPI flash at `WBSTAR`
   before arming `ICAPE3` and aborts unless the Xilinx sync word (`AA 99 55 66`) is present in flash.
 
-## 2. Unified M8 `BAR0` (`32 KiB`) & `BAR4` (`2 MiB`) register map
+## 2. Unified M8/M9 `BAR0` (`32 KiB`) & `BAR4` (`2 MiB`) register map
 
-[measured: `hw/shell/m7_qsfp_100g_build.tcl`, `hw/rtl/fwe_qsfp_100g.sv`, `hw/rtl/fwe_uram_sram.sv`, 2026-12-31]
+[measured: `hw/shell/m7_qsfp_100g_build.tcl`, `hw/rtl/fwe_qsfp_100g.sv`, `hw/rtl/fwe_uram_sram.sv`, 2027-01-01]
 
 | Aperture / Offset | Block | Purpose & key registers |
 |---|---|---|
@@ -37,9 +37,39 @@ fwe-box run -l "flash and hot-reload PCIe card" --card -- bash -c '
 | `BAR0 + 0x2000` | `axi_gpio_0` | `USR_ACCESSE2` 32-bit bitstream timestamp/ID |
 | `BAR0 + 0x3000` | `AXI_DNA_v1_0_0` | 96-bit `EFUSE_DNA` (`0x00`, `0x04`, `0x08`) |
 | `BAR0 + 0x4000` | `axi_gpio_1` | **Hazard:** bit 0 drives MIG DDR4 reset; never write during normal operation |
-| `BAR0 + 0x5000` | `fwe_qsfp_0` | `4 × 25.78125 Gbps` (`103.125 Gbps`) Quad 227 64B/66B link, SFF-8636 open-drain GPIO (`0x5034`/`0x5038`), `ICAPE3` hot-reload (`0x5040`–`0x5050`), and 64 B `USER` packet FIFOs (`0x5080`–`0x50E0`) |
-| `BAR0 + 0x6000` | `fwe_0` | `"FWE1"` (`0x46574531`) weight engine (`0x603C` `PARAMS2 = 0x08000004` -> `2048 KiB` URAM, `K_MAX = 4`; `0x6040` `Q_PARAMS` -> depth `512`) |
-| `BAR4` (`2 MiB`, 64-bit pref) | `fwe_uram_0` | `64 × URAM288` True-Dual-Port SRAM @ `333.25 MHz`: Port A on `BAR4` (`M_AXI_BYPASS`, zero MIG contention for peer-to-peer NVMe writes); Port B at AXI `0x8000_0000..0x801F_FFFF` (`10.66 GB/s` into `fwe_0` alongside `0x0000_0000..0x7FFF_FFFF` `2 GiB` DDR4) |
+| `BAR0 + 0x5000` | `fwe_qsfp_0` | `4 × 25.78125 Gbps` (`103.125 Gbps`) Quad 227 64B/66B link, SFF-8636 open-drain GPIO (`0x5034`/`0x5038`), `ICAPE3` hot-reload (`0x5040`–`0x5050`), M9 `100G` Remote Worker Bridge (`0x5058`–`0x507C`), and 64 B `USER` packet FIFOs (`0x5080`–`0x50E0`) |
+| `BAR0 + 0x6000` | `fwe_0` | `"FWE1"` (`0x46574531`) weight engine (`0x603C` `PARAMS2 = 0x08000004` -> `2048 KiB` URAM, `K_MAX = 4`; `0x6090` `Q_PARAMS = 0x00010200` -> depth `512`) |
+| `BAR4` (`2 MiB`, 64-bit pref) | `fwe_uram_0` | `64 × URAM288` True-Dual-Port SRAM @ `333.25 MHz`: Port A on `BAR4` (`M_AXI_BYPASS`, zero MIG contention for peer-to-peer NVMe writes); Port B at AXI `0x8000_0000..0x801F_FFFF` (`10.66 GB/s` into `fwe_0` and `fwe_qsfp_0` alongside `0x0000_0000..0x7FFF_FFFF` `2 GiB` DDR4) |
+
+### M9 `100G` Remote Worker Bridge CSRs inside `fwe_qsfp_0` (`BAR0 + 0x5058..0x507C`)
+
+Enables a PCIe-attached master card to pool an off-PCIe sibling card (`2 GiB` DDR4 + `2 MiB` UltraRAM + `fwe_0`) over
+the `103.125 Gbps` QSFP28 link (`WNS = +0.003 ns`, `WHS = +0.005 ns`, `USR_ACCESS = 0x08B6355B`). Multi-megabyte
+`AXI4` transfers are chunked in hardware into `<= 4 KiB` (`128 × 32 B`) CRC32-protected optical packets with hardware
+sequence tracking, timeout retry (`~8.0 µs`, up to 64 retries), and idempotent responder deduplication
+[measured: `16 KiB` DDR4 write in `7.32 µs` (`2438` `ui_clk` cycles) and `16 KiB` DDR4 -> local UltraRAM read in
+`7.27 µs` (`2424` `ui_clk` cycles) with `0` retries over live CWDM4 fiber, 2027-01-01].
+
+| Byte offset | Name | Access | Description |
+|---|---|---|---|
+| `0x5058` | `REM_CAP` | R | Bridge capability magic `0x52420001` (`"RB\x00\x01"`) |
+| `0x505C` | `REM_LOC_ADDR` | R/W | Master card 32-bit `m_axi` address (`0x0000_0000..0x7FFF_FFFF` DDR4 or `0x8000_0000..0x801F_FFFF` UltraRAM; 32 B aligned) |
+| `0x5060` | `REM_REM_ADDR` | R/W | Remote card 32-bit `m_axi` (`32 B` aligned) or `m_axil` (`4 B` aligned, `0x5000..0x7FFF`) target address |
+| `0x5064` | `REM_BYTE_LEN` | R/W | Transfer byte length (`32 B` multiple, `32 B..16 MiB`) for `AXI4` burst DMA commands |
+| `0x5068` | `REM_AXIL_WDATA` | R/W | 32-bit write payload for remote `AXI4-Lite` CSR writes |
+| `0x506C` | `REM_AXIL_RDATA` | R | 32-bit read result returned by remote `AXI4-Lite` CSR reads |
+| `0x5070` | `REM_CMD` | R/W | `[31] = 1` starts `[2:0]` op (`1` = `REM_OP_AXI_WRITE`, `2` = `REM_OP_AXI_READ`, `3` = `REM_OP_AXIL_READ`, `4` = `REM_OP_AXIL_WRITE`); writing `7` (`REM_OP_ABORT_CLR`) aborts an in-flight command after safely draining any active local `m_axi` burst |
+| `0x5074` | `REM_STATUS` | R | `[0]` `busy`, `[1]` `done`, `[2]` `err_timeout`, `[3]` `err_loc_axi`, `[4]` `err_rem_axi`, `[5]` `err_align`, `[7:6]` `last_resp`, `[15:8]` `cmd_retries`, `[31:16]` `total_retries` |
+| `0x5078` | `REM_ELAPSED` | R | `333.25 MHz` `ui_clk` cycles elapsed for the last completed bridge command |
+| `0x507C` | `REM_RESP_CNT` | R | Responder request packets serviced on this card |
+
+**Non-disruptive GTY RX gearbox re-sync rule (`CTRL = 0x5004`):** Across an optical loss-of-signal transient (or an
+SFF-8679 `RESET_L` reboot of the local transceiver, whose RX CML outputs squelch and re-lock ~2.5 s *after* an early
+`gt_reset_all`), `gtwizard_ultrascale`'s hard Asynchronous 64B/66B RX Gearbox FIFO pointers can drift (`ch_up = 0` or a
+single lane stuck unlocked). When both CWDM4 transceivers are already powered (`LP_MODE = 0`) and emitting light, pulse
+**only** `gt_reset_all` (`0x0002000D` for `25 ms` -> `0x00020005`, keeping bit 17 `freeze_auto_pol = 1`) **without**
+dropping `RESET_L`; reserve full `gt_reset_all` -> `RESET_L` (`60 ms` low, `2.8 s` boot) -> post-boot `gt_reset_all`
+for cold or TX-squelched transceivers [measured: `LINK_STATUS = 0xA3FFFFFF`, `ERR_CNTS = 0x00000000`, 2027-01-01].
 
 ### `ICAPE3` CSRs inside `fwe_qsfp_0` (`BAR0 + 0x5040..0x5050`)
 
@@ -147,3 +177,11 @@ errors or hangs). Removing the endpoint first via `/sys/bus/pci/devices/<bdf>/re
      Select VIO output probes by name (`get_hw_probes -of_objects $vio *vio_ctrl*`) rather than `DIRECTION == OUT`
      (which errors on `<const0>` nets), and wrap zero-delay VIO `IPROG` triggers in `catch { commit_hw_vio $probe }`
      because `IPROG` resets the JTAG debug hub mid-transaction.
+4. **333.25 MHz AXI address-window validation pipeline (`hw/rtl/fwe_qsfp_100g.sv`):**
+   - Computing `end_addr = {1'b0, base} + {1'b0, byte_len}` and two range comparisons in the same `333.25 MHz` (`3.000 ns`)
+     `ui_clk` cycle as `init_cur_loc_q.CE` created a 10-logic-level `CARRY8` + LUT cone (`WNS = -0.056 ns`)
+     [measured: M9 build 1 timing summary, 2027-01-01].
+   - **Rule:** Register `init_loc_end_q`, `init_rem_end_q`, and alignment/length checks in `INIT_IDLE -> INIT_VALIDATE`,
+     and exploit power-of-two window sizes (`2 GiB` DDR4 `[0x0000_0000, 0x8000_0000)` and `2 MiB` UltraRAM
+     `[0x8000_0000, 0x8020_0000)`) so `INIT_VALIDATE` checks upper address bits with zero `CARRY8` comparators
+     (`WNS = +0.003 ns`, `TNS = 0.000 ns`, `WHS = +0.005 ns`, `THS = 0.000 ns`) [measured: M9 build 2, 2027-01-01].

@@ -17,7 +17,8 @@
 module fwe_qsfp_100g #(
     parameter integer SIM_FAST_I2C    = 0,
     parameter integer SIM_BYPASS_GT   = 0,
-    parameter integer SIM_BYPASS_ICAP = 0
+    parameter integer SIM_BYPASS_ICAP = 0,
+    parameter integer SIM_FAST_RETRY  = 0
 ) (
     input  wire         clk,              // 333.25 MHz ddr4_0/c0_ddr4_ui_clk
     input  wire         aresetn,          // rst_ddr4_0_333M/peripheral_aresetn
@@ -97,19 +98,85 @@ module fwe_qsfp_100g #(
     output logic [31:0] s_axil_rdata,
     output logic [1:0]  s_axil_rresp,
     output logic        s_axil_rvalid,
-    input  wire         s_axil_rready
+    input  wire         s_axil_rready,
+
+    // 256-bit AXI4 Master (333.25 MHz clk domain -> DDR4 0x0..0x7FFF_FFFF & URAM Port B 0x8000_0000..0x801F_FFFF)
+    output logic [31:0]  m_axi_awaddr,
+    output logic [7:0]   m_axi_awlen,
+    output wire  [2:0]   m_axi_awsize,
+    output wire  [1:0]   m_axi_awburst,
+    output wire  [3:0]   m_axi_awcache,
+    output wire  [2:0]   m_axi_awprot,
+    output logic         m_axi_awvalid,
+    input  wire          m_axi_awready,
+    output logic [255:0] m_axi_wdata,
+    output wire  [31:0]  m_axi_wstrb,
+    output logic         m_axi_wlast,
+    output logic         m_axi_wvalid,
+    input  wire          m_axi_wready,
+    input  wire  [1:0]   m_axi_bresp,
+    input  wire          m_axi_bvalid,
+    output logic         m_axi_bready,
+    output logic [31:0]  m_axi_araddr,
+    output logic [7:0]   m_axi_arlen,
+    output wire  [2:0]   m_axi_arsize,
+    output wire  [1:0]   m_axi_arburst,
+    output wire  [3:0]   m_axi_arcache,
+    output wire  [2:0]   m_axi_arprot,
+    output logic         m_axi_arvalid,
+    input  wire          m_axi_arready,
+    input  wire  [255:0] m_axi_rdata,
+    input  wire  [1:0]   m_axi_rresp,
+    input  wire          m_axi_rlast,
+    input  wire          m_axi_rvalid,
+    output logic         m_axi_rready,
+
+    // 32-bit AXI4-Lite Master (333.25 MHz clk domain -> remote Card #2 fwe_0 CSRs at 0x6000..0x7FFF)
+    output logic [31:0]  m_axil_awaddr,
+    output wire  [2:0]   m_axil_awprot,
+    output logic         m_axil_awvalid,
+    input  wire          m_axil_awready,
+    output logic [31:0]  m_axil_wdata,
+    output wire  [3:0]   m_axil_wstrb,
+    output logic         m_axil_wvalid,
+    input  wire          m_axil_wready,
+    input  wire  [1:0]   m_axil_bresp,
+    input  wire          m_axil_bvalid,
+    output logic         m_axil_bready,
+    output logic [31:0]  m_axil_araddr,
+    output wire  [2:0]   m_axil_arprot,
+    output logic         m_axil_arvalid,
+    input  wire          m_axil_arready,
+    input  wire  [31:0]  m_axil_rdata,
+    input  wire  [1:0]   m_axil_rresp,
+    input  wire          m_axil_rvalid,
+    output logic         m_axil_rready
 );
 
-    localparam logic [31:0] CORE_ID_MAGIC = 32'h5153_4650; // "QSFP"
+    localparam logic [31:0] CORE_ID_MAGIC        = 32'h5153_4650; // "QSFP"
+    localparam logic [31:0] REM_BRIDGE_CAP_MAGIC = 32'h5242_0001; // "RB\x00\x01"
     localparam logic [7:0]  BLK_IDLE      = 8'h1E;
     localparam logic [7:0]  BLK_AM        = 8'h4B;
     localparam logic [7:0]  BLK_SOP       = 8'h78;
     localparam logic [7:0]  BLK_EOP       = 8'h87;
 
-    localparam logic [7:0]  PKT_PING      = 8'h01;
-    localparam logic [7:0]  PKT_PONG      = 8'h02;
-    localparam logic [7:0]  PKT_STREAM    = 8'h03;
-    localparam logic [7:0]  PKT_USER      = 8'h10;
+    localparam logic [7:0]  PKT_PING            = 8'h01;
+    localparam logic [7:0]  PKT_PONG            = 8'h02;
+    localparam logic [7:0]  PKT_STREAM          = 8'h03;
+    localparam logic [7:0]  PKT_USER            = 8'h10;
+    localparam logic [7:0]  PKT_REM_AXI_WR_REQ  = 8'h20;
+    localparam logic [7:0]  PKT_REM_AXI_WR_ACK  = 8'h21;
+    localparam logic [7:0]  PKT_REM_AXI_RD_REQ  = 8'h22;
+    localparam logic [7:0]  PKT_REM_AXI_RD_RESP = 8'h23;
+    localparam logic [7:0]  PKT_REM_AXIL_REQ    = 8'h24;
+    localparam logic [7:0]  PKT_REM_AXIL_RESP   = 8'h25;
+
+    localparam logic [2:0]  REM_OP_NONE       = 3'd0;
+    localparam logic [2:0]  REM_OP_AXI_WRITE  = 3'd1;
+    localparam logic [2:0]  REM_OP_AXI_READ   = 3'd2;
+    localparam logic [2:0]  REM_OP_AXIL_READ  = 3'd3;
+    localparam logic [2:0]  REM_OP_AXIL_WRITE = 3'd4;
+    localparam logic [2:0]  REM_OP_ABORT_CLR  = 3'd7;
 
     typedef struct packed {
         logic [6:0]  gpio_pins;     // {sda, scl, mod_sel_l, reset_l, lp_mode, int_l, prsn_l}
@@ -303,9 +370,10 @@ module fwe_qsfp_100g #(
     wire        mig_tap_ok_ui     = (mig_dbg_ui_q[39:32] == 8'hA5) && mig_dbg_ui_q[0] && calib_ui_q;
     wire [15:0] local_mig_stat_ui = {mig_dbg_ui_q[39:32], 7'd0, mig_tap_ok_ui};
 
-    // Default control: bit 0 = pull MOD_SEL_L low (0), bit 2 = pull LP_MODE low (0 -> High Power!)
+    // Default control: bit 0 = pull MOD_SEL_L low (0), bit 2 = pull LP_MODE low (0 -> High Power!),
+    // bit 17 = freeze rx_auto_pol_q at 4'b0000 for standalone QSPI boot on XCKU5P_SINGLE_QSFP.
     // Bit 20 = pull SCL low, Bit 21 = pull SDA low (for direct software/VIO SFF-8636 bit-banging).
-    logic [31:0] reg_ctrl_ui_q = 32'h0000_0005;
+    logic [31:0] reg_ctrl_ui_q = 32'h0002_0005;
     wire  [31:0] ctrl_ui_to_fr;
     wire  [31:0] eff_ctrl_fr;
     wire  [31:0] eff_ctrl_ui;
@@ -1145,7 +1213,8 @@ module fwe_qsfp_100g #(
                             end
                         end else if (!rx_lane_up_q[gp] && !eff_ctrl_rx[17]) begin
                             if (r0_hdr_q[gp] == 2'b01 &&
-                                (dscr_res[7:0] == ~BLK_IDLE || dscr_res[15:0] == ~{8'hA5, BLK_AM})) begin
+                                ({dscr_res[63:48], dscr_res[7:0]} == ~{16'hD0A0, BLK_IDLE} ||
+                                 dscr_res[15:0] == ~{8'hA5, BLK_AM})) begin
                                 if (rx_inv_hits_q[gp] != 5'h1F) rx_inv_hits_q[gp] <= rx_inv_hits_q[gp] + 5'd1;
                             end
                             if ((rx_pol_timer_q[gp] & POL_WIN_MASK[11:0]) == POL_WIN_MASK[11:0]) begin
@@ -1681,6 +1750,50 @@ module fwe_qsfp_100g #(
 
     wire ui_clr_cnt = eff_ctrl_ui[6];
 
+    // -------------------------------------------------------------------------
+    // 8B. M9 100G Remote Worker Bridge: Initiator + Responder + AXI4/AXIL Masters
+    // -------------------------------------------------------------------------
+    localparam int REM_RETRY_CYCLES = (SIM_FAST_RETRY != 0) ? 256 : 2666; // ~8.0 us on 333.25 MHz hardware
+    localparam int REM_MAX_RETRIES  = 64;
+
+    // Power-of-two window check on registered 33-bit end_addr = {1'b0, base} + {1'b0, byte_len}
+    // (evaluated in INIT_VALIDATE after INIT_IDLE registers end_addr and 1..16 MiB byte_len bounds).
+    function automatic logic valid_registered_window(
+        input logic [31:0] base,
+        input logic [32:0] end_addr
+    );
+        logic in_ddr4, in_uram;
+        in_ddr4 = (base[31] == 1'b0) &&
+                  ((end_addr[32:31] == 2'b00) || (end_addr == 33'h0_8000_0000));
+        in_uram = (base[31:21] == 11'h400) &&
+                  ((end_addr[32:21] == 12'h400) || (end_addr == 33'h0_8020_0000));
+        return in_ddr4 || in_uram;
+    endfunction
+
+    function automatic logic valid_axi_chunk(
+        input logic [31:0] addr,
+        input logic [15:0] beats
+    );
+        logic [8:0] page_end_beats;
+        page_end_beats = {2'b00, addr[11:5]} + beats[8:0];
+        return (addr[4:0] == 5'd0) && (beats >= 16'd1) && (beats <= 16'd128) &&
+               (page_end_beats <= 9'd128) &&
+               ((addr[31] == 1'b0) || (addr[31:21] == 11'h400));
+    endfunction
+
+    function automatic logic [7:0] calc_chunk_beats(
+        input logic [31:0] loc_addr,
+        input logic [31:0] rem_addr,
+        input logic [19:0] beats_left
+    );
+        logic [7:0] max_loc, max_rem, lim;
+        max_loc = 8'd128 - {1'b0, loc_addr[11:5]};
+        max_rem = 8'd128 - {1'b0, rem_addr[11:5]};
+        lim     = (max_loc < max_rem) ? max_loc : max_rem;
+        if (beats_left < {12'd0, lim}) return beats_left[7:0];
+        else                           return lim;
+    endfunction
+
     typedef enum logic [2:0] {
         TXP_IDLE,
         TXP_ECHO_STREAM,
@@ -1689,20 +1802,333 @@ module fwe_qsfp_100g #(
         TXP_EOP
     } txp_state_e;
 
-    txp_state_e  txp_st_q      = TXP_IDLE;
-    logic [7:0]  txp_type_q    = PKT_PING;
-    logic [31:0] txp_seq_q     = 32'd0;
-    logic [15:0] txp_beats_q   = 16'd1;
-    logic [15:0] txp_bidx_q    = 16'd0;
-    logic [31:0] txp_arg0_q    = 32'd0;
-    logic [31:0] txp_crc_q [0:3];
-    logic        utx_pending_q = 1'b0;
+    typedef enum logic [2:0] {
+        TXSRC_PRBS,
+        TXSRC_USER,
+        TXSRC_RESP_META,
+        TXSRC_RESP_BUF,
+        TXSRC_INIT_META,
+        TXSRC_INIT_BUF
+    } txp_src_e;
+
+    typedef enum logic [3:0] {
+        INIT_IDLE,
+        INIT_VALIDATE,
+        INIT_PREP_CHUNK,
+        INIT_LOC_RD_AR,
+        INIT_LOC_RD_R,
+        INIT_REQ_TX,
+        INIT_WAIT_TX,
+        INIT_WAIT_RESP,
+        INIT_LOC_WR_AW,
+        INIT_LOC_WR_W,
+        INIT_LOC_WR_B
+    } init_state_e;
+
+    typedef enum logic [3:0] {
+        RESP_IDLE,
+        RESP_AXI_WR_AW,
+        RESP_AXI_WR_W,
+        RESP_AXI_WR_B,
+        RESP_AXI_RD_AR,
+        RESP_AXI_RD_R,
+        RESP_AXIL_WR,
+        RESP_AXIL_RD,
+        RESP_REQ_TX,
+        RESP_WAIT_TX
+    } resp_state_e;
+
+    typedef enum logic [1:0] {
+        RXP_WAIT_SOP,
+        RXP_DATA,
+        RXP_CHECK_EOP,
+        RXP_EMIT_ECHO_EOP
+    } rxp_state_e;
+
+    // Reset-free 128x256 (4 KiB = 1x RAMB36E2 each) store-and-forward chunk BRAMs
+    (* ram_style = "block" *) logic [255:0] init_buf [0:127];
+    (* ram_style = "block" *) logic [255:0] resp_buf [0:127];
+    logic         init_buf_we;
+    logic [6:0]   init_buf_waddr;
+    logic [255:0] init_buf_wdata;
+    logic         init_buf_re;
+    logic [6:0]   init_buf_raddr;
+    logic [255:0] init_buf_rdata_q = 256'd0;
+
+    logic         resp_buf_we;
+    logic [6:0]   resp_buf_waddr;
+    logic [255:0] resp_buf_wdata;
+    logic         resp_buf_re;
+    logic [6:0]   resp_buf_raddr;
+    logic [255:0] resp_buf_rdata_q = 256'd0;
+
+    initial begin
+        for (int bi = 0; bi < 128; bi++) begin
+            init_buf[bi] = 256'd0;
+            resp_buf[bi] = 256'd0;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (init_buf_we) init_buf[init_buf_waddr] <= init_buf_wdata;
+        if (init_buf_re) init_buf_rdata_q         <= init_buf[init_buf_raddr];
+    end
+
+    always_ff @(posedge clk) begin
+        if (resp_buf_we) resp_buf[resp_buf_waddr] <= resp_buf_wdata;
+        if (resp_buf_re) resp_buf_rdata_q         <= resp_buf[resp_buf_raddr];
+    end
+
+    // Host BAR0 + 0x505C..0x507C Remote Bridge CSR registers
+    logic [31:0] reg_rem_loc_addr_q   = 32'd0;
+    logic [31:0] reg_rem_rem_addr_q   = 32'd0;
+    logic [31:0] reg_rem_byte_len_q   = 32'd0;
+    logic [31:0] reg_rem_axil_wdata_q = 32'd0;
+    logic [31:0] reg_rem_axil_rdata_q = 32'd0;
+    logic        axil_rem_start_q     = 1'b0;
+    logic [2:0]  axil_rem_op_q        = REM_OP_NONE;
+    logic        axil_rem_abort_q     = 1'b0;
+
+    init_state_e init_st_q            = INIT_IDLE;
+    logic [2:0]  init_op_q            = REM_OP_NONE;
+    logic [31:0] init_cur_loc_q       = 32'd0;
+    logic [31:0] init_cur_rem_q       = 32'd0;
+    logic [32:0] init_loc_end_q       = 33'd0;
+    logic [32:0] init_rem_end_q       = 33'd0;
+    logic        init_len_align_ok_q  = 1'b0;
+    logic [19:0] init_beats_left_q    = 20'd0;
+    logic [7:0]  init_chunk_beats_q   = 8'd1;
+    logic [7:0]  init_idx_q           = 8'd0;
+    logic [31:0] init_axil_wdata_q    = 32'd0;
+    logic [31:0] init_req_id_q        = 32'd1;
+    logic [15:0] init_retry_timer_q   = 16'd0;
+    logic [7:0]  init_cmd_retries_q   = 8'd0;
+    logic [15:0] init_tot_retries_q   = 16'd0;
+    logic        init_abort_pend_q    = 1'b0;
+    logic        init_done_q          = 1'b0;
+    logic        init_err_timeout_q   = 1'b0;
+    logic        init_err_loc_axi_q   = 1'b0;
+    logic        init_err_rem_axi_q   = 1'b0;
+    logic        init_err_align_q     = 1'b0;
+    logic [1:0]  init_last_resp_q     = 2'b00;
+    logic [31:0] init_start_cyc_q     = 32'd0;
+    logic [31:0] init_elapsed_cyc_q   = 32'd0;
+
+    resp_state_e resp_st_q            = RESP_IDLE;
+    logic [7:0]  resp_req_type_q      = 8'd0;
+    logic [31:0] resp_req_id_q        = 32'd0;
+    logic [7:0]  resp_beats_q         = 8'd1;
+    logic [7:0]  resp_idx_q           = 8'd0;
+    logic [31:0] resp_addr_q          = 32'd0;
+    logic [31:0] resp_wdata_q         = 32'd0;
+    logic [31:0] resp_rdata_q         = 32'd0;
+    logic [1:0]  resp_code_q          = 2'b00;
+    logic [31:0] resp_req_cnt_q       = 32'd0;
+    logic        last_axil_wr_valid_q = 1'b0;
+    logic [31:0] last_axil_wr_id_q    = 32'd0;
+    logic [1:0]  last_axil_wr_resp_q  = 2'b00;
+
+    // 2-client round-robin m_axi arbiter (switches only between completed bursts)
+    logic        maxi_busy_q          = 1'b0;
+    logic        maxi_owner_q         = 1'b0; // 0 = init, 1 = resp
+    logic        maxi_last_resp_q     = 1'b0;
+
+    assign m_axi_awsize  = 3'b101; // 32 bytes (256-bit)
+    assign m_axi_awburst = 2'b01;  // INCR
+    assign m_axi_awcache = 4'b0011;
+    assign m_axi_awprot  = 3'b000;
+    assign m_axi_wstrb   = 32'hFFFF_FFFF;
+    assign m_axi_arsize  = 3'b101; // 32 bytes (256-bit)
+    assign m_axi_arburst = 2'b01;  // INCR
+    assign m_axi_arcache = 4'b0011;
+    assign m_axi_arprot  = 3'b000;
+
+    assign m_axil_awprot = 3'b000;
+    assign m_axil_wstrb  = 4'hF;
+    assign m_axil_arprot = 3'b000;
+
+    txp_state_e   txp_st_q         = TXP_IDLE;
+    txp_src_e     txp_src_q        = TXSRC_PRBS;
+    logic [7:0]   txp_type_q       = PKT_PING;
+    logic [31:0]  txp_seq_q        = 32'd0;
+    logic [15:0]  txp_beats_q      = 16'd1;
+    logic [15:0]  txp_bidx_q       = 16'd0;
+    logic [31:0]  txp_arg0_q       = 32'd0;
+    logic [31:0]  txp_arg1_q       = 32'd0;
+    logic [31:0]  txp_arg2_q       = 32'd0;
+    logic [255:0] txp_meta_beat_q  = 256'd0;
+    logic [31:0]  txp_crc_q [0:3];
+    logic         utx_pending_q    = 1'b0;
+    logic         txp_init_done_p;
+    logic         txp_resp_done_p;
+
+    rxp_state_e   rxp_st_q              = RXP_WAIT_SOP;
+    logic [7:0]   rxp_type_q            = 8'd0;
+    logic [31:0]  rxp_seq_q             = 32'd0;
+    logic [15:0]  rxp_beats_q           = 16'd0;
+    logic [15:0]  rxp_bidx_q            = 16'd0;
+    logic [31:0]  rxp_arg0_q            = 32'd0;
+    logic [31:0]  rxp_arg1_q            = 32'd0;
+    logic [31:0]  rxp_arg2_q            = 32'd0;
+    logic         rxp_echo_en_q         = 1'b0;
+    logic         rxp_pay_bad_q         = 1'b0;
+    logic         rxp_rem_req_accept_q  = 1'b0;
+    logic         rxp_rem_resp_accept_q = 1'b0;
+    logic [31:0]  rxp_crc_q  [0:3];
+    logic [31:0]  echo_crc_q [0:3];
+    logic [3:0]   eop_lane_ok_q         = 4'h0;
+    logic         eop_len_ok_q          = 1'b0;
+    logic         rxp_deliver_req_p;
+    logic         rxp_deliver_resp_p;
+
+    wire rx_can_consume = (rxp_st_q != RXP_CHECK_EOP) && (rxp_st_q != RXP_EMIT_ECHO_EOP) &&
+                          !rx_afifo_empty && !rx_afifo_rd_rst_busy;
+    assign rx_afifo_rd_en = rx_can_consume;
 
     wire [31:0] ping_inflight = bench_sent_q - bench_pong_rcvd_q;
 
+    // Forward declarations for BAR0/internal status wires read by local & remote CSR muxes
+    wire [31:0] reg_link_status_ui;
+    wire [31:0] reg_lane_map_ui;
+    wire [31:0] reg_err_cnts_ui;
+    wire [31:0] reg_bench_stat_ui;
+    wire [31:0] reg_gpio_in_ui;
+    wire [31:0] reg_icap_status_ui;
+    wire [31:0] reg_rem_status_ui;
+
+    // Single-port read/write muxes for init_buf and resp_buf BRAMs
+    always_comb begin
+        init_buf_we    = 1'b0;
+        init_buf_waddr = 7'd0;
+        init_buf_wdata = 256'd0;
+        if (init_st_q == INIT_LOC_RD_R && maxi_busy_q && !maxi_owner_q) begin
+            init_buf_we    = m_axi_rvalid && m_axi_rready;
+            init_buf_waddr = init_idx_q[6:0];
+            init_buf_wdata = m_axi_rdata;
+        end else if (rxp_st_q == RXP_DATA && rx_can_consume && !rx_afifo_dout[259] &&
+                     rxp_rem_resp_accept_q && init_st_q == INIT_WAIT_RESP &&
+                     !axil_rem_abort_q && !init_abort_pend_q &&
+                     rxp_seq_q == init_req_id_q &&
+                     rxp_type_q == PKT_REM_AXI_RD_RESP &&
+                     rxp_arg0_q[1:0] == 2'b00 &&
+                     rxp_bidx_q < 16'd128) begin
+            init_buf_we    = 1'b1;
+            init_buf_waddr = rxp_bidx_q[6:0];
+            init_buf_wdata = rx_afifo_dout[255:0];
+        end
+
+        init_buf_re    = 1'b0;
+        init_buf_raddr = 7'd0;
+        if (txp_src_q == TXSRC_INIT_BUF && (txp_st_q == TXP_SOP || txp_st_q == TXP_DATA)) begin
+            if (txp_st_q == TXP_SOP && !tx_afifo_full) begin
+                init_buf_re    = 1'b1;
+                init_buf_raddr = 7'd0;
+            end else if (txp_st_q == TXP_DATA && !tx_afifo_full) begin
+                init_buf_re    = 1'b1;
+                init_buf_raddr = txp_bidx_q[6:0] + 7'd1;
+            end
+        end else if (init_st_q == INIT_LOC_WR_AW) begin
+            init_buf_re    = 1'b1;
+            init_buf_raddr = 7'd0;
+        end else if (init_st_q == INIT_LOC_WR_W && maxi_busy_q && !maxi_owner_q) begin
+            init_buf_re    = m_axi_wvalid && m_axi_wready;
+            init_buf_raddr = init_idx_q[6:0] + 7'd1;
+        end
+
+        resp_buf_we    = 1'b0;
+        resp_buf_waddr = 7'd0;
+        resp_buf_wdata = 256'd0;
+        if (resp_st_q == RESP_AXI_RD_R && maxi_busy_q && maxi_owner_q) begin
+            resp_buf_we    = m_axi_rvalid && m_axi_rready;
+            resp_buf_waddr = resp_idx_q[6:0];
+            resp_buf_wdata = m_axi_rdata;
+        end else if (rxp_st_q == RXP_DATA && rx_can_consume && !rx_afifo_dout[259] &&
+                     rxp_rem_req_accept_q && rxp_type_q == PKT_REM_AXI_WR_REQ &&
+                     rxp_bidx_q < 16'd128 && resp_st_q == RESP_IDLE) begin
+            resp_buf_we    = 1'b1;
+            resp_buf_waddr = rxp_bidx_q[6:0];
+            resp_buf_wdata = rx_afifo_dout[255:0];
+        end
+
+        resp_buf_re    = 1'b0;
+        resp_buf_raddr = 7'd0;
+        if (txp_src_q == TXSRC_RESP_BUF && (txp_st_q == TXP_SOP || txp_st_q == TXP_DATA)) begin
+            if (txp_st_q == TXP_SOP && !tx_afifo_full) begin
+                resp_buf_re    = 1'b1;
+                resp_buf_raddr = 7'd0;
+            end else if (txp_st_q == TXP_DATA && !tx_afifo_full) begin
+                resp_buf_re    = 1'b1;
+                resp_buf_raddr = txp_bidx_q[6:0] + 7'd1;
+            end
+        end else if (resp_st_q == RESP_AXI_WR_AW) begin
+            resp_buf_re    = 1'b1;
+            resp_buf_raddr = 7'd0;
+        end else if (resp_st_q == RESP_AXI_WR_W && maxi_busy_q && maxi_owner_q) begin
+            resp_buf_re    = m_axi_wvalid && m_axi_wready;
+            resp_buf_raddr = resp_idx_q[6:0] + 7'd1;
+        end
+    end
+
+    // Combinational m_axi channel mux selected strictly by registered maxi_busy_q & maxi_owner_q
+    always_comb begin
+        m_axi_awaddr  = 32'd0;
+        m_axi_awlen   = 8'd0;
+        m_axi_awvalid = 1'b0;
+        m_axi_wdata   = 256'd0;
+        m_axi_wlast   = 1'b0;
+        m_axi_wvalid  = 1'b0;
+        m_axi_bready  = 1'b0;
+        m_axi_araddr  = 32'd0;
+        m_axi_arlen   = 8'd0;
+        m_axi_arvalid = 1'b0;
+        m_axi_rready  = 1'b0;
+
+        if (maxi_busy_q) begin
+            if (!maxi_owner_q) begin
+                m_axi_awaddr  = init_cur_loc_q;
+                m_axi_awlen   = init_chunk_beats_q - 8'd1;
+                m_axi_awvalid = (init_st_q == INIT_LOC_WR_AW);
+                m_axi_wdata   = init_buf_rdata_q;
+                m_axi_wlast   = (init_idx_q + 8'd1 == init_chunk_beats_q);
+                m_axi_wvalid  = (init_st_q == INIT_LOC_WR_W);
+                m_axi_bready  = (init_st_q == INIT_LOC_WR_B);
+                m_axi_araddr  = init_cur_loc_q;
+                m_axi_arlen   = init_chunk_beats_q - 8'd1;
+                m_axi_arvalid = (init_st_q == INIT_LOC_RD_AR);
+                m_axi_rready  = (init_st_q == INIT_LOC_RD_R);
+            end else begin
+                m_axi_awaddr  = resp_addr_q;
+                m_axi_awlen   = resp_beats_q - 8'd1;
+                m_axi_awvalid = (resp_st_q == RESP_AXI_WR_AW);
+                m_axi_wdata   = resp_buf_rdata_q;
+                m_axi_wlast   = (resp_idx_q + 8'd1 == resp_beats_q);
+                m_axi_wvalid  = (resp_st_q == RESP_AXI_WR_W);
+                m_axi_bready  = (resp_st_q == RESP_AXI_WR_B);
+                m_axi_araddr  = resp_addr_q;
+                m_axi_arlen   = resp_beats_q - 8'd1;
+                m_axi_arvalid = (resp_st_q == RESP_AXI_RD_AR);
+                m_axi_rready  = (resp_st_q == RESP_AXI_RD_R);
+            end
+        end
+    end
+
+    wire tx_init_active  = (txp_st_q != TXP_IDLE) &&
+                           (txp_src_q == TXSRC_INIT_BUF || txp_src_q == TXSRC_INIT_META);
+    wire init_wants_maxi = !axil_rem_abort_q && !init_abort_pend_q &&
+                           ((init_st_q == INIT_LOC_RD_AR) || (init_st_q == INIT_LOC_WR_AW));
+    wire resp_wants_maxi = (resp_st_q == RESP_AXI_RD_AR) || (resp_st_q == RESP_AXI_WR_AW);
+
+    wire txp_can_start  = !tx_afifo_prog_full && !tx_afifo_wr_rst_busy && rx_stat_ui.ch_up &&
+                          (txp_st_q == TXP_IDLE) && echo_empty && rx_stat_ui.rem_rx_rdy;
+    wire txp_grant_resp = txp_can_start && (resp_st_q == RESP_REQ_TX);
+    wire txp_grant_init = txp_can_start && !axil_rem_abort_q && !init_abort_pend_q &&
+                          (resp_st_q != RESP_REQ_TX) && (init_st_q == INIT_REQ_TX);
+
+    // TX Packet Engine (Priority: echo_fifo > resp_tx > init_tx > user_tx > bench)
     always_ff @(posedge clk) begin
         if (fifo_rst_ui) begin
             txp_st_q            <= TXP_IDLE;
+            txp_src_q           <= TXSRC_PRBS;
             tx_afifo_wr_en      <= 1'b0;
             echo_rd_en          <= 1'b0;
             utx_rd_en           <= 1'b0;
@@ -1713,10 +2139,14 @@ module fwe_qsfp_100g #(
             bench_start_cyc_q   <= 32'd0;
             bench_elapsed_cyc_q <= 32'd0;
             tx_pkt_cnt_q        <= 32'd0;
+            txp_init_done_p     <= 1'b0;
+            txp_resp_done_p     <= 1'b0;
         end else begin
-            tx_afifo_wr_en <= 1'b0;
-            echo_rd_en     <= 1'b0;
-            utx_rd_en      <= 1'b0;
+            tx_afifo_wr_en  <= 1'b0;
+            echo_rd_en      <= 1'b0;
+            utx_rd_en       <= 1'b0;
+            txp_init_done_p <= 1'b0;
+            txp_resp_done_p <= 1'b0;
 
             if (ui_clr_cnt) tx_pkt_cnt_q <= 32'd0;
             if (axil_utx_send_q) utx_pending_q <= 1'b1;
@@ -1764,20 +2194,90 @@ module fwe_qsfp_100g #(
                             if (!(echo_dout[259] && echo_dout[7:0] == BLK_EOP)) begin
                                 txp_st_q <= TXP_ECHO_STREAM;
                             end
+                        end else if (resp_st_q == RESP_REQ_TX && rx_stat_ui.rem_rx_rdy) begin
+                            txp_seq_q <= resp_req_id_q;
+                            if (resp_req_type_q == PKT_REM_AXI_WR_REQ) begin
+                                txp_src_q       <= TXSRC_RESP_META;
+                                txp_type_q      <= PKT_REM_AXI_WR_ACK;
+                                txp_beats_q     <= 16'd1;
+                                txp_arg0_q      <= {30'd0, resp_code_q};
+                                txp_arg1_q      <= 32'd0;
+                                txp_arg2_q      <= 32'h64B6_6B21;
+                                txp_meta_beat_q <= {192'd0, 30'd0, resp_code_q, resp_req_id_q};
+                            end else if (resp_req_type_q == PKT_REM_AXI_RD_REQ) begin
+                                if (resp_code_q == 2'b00) begin
+                                    txp_src_q   <= TXSRC_RESP_BUF;
+                                    txp_beats_q <= {8'd0, resp_beats_q};
+                                end else begin
+                                    txp_src_q   <= TXSRC_RESP_META;
+                                    txp_beats_q <= 16'd1;
+                                end
+                                txp_type_q      <= PKT_REM_AXI_RD_RESP;
+                                txp_arg0_q      <= {30'd0, resp_code_q};
+                                txp_arg1_q      <= resp_addr_q;
+                                txp_arg2_q      <= 32'h64B6_6B23;
+                                txp_meta_beat_q <= 256'd0;
+                            end else begin
+                                txp_src_q       <= TXSRC_RESP_META;
+                                txp_type_q      <= PKT_REM_AXIL_RESP;
+                                txp_beats_q     <= 16'd1;
+                                txp_arg0_q      <= {30'd0, resp_code_q};
+                                txp_arg1_q      <= resp_rdata_q;
+                                txp_arg2_q      <= 32'h64B6_6B25;
+                                txp_meta_beat_q <= {160'd0, resp_rdata_q, 30'd0, resp_code_q, resp_req_id_q};
+                            end
+                            txp_st_q <= TXP_SOP;
+                        end else if (init_st_q == INIT_REQ_TX && !axil_rem_abort_q && !init_abort_pend_q &&
+                                     rx_stat_ui.rem_rx_rdy) begin
+                            txp_seq_q <= init_req_id_q;
+                            if (init_op_q == REM_OP_AXI_WRITE) begin
+                                txp_src_q       <= TXSRC_INIT_BUF;
+                                txp_type_q      <= PKT_REM_AXI_WR_REQ;
+                                txp_beats_q     <= {8'd0, init_chunk_beats_q};
+                                txp_arg0_q      <= init_cur_rem_q;
+                                txp_arg1_q      <= init_cur_loc_q;
+                                txp_arg2_q      <= 32'h64B6_6B20;
+                                txp_meta_beat_q <= 256'd0;
+                            end else if (init_op_q == REM_OP_AXI_READ) begin
+                                txp_src_q       <= TXSRC_INIT_META;
+                                txp_type_q      <= PKT_REM_AXI_RD_REQ;
+                                txp_beats_q     <= 16'd1;
+                                txp_arg0_q      <= init_cur_rem_q;
+                                txp_arg1_q      <= {24'd0, init_chunk_beats_q};
+                                txp_arg2_q      <= 32'h64B6_6B22;
+                                txp_meta_beat_q <= {160'd0, 24'd0, init_chunk_beats_q, init_cur_rem_q, init_req_id_q};
+                            end else begin
+                                txp_src_q       <= TXSRC_INIT_META;
+                                txp_type_q      <= PKT_REM_AXIL_REQ;
+                                txp_beats_q     <= 16'd1;
+                                txp_arg0_q      <= {(init_op_q == REM_OP_AXIL_WRITE), 15'd0, init_cur_rem_q[15:0]};
+                                txp_arg1_q      <= init_axil_wdata_q;
+                                txp_arg2_q      <= 32'h64B6_6B24;
+                                txp_meta_beat_q <= {160'd0, init_axil_wdata_q,
+                                                    (init_op_q == REM_OP_AXIL_WRITE), 15'd0, init_cur_rem_q[15:0],
+                                                    init_req_id_q};
+                            end
+                            txp_st_q <= TXP_SOP;
                         end else if (utx_pending_q && !utx_empty && rx_stat_ui.rem_rx_rdy) begin
                             utx_pending_q <= 1'b0;
+                            txp_src_q     <= TXSRC_USER;
                             txp_type_q    <= PKT_USER;
                             txp_seq_q     <= tx_pkt_cnt_q;
                             txp_beats_q   <= (axil_utx_beats_q == 16'd0) ? 16'd1 : axil_utx_beats_q;
                             txp_arg0_q    <= axil_utx_arg0_q;
+                            txp_arg1_q    <= 32'h64B6_6B01;
+                            txp_arg2_q    <= tx_pkt_cnt_q ^ axil_utx_arg0_q;
                             txp_st_q      <= TXP_SOP;
                         end else if (bench_busy_q && (bench_sent_q < run_bench_total_q) && rx_stat_ui.rem_rx_rdy &&
                                      ((run_bench_mode_q != PKT_PING) || (ping_inflight < 32'd8))) begin
+                            txp_src_q    <= TXSRC_PRBS;
                             txp_type_q   <= run_bench_mode_q;
                             txp_seq_q    <= bench_sent_q;
                             txp_beats_q  <= (run_bench_beats_q == 16'd0) ? 16'd1 :
                                             ((run_bench_beats_q > 16'd256) ? 16'd256 : run_bench_beats_q);
                             txp_arg0_q   <= ui_cyc_q;
+                            txp_arg1_q   <= 32'h64B6_6B01;
+                            txp_arg2_q   <= bench_sent_q ^ ui_cyc_q;
                             bench_sent_q <= bench_sent_q + 32'd1;
                             txp_st_q     <= TXP_SOP;
                         end
@@ -1797,8 +2297,8 @@ module fwe_qsfp_100g #(
                     if (!tx_afifo_full) begin
                         logic [255:0] sop_w;
                         sop_w = {
-                            {txp_seq_q ^ txp_arg0_q, 24'h55AA55, BLK_SOP},
-                            {32'h64B6_6B01,          24'hAA55AA, BLK_SOP},
+                            {txp_arg2_q,             24'h55AA55, BLK_SOP},
+                            {txp_arg1_q,             24'hAA55AA, BLK_SOP},
                             {txp_arg0_q,             16'hA55A,   8'h55, BLK_SOP},
                             {txp_seq_q, txp_beats_q, txp_type_q, BLK_SOP}
                         };
@@ -1812,14 +2312,26 @@ module fwe_qsfp_100g #(
                     end
                 end
                 TXP_DATA: begin
-                    if (!tx_afifo_full && ((txp_type_q != PKT_USER) || !utx_empty)) begin
+                    if (!tx_afifo_full && ((txp_src_q != TXSRC_USER) || !utx_empty)) begin
                         logic [255:0] pay_w;
-                        if (txp_type_q == PKT_USER) begin
-                            pay_w     = utx_dout[255:0];
-                            utx_rd_en <= 1'b1;
-                        end else begin
-                            pay_w = prbs_payload(txp_seq_q, txp_bidx_q);
-                        end
+                        case (txp_src_q)
+                            TXSRC_USER: begin
+                                pay_w     = utx_dout[255:0];
+                                utx_rd_en <= 1'b1;
+                            end
+                            TXSRC_RESP_META, TXSRC_INIT_META: begin
+                                pay_w = txp_meta_beat_q;
+                            end
+                            TXSRC_RESP_BUF: begin
+                                pay_w = resp_buf_rdata_q;
+                            end
+                            TXSRC_INIT_BUF: begin
+                                pay_w = init_buf_rdata_q;
+                            end
+                            default: begin
+                                pay_w = prbs_payload(txp_seq_q, txp_bidx_q);
+                            end
+                        endcase
                         tx_afifo_wr_en <= 1'b1;
                         tx_afifo_din   <= {1'b0, 3'b000, pay_w};
                         for (int k = 0; k < 4; k++) begin
@@ -1844,7 +2356,13 @@ module fwe_qsfp_100g #(
                         tx_afifo_wr_en <= 1'b1;
                         tx_afifo_din   <= {1'b1, 3'b000, eop_w};
                         tx_pkt_cnt_q   <= tx_pkt_cnt_q + 32'd1;
-                        txp_st_q       <= TXP_IDLE;
+                        if (txp_src_q == TXSRC_RESP_META || txp_src_q == TXSRC_RESP_BUF) begin
+                            txp_resp_done_p <= 1'b1;
+                        end else if (txp_src_q == TXSRC_INIT_META || txp_src_q == TXSRC_INIT_BUF) begin
+                            txp_init_done_p <= 1'b1;
+                        end
+                        txp_src_q <= TXSRC_PRBS;
+                        txp_st_q  <= TXP_IDLE;
                     end
                 end
                 default: txp_st_q <= TXP_IDLE;
@@ -1852,48 +2370,29 @@ module fwe_qsfp_100g #(
         end
     end
 
-    // Pipelined RX packet verifier (splits 144-bit CRC/length compare from counter updates for clean 333.25 MHz timing)
-    typedef enum logic [1:0] {
-        RXP_WAIT_SOP,
-        RXP_DATA,
-        RXP_CHECK_EOP,
-        RXP_EMIT_ECHO_EOP
-    } rxp_state_e;
-
-    rxp_state_e  rxp_st_q         = RXP_WAIT_SOP;
-    logic [7:0]  rxp_type_q       = 8'd0;
-    logic [31:0] rxp_seq_q        = 32'd0;
-    logic [15:0] rxp_beats_q      = 16'd0;
-    logic [15:0] rxp_bidx_q       = 16'd0;
-    logic [31:0] rxp_arg0_q       = 32'd0;
-    logic        rxp_echo_en_q    = 1'b0;
-    logic        rxp_pay_bad_q    = 1'b0;
-    logic [31:0] rxp_crc_q  [0:3];
-    logic [31:0] echo_crc_q [0:3];
-
-    logic [3:0]  eop_lane_ok_q    = 4'h0;
-    logic        eop_len_ok_q     = 1'b0;
-
-    wire rx_can_consume = (rxp_st_q != RXP_CHECK_EOP) && (rxp_st_q != RXP_EMIT_ECHO_EOP) &&
-                          !rx_afifo_empty && !rx_afifo_rd_rst_busy;
-    assign rx_afifo_rd_en = rx_can_consume;
-
+    // Pipelined RX packet verifier + CRC-gated delivery to Initiator & Responder
     always_ff @(posedge clk) begin
         if (fifo_rst_ui) begin
-            rxp_st_q          <= RXP_WAIT_SOP;
-            echo_wr_en        <= 1'b0;
-            urx_wr_en         <= 1'b0;
-            rx_pkt_ok_cnt_q   <= 32'd0;
-            pong_rx_cnt_q     <= 32'd0;
-            bench_pong_rcvd_q <= 32'd0;
-            crc_err_cnt_q     <= 16'd0;
-            payload_err_cnt_q <= 14'd0;
-            last_rtt_cyc_q    <= 16'd0;
-            eop_lane_ok_q     <= 4'h0;
-            eop_len_ok_q      <= 1'b0;
+            rxp_st_q              <= RXP_WAIT_SOP;
+            echo_wr_en            <= 1'b0;
+            urx_wr_en             <= 1'b0;
+            rx_pkt_ok_cnt_q       <= 32'd0;
+            pong_rx_cnt_q         <= 32'd0;
+            bench_pong_rcvd_q     <= 32'd0;
+            crc_err_cnt_q         <= 16'd0;
+            payload_err_cnt_q     <= 14'd0;
+            last_rtt_cyc_q        <= 16'd0;
+            eop_lane_ok_q         <= 4'h0;
+            eop_len_ok_q          <= 1'b0;
+            rxp_rem_req_accept_q  <= 1'b0;
+            rxp_rem_resp_accept_q <= 1'b0;
+            rxp_deliver_req_p     <= 1'b0;
+            rxp_deliver_resp_p    <= 1'b0;
         end else begin
-            echo_wr_en <= 1'b0;
-            urx_wr_en  <= 1'b0;
+            echo_wr_en         <= 1'b0;
+            urx_wr_en          <= 1'b0;
+            rxp_deliver_req_p  <= 1'b0;
+            rxp_deliver_resp_p <= 1'b0;
 
             if (ui_clr_cnt) begin
                 rx_pkt_ok_cnt_q   <= 32'd0;
@@ -1904,6 +2403,10 @@ module fwe_qsfp_100g #(
             if ((axil_bench_start_q || vio_bench_pulse) && !bench_busy_q) begin
                 bench_pong_rcvd_q <= 32'd0;
                 payload_err_cnt_q <= 14'd0;
+            end
+
+            if (init_st_q != INIT_WAIT_RESP || axil_rem_abort_q || init_abort_pend_q) begin
+                rxp_rem_resp_accept_q <= 1'b0;
             end
 
             if (rxp_st_q == RXP_CHECK_EOP) begin
@@ -1921,9 +2424,18 @@ module fwe_qsfp_100g #(
                         pong_rx_cnt_q     <= pong_rx_cnt_q + 32'd1;
                         bench_pong_rcvd_q <= bench_pong_rcvd_q + 32'd1;
                     end
+                    if (rxp_rem_req_accept_q && resp_st_q == RESP_IDLE) begin
+                        rxp_deliver_req_p <= 1'b1;
+                    end
+                    if (rxp_rem_resp_accept_q && init_st_q == INIT_WAIT_RESP &&
+                        !axil_rem_abort_q && !init_abort_pend_q && rxp_seq_q == init_req_id_q) begin
+                        rxp_deliver_resp_p <= 1'b1;
+                    end
                 end else begin
                     if (crc_err_cnt_q != 16'hFFFF) crc_err_cnt_q <= crc_err_cnt_q + 16'd1;
                 end
+                rxp_rem_req_accept_q  <= 1'b0;
+                rxp_rem_resp_accept_q <= 1'b0;
 
                 if (rxp_echo_en_q) begin
                     if (!crc_ok) echo_crc_q[0] <= echo_crc_q[0] ^ 32'hDEAD_BEEF;
@@ -1953,21 +2465,42 @@ module fwe_qsfp_100g #(
                     w[135:128] == BLK_SOP && w[199:192] == BLK_SOP) begin
                     logic [7:0]  ptype;
                     logic [15:0] pbeats;
-                    logic [31:0] pseq, parg0;
-                    logic        do_echo;
+                    logic [31:0] pseq, parg0, parg1, parg2;
+                    logic        do_echo, is_rem_req, is_exp_resp;
                     ptype   = w[15:8];
                     pbeats  = w[31:16];
                     pseq    = w[63:32];
                     parg0   = w[127:96];
+                    parg1   = w[191:160];
+                    parg2   = w[255:224];
                     do_echo = (ptype == PKT_PING) && !eff_ctrl_ui[7] && !echo_prog_full;
 
-                    rxp_type_q    <= ptype;
-                    rxp_beats_q   <= pbeats;
-                    rxp_seq_q     <= pseq;
-                    rxp_arg0_q    <= parg0;
-                    rxp_bidx_q    <= 16'd0;
-                    rxp_echo_en_q <= do_echo;
-                    rxp_pay_bad_q <= 1'b0;
+                    is_rem_req = (ptype == PKT_REM_AXI_WR_REQ ||
+                                  ptype == PKT_REM_AXI_RD_REQ ||
+                                  ptype == PKT_REM_AXIL_REQ) &&
+                                 (resp_st_q == RESP_IDLE) &&
+                                 (pbeats >= 16'd1) && (pbeats <= 16'd128);
+
+                    is_exp_resp = (init_st_q == INIT_WAIT_RESP) && !axil_rem_abort_q && !init_abort_pend_q &&
+                                  (pseq == init_req_id_q) && (
+                        (init_op_q == REM_OP_AXI_WRITE && ptype == PKT_REM_AXI_WR_ACK && pbeats == 16'd1) ||
+                        (init_op_q == REM_OP_AXI_READ  && ptype == PKT_REM_AXI_RD_RESP &&
+                         ((pbeats == {8'd0, init_chunk_beats_q}) || (parg0[1:0] != 2'b00 && pbeats == 16'd1))) ||
+                        ((init_op_q == REM_OP_AXIL_READ || init_op_q == REM_OP_AXIL_WRITE) &&
+                         ptype == PKT_REM_AXIL_RESP && pbeats == 16'd1)
+                    );
+
+                    rxp_type_q            <= ptype;
+                    rxp_beats_q           <= pbeats;
+                    rxp_seq_q             <= pseq;
+                    rxp_arg0_q            <= parg0;
+                    rxp_arg1_q            <= parg1;
+                    rxp_arg2_q            <= parg2;
+                    rxp_bidx_q            <= 16'd0;
+                    rxp_echo_en_q         <= do_echo;
+                    rxp_pay_bad_q         <= 1'b0;
+                    rxp_rem_req_accept_q  <= is_rem_req;
+                    rxp_rem_resp_accept_q <= is_exp_resp;
 
                     for (int k = 0; k < 4; k++) begin
                         rxp_crc_q[k] <= crc32_next64(32'hFFFF_FFFF, w[k*64 +: 64]);
@@ -2020,17 +2553,670 @@ module fwe_qsfp_100g #(
                         rxp_st_q         <= RXP_CHECK_EOP;
                     end else begin
                         if (crc_err_cnt_q != 16'hFFFF) crc_err_cnt_q <= crc_err_cnt_q + 16'd1;
-                        rxp_st_q <= RXP_WAIT_SOP;
+                        rxp_rem_req_accept_q  <= 1'b0;
+                        rxp_rem_resp_accept_q <= 1'b0;
+                        rxp_st_q              <= RXP_WAIT_SOP;
                     end
                 end
             end
         end
     end
 
+    // Remote Bridge Initiator, Responder & m_axi/m_axil Master State Machines
+    // (Reset strictly on !aresetn so an in-flight AXI4/AXIL burst is never severed mid-handshake)
+    logic        rem_icap_wr_wbstar_p;
+    logic [31:0] rem_icap_wbstar_val;
+    logic        rem_icap_wr_unlock_p;
+    logic [31:0] rem_icap_unlock_val;
+    logic        rem_icap_wr_ctrl_p;
+    logic [31:0] rem_icap_ctrl_val;
+
+    always_ff @(posedge clk) begin
+        if (!aresetn) begin
+            init_st_q            <= INIT_IDLE;
+            init_op_q            <= REM_OP_NONE;
+            init_cur_loc_q       <= 32'd0;
+            init_cur_rem_q       <= 32'd0;
+            init_loc_end_q       <= 33'd0;
+            init_rem_end_q       <= 33'd0;
+            init_len_align_ok_q  <= 1'b0;
+            init_beats_left_q    <= 20'd0;
+            init_chunk_beats_q   <= 8'd1;
+            init_idx_q           <= 8'd0;
+            init_axil_wdata_q    <= 32'd0;
+            init_req_id_q        <= 32'd1;
+            init_retry_timer_q   <= 16'd0;
+            init_cmd_retries_q   <= 8'd0;
+            init_tot_retries_q   <= 16'd0;
+            init_abort_pend_q    <= 1'b0;
+            init_done_q          <= 1'b0;
+            init_err_timeout_q   <= 1'b0;
+            init_err_loc_axi_q   <= 1'b0;
+            init_err_rem_axi_q   <= 1'b0;
+            init_err_align_q     <= 1'b0;
+            init_last_resp_q     <= 2'b00;
+            init_start_cyc_q     <= 32'd0;
+            init_elapsed_cyc_q   <= 32'd0;
+            reg_rem_axil_rdata_q <= 32'd0;
+
+            resp_st_q            <= RESP_IDLE;
+            resp_req_type_q      <= 8'd0;
+            resp_req_id_q        <= 32'd0;
+            resp_beats_q         <= 8'd1;
+            resp_idx_q           <= 8'd0;
+            resp_addr_q          <= 32'd0;
+            resp_wdata_q         <= 32'd0;
+            resp_rdata_q         <= 32'd0;
+            resp_code_q          <= 2'b00;
+            resp_req_cnt_q       <= 32'd0;
+            last_axil_wr_valid_q <= 1'b0;
+            last_axil_wr_id_q    <= 32'd0;
+            last_axil_wr_resp_q  <= 2'b00;
+
+            maxi_busy_q          <= 1'b0;
+            maxi_owner_q         <= 1'b0;
+            maxi_last_resp_q     <= 1'b0;
+
+            m_axil_awaddr        <= 32'd0;
+            m_axil_awvalid       <= 1'b0;
+            m_axil_wdata         <= 32'd0;
+            m_axil_wvalid        <= 1'b0;
+            m_axil_bready        <= 1'b0;
+            m_axil_araddr        <= 32'd0;
+            m_axil_arvalid       <= 1'b0;
+            m_axil_rready        <= 1'b0;
+
+            rem_icap_wr_wbstar_p <= 1'b0;
+            rem_icap_wbstar_val  <= 32'd0;
+            rem_icap_wr_unlock_p <= 1'b0;
+            rem_icap_unlock_val  <= 32'd0;
+            rem_icap_wr_ctrl_p   <= 1'b0;
+            rem_icap_ctrl_val    <= 32'd0;
+        end else begin
+            rem_icap_wr_wbstar_p <= 1'b0;
+            rem_icap_wr_unlock_p <= 1'b0;
+            rem_icap_wr_ctrl_p   <= 1'b0;
+
+            if (ui_clr_cnt) begin
+                init_tot_retries_q <= 16'd0;
+            end
+            if (!rx_stat_ui.ch_up) begin
+                last_axil_wr_valid_q <= 1'b0;
+            end
+
+            // m_axi burst grant when idle
+            if (!maxi_busy_q) begin
+                if (init_wants_maxi && (!resp_wants_maxi || maxi_last_resp_q)) begin
+                    maxi_busy_q      <= 1'b1;
+                    maxi_owner_q     <= 1'b0;
+                    maxi_last_resp_q <= 1'b0;
+                end else if (resp_wants_maxi) begin
+                    maxi_busy_q      <= 1'b1;
+                    maxi_owner_q     <= 1'b1;
+                    maxi_last_resp_q <= 1'b1;
+                end
+            end
+
+            // Host abort request: defer whenever init_* owns an active m_axi burst OR txp is actively
+            // streaming init_buf/meta so init_buf is never overwritten mid-packet!
+            if (axil_rem_abort_q) begin
+                if ((maxi_busy_q && !maxi_owner_q) || (init_st_q == INIT_WAIT_TX) || tx_init_active) begin
+                    init_abort_pend_q <= 1'b1;
+                end else begin
+                    init_st_q          <= INIT_IDLE;
+                    init_abort_pend_q  <= 1'b0;
+                    init_done_q        <= 1'b0;
+                    init_err_timeout_q <= 1'b0;
+                    init_err_loc_axi_q <= 1'b0;
+                    init_err_rem_axi_q <= 1'b0;
+                    init_err_align_q   <= 1'b0;
+                    init_last_resp_q   <= 2'b00;
+                    init_cmd_retries_q <= 8'd0;
+                end
+            end else if (init_abort_pend_q && init_st_q == INIT_IDLE &&
+                         !(maxi_busy_q && !maxi_owner_q) && !tx_init_active) begin
+                init_abort_pend_q  <= 1'b0;
+                init_done_q        <= 1'b0;
+                init_err_timeout_q <= 1'b0;
+                init_err_loc_axi_q <= 1'b0;
+                init_err_rem_axi_q <= 1'b0;
+                init_err_align_q   <= 1'b0;
+                init_last_resp_q   <= 2'b00;
+                init_cmd_retries_q <= 8'd0;
+            end
+
+            // ---------------- Initiator FSM ----------------
+            case (init_st_q)
+                INIT_IDLE: begin
+                    if (axil_rem_start_q && !axil_rem_abort_q && !tx_init_active) begin
+                        init_abort_pend_q   <= 1'b0;
+                        init_done_q         <= 1'b0;
+                        init_err_timeout_q  <= 1'b0;
+                        init_err_loc_axi_q  <= 1'b0;
+                        init_err_rem_axi_q  <= 1'b0;
+                        init_err_align_q    <= 1'b0;
+                        init_last_resp_q    <= 2'b00;
+                        init_cmd_retries_q  <= 8'd0;
+                        init_start_cyc_q    <= ui_cyc_q;
+                        init_op_q           <= axil_rem_op_q;
+                        // Stage 0: unconditionally latch operands + compute 33-bit end addresses
+                        // directly into flip-flops (cuts 10-LUT CARRY8->CE cone down to 3 levels!).
+                        init_cur_loc_q      <= reg_rem_loc_addr_q;
+                        init_cur_rem_q      <= reg_rem_rem_addr_q;
+                        init_axil_wdata_q   <= reg_rem_axil_wdata_q;
+                        init_beats_left_q   <= reg_rem_byte_len_q[24:5];
+                        init_loc_end_q      <= {1'b0, reg_rem_loc_addr_q} + {1'b0, reg_rem_byte_len_q};
+                        init_rem_end_q      <= {1'b0, reg_rem_rem_addr_q} + {1'b0, reg_rem_byte_len_q};
+                        init_len_align_ok_q <= (reg_rem_loc_addr_q[4:0] == 5'd0) &&
+                                               (reg_rem_rem_addr_q[4:0] == 5'd0) &&
+                                               (reg_rem_byte_len_q != 32'd0) &&
+                                               (reg_rem_byte_len_q[4:0] == 5'd0) &&
+                                               ((reg_rem_byte_len_q[31:24] == 8'h00) ||
+                                                (reg_rem_byte_len_q == 32'h0100_0000));
+                        init_st_q           <= INIT_VALIDATE;
+                    end
+                end
+
+                INIT_VALIDATE: begin
+                    if (init_abort_pend_q || axil_rem_abort_q) begin
+                        init_abort_pend_q  <= 1'b0;
+                        init_done_q        <= 1'b0;
+                        init_err_timeout_q <= 1'b0;
+                        init_err_loc_axi_q <= 1'b0;
+                        init_err_rem_axi_q <= 1'b0;
+                        init_err_align_q   <= 1'b0;
+                        init_last_resp_q   <= 2'b00;
+                        init_cmd_retries_q <= 8'd0;
+                        init_st_q          <= INIT_IDLE;
+                    end else if (!rx_stat_ui.ch_up || !rx_stat_ui.rem_ch_up) begin
+                        init_err_timeout_q <= 1'b1;
+                        init_elapsed_cyc_q <= 32'd0;
+                        init_st_q          <= INIT_IDLE;
+                    end else if (init_op_q == REM_OP_AXI_WRITE || init_op_q == REM_OP_AXI_READ) begin
+                        if (!init_len_align_ok_q ||
+                            !valid_registered_window(init_cur_loc_q, init_loc_end_q) ||
+                            !valid_registered_window(init_cur_rem_q, init_rem_end_q)) begin
+                            init_err_align_q   <= 1'b1;
+                            init_elapsed_cyc_q <= 32'd0;
+                            init_st_q          <= INIT_IDLE;
+                        end else begin
+                            init_st_q <= INIT_PREP_CHUNK;
+                        end
+                    end else if (init_op_q == REM_OP_AXIL_READ || init_op_q == REM_OP_AXIL_WRITE) begin
+                        if (init_cur_rem_q[1:0] != 2'b00 || init_cur_rem_q[31:16] != 16'd0) begin
+                            init_err_align_q   <= 1'b1;
+                            init_elapsed_cyc_q <= 32'd0;
+                            init_st_q          <= INIT_IDLE;
+                        end else begin
+                            init_chunk_beats_q <= 8'd1;
+                            init_req_id_q      <= (init_req_id_q == 32'hFFFF_FFFF) ? 32'd1 : (init_req_id_q + 32'd1);
+                            init_st_q          <= INIT_REQ_TX;
+                        end
+                    end else begin
+                        init_err_align_q   <= 1'b1;
+                        init_elapsed_cyc_q <= 32'd0;
+                        init_st_q          <= INIT_IDLE;
+                    end
+                end
+
+                INIT_PREP_CHUNK: begin
+                    if (init_abort_pend_q || axil_rem_abort_q) begin
+                        init_abort_pend_q  <= 1'b0;
+                        init_done_q        <= 1'b0;
+                        init_err_timeout_q <= 1'b0;
+                        init_err_loc_axi_q <= 1'b0;
+                        init_err_rem_axi_q <= 1'b0;
+                        init_err_align_q   <= 1'b0;
+                        init_last_resp_q   <= 2'b00;
+                        init_cmd_retries_q <= 8'd0;
+                        init_st_q          <= INIT_IDLE;
+                    end else begin
+                        init_chunk_beats_q <= calc_chunk_beats(init_cur_loc_q, init_cur_rem_q, init_beats_left_q);
+                        init_idx_q         <= 8'd0;
+                        init_req_id_q      <= (init_req_id_q == 32'hFFFF_FFFF) ? 32'd1 : (init_req_id_q + 32'd1);
+                        if (init_op_q == REM_OP_AXI_WRITE) begin
+                            init_st_q <= INIT_LOC_RD_AR;
+                        end else begin
+                            init_st_q <= INIT_REQ_TX;
+                        end
+                    end
+                end
+
+                INIT_LOC_RD_AR: begin
+                    if (maxi_busy_q && !maxi_owner_q && m_axi_arready) begin
+                        init_idx_q <= 8'd0;
+                        init_st_q  <= INIT_LOC_RD_R;
+                    end
+                end
+
+                INIT_LOC_RD_R: begin
+                    if (maxi_busy_q && !maxi_owner_q && m_axi_rvalid) begin
+                        if (m_axi_rresp != 2'b00) begin
+                            init_err_loc_axi_q <= 1'b1;
+                            init_last_resp_q   <= m_axi_rresp;
+                        end
+                        if (m_axi_rlast || (init_idx_q + 8'd1 == init_chunk_beats_q)) begin
+                            maxi_busy_q <= 1'b0;
+                            if (init_abort_pend_q || axil_rem_abort_q) begin
+                                init_abort_pend_q  <= 1'b0;
+                                init_done_q        <= 1'b0;
+                                init_err_timeout_q <= 1'b0;
+                                init_err_loc_axi_q <= 1'b0;
+                                init_err_rem_axi_q <= 1'b0;
+                                init_err_align_q   <= 1'b0;
+                                init_last_resp_q   <= 2'b00;
+                                init_cmd_retries_q <= 8'd0;
+                                init_st_q          <= INIT_IDLE;
+                            end else if (init_err_loc_axi_q || (m_axi_rresp != 2'b00)) begin
+                                init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                                init_st_q          <= INIT_IDLE;
+                            end else begin
+                                init_st_q <= INIT_REQ_TX;
+                            end
+                        end else begin
+                            init_idx_q <= init_idx_q + 8'd1;
+                        end
+                    end
+                end
+
+                INIT_REQ_TX: begin
+                    if (init_abort_pend_q || axil_rem_abort_q) begin
+                        init_abort_pend_q  <= 1'b0;
+                        init_done_q        <= 1'b0;
+                        init_err_timeout_q <= 1'b0;
+                        init_err_loc_axi_q <= 1'b0;
+                        init_err_rem_axi_q <= 1'b0;
+                        init_err_align_q   <= 1'b0;
+                        init_last_resp_q   <= 2'b00;
+                        init_cmd_retries_q <= 8'd0;
+                        init_st_q          <= INIT_IDLE;
+                    end else if (fifo_rst_ui || !rx_stat_ui.ch_up) begin
+                        init_err_timeout_q <= 1'b1;
+                        init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                        init_st_q          <= INIT_IDLE;
+                    end else if (txp_grant_init) begin
+                        init_st_q <= INIT_WAIT_TX;
+                    end
+                end
+
+                INIT_WAIT_TX: begin
+                    if (fifo_rst_ui) begin
+                        // txp_st_q resets synchronously on fifo_rst_ui, so init_buf is no longer read.
+                        if (init_abort_pend_q || axil_rem_abort_q) begin
+                            init_abort_pend_q  <= 1'b0;
+                            init_done_q        <= 1'b0;
+                            init_err_timeout_q <= 1'b0;
+                            init_err_loc_axi_q <= 1'b0;
+                            init_err_rem_axi_q <= 1'b0;
+                            init_err_align_q   <= 1'b0;
+                            init_last_resp_q   <= 2'b00;
+                            init_cmd_retries_q <= 8'd0;
+                        end else begin
+                            init_err_timeout_q <= 1'b1;
+                            init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                        end
+                        init_st_q <= INIT_IDLE;
+                    end else if (txp_init_done_p) begin
+                        if (init_abort_pend_q || axil_rem_abort_q) begin
+                            init_abort_pend_q  <= 1'b0;
+                            init_done_q        <= 1'b0;
+                            init_err_timeout_q <= 1'b0;
+                            init_err_loc_axi_q <= 1'b0;
+                            init_err_rem_axi_q <= 1'b0;
+                            init_err_align_q   <= 1'b0;
+                            init_last_resp_q   <= 2'b00;
+                            init_cmd_retries_q <= 8'd0;
+                            init_st_q          <= INIT_IDLE;
+                        end else if (!rx_stat_ui.ch_up) begin
+                            init_err_timeout_q <= 1'b1;
+                            init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                            init_st_q          <= INIT_IDLE;
+                        end else begin
+                            init_retry_timer_q <= 16'(REM_RETRY_CYCLES);
+                            init_st_q          <= INIT_WAIT_RESP;
+                        end
+                    end
+                end
+
+                INIT_WAIT_RESP: begin
+                    if (fifo_rst_ui || !rx_stat_ui.ch_up) begin
+                        init_err_timeout_q <= 1'b1;
+                        init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                        init_st_q          <= INIT_IDLE;
+                    end else if (rxp_deliver_resp_p) begin
+                        logic [1:0] rcode;
+                        rcode            = rxp_arg0_q[1:0];
+                        init_last_resp_q <= rcode;
+                        if (rcode != 2'b00) begin
+                            init_err_rem_axi_q <= 1'b1;
+                            init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                            init_st_q          <= INIT_IDLE;
+                        end else if (init_op_q == REM_OP_AXI_WRITE) begin
+                            if (init_beats_left_q <= {12'd0, init_chunk_beats_q}) begin
+                                init_beats_left_q  <= 20'd0;
+                                init_done_q        <= 1'b1;
+                                init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                                init_st_q          <= INIT_IDLE;
+                            end else begin
+                                init_cur_loc_q    <= init_cur_loc_q + {19'd0, init_chunk_beats_q, 5'd0};
+                                init_cur_rem_q    <= init_cur_rem_q + {19'd0, init_chunk_beats_q, 5'd0};
+                                init_beats_left_q <= init_beats_left_q - {12'd0, init_chunk_beats_q};
+                                init_st_q         <= INIT_PREP_CHUNK;
+                            end
+                        end else if (init_op_q == REM_OP_AXI_READ) begin
+                            init_idx_q <= 8'd0;
+                            init_st_q  <= INIT_LOC_WR_AW;
+                        end else begin
+                            if (init_op_q == REM_OP_AXIL_READ) begin
+                                reg_rem_axil_rdata_q <= rxp_arg1_q;
+                            end
+                            init_done_q        <= 1'b1;
+                            init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                            init_st_q          <= INIT_IDLE;
+                        end
+                    end else if (!((rxp_st_q != RXP_WAIT_SOP) && rxp_rem_resp_accept_q)) begin
+                        if (init_retry_timer_q == 16'd0) begin
+                            if (init_cmd_retries_q >= 8'(REM_MAX_RETRIES)) begin
+                                init_err_timeout_q <= 1'b1;
+                                init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                                init_st_q          <= INIT_IDLE;
+                            end else begin
+                                init_cmd_retries_q <= init_cmd_retries_q + 8'd1;
+                                if (init_tot_retries_q != 16'hFFFF) begin
+                                    init_tot_retries_q <= init_tot_retries_q + 16'd1;
+                                end
+                                init_st_q <= INIT_REQ_TX;
+                            end
+                        end else begin
+                            init_retry_timer_q <= init_retry_timer_q - 16'd1;
+                        end
+                    end
+                end
+
+                INIT_LOC_WR_AW: begin
+                    if (maxi_busy_q && !maxi_owner_q && m_axi_awready) begin
+                        init_idx_q <= 8'd0;
+                        init_st_q  <= INIT_LOC_WR_W;
+                    end
+                end
+
+                INIT_LOC_WR_W: begin
+                    if (maxi_busy_q && !maxi_owner_q && m_axi_wready) begin
+                        if (init_idx_q + 8'd1 >= init_chunk_beats_q) begin
+                            init_st_q <= INIT_LOC_WR_B;
+                        end else begin
+                            init_idx_q <= init_idx_q + 8'd1;
+                        end
+                    end
+                end
+
+                INIT_LOC_WR_B: begin
+                    if (maxi_busy_q && !maxi_owner_q && m_axi_bvalid) begin
+                        maxi_busy_q <= 1'b0;
+                        if (init_abort_pend_q || axil_rem_abort_q) begin
+                            init_abort_pend_q  <= 1'b0;
+                            init_done_q        <= 1'b0;
+                            init_err_timeout_q <= 1'b0;
+                            init_err_loc_axi_q <= 1'b0;
+                            init_err_rem_axi_q <= 1'b0;
+                            init_err_align_q   <= 1'b0;
+                            init_last_resp_q   <= 2'b00;
+                            init_cmd_retries_q <= 8'd0;
+                            init_st_q          <= INIT_IDLE;
+                        end else if (m_axi_bresp != 2'b00) begin
+                            init_err_loc_axi_q <= 1'b1;
+                            init_last_resp_q   <= m_axi_bresp;
+                            init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                            init_st_q          <= INIT_IDLE;
+                        end else if (init_beats_left_q <= {12'd0, init_chunk_beats_q}) begin
+                            init_beats_left_q  <= 20'd0;
+                            init_done_q        <= 1'b1;
+                            init_elapsed_cyc_q <= ui_cyc_q - init_start_cyc_q;
+                            init_st_q          <= INIT_IDLE;
+                        end else begin
+                            init_cur_loc_q    <= init_cur_loc_q + {19'd0, init_chunk_beats_q, 5'd0};
+                            init_cur_rem_q    <= init_cur_rem_q + {19'd0, init_chunk_beats_q, 5'd0};
+                            init_beats_left_q <= init_beats_left_q - {12'd0, init_chunk_beats_q};
+                            init_st_q         <= INIT_PREP_CHUNK;
+                        end
+                    end
+                end
+
+                default: init_st_q <= INIT_IDLE;
+            endcase
+
+            // ---------------- Responder FSM ----------------
+            case (resp_st_q)
+                RESP_IDLE: begin
+                    if (rxp_deliver_req_p) begin
+                        resp_req_type_q <= rxp_type_q;
+                        resp_req_id_q   <= rxp_seq_q;
+                        resp_req_cnt_q  <= resp_req_cnt_q + 32'd1;
+                        resp_idx_q      <= 8'd0;
+                        resp_code_q     <= 2'b00;
+                        resp_rdata_q    <= 32'd0;
+
+                        if (rxp_type_q == PKT_REM_AXI_WR_REQ) begin
+                            last_axil_wr_valid_q <= 1'b0;
+                            resp_addr_q          <= rxp_arg0_q;
+                            resp_beats_q         <= rxp_beats_q[7:0];
+                            if (valid_axi_chunk(rxp_arg0_q, rxp_beats_q)) begin
+                                resp_st_q <= RESP_AXI_WR_AW;
+                            end else begin
+                                resp_code_q <= 2'b11;
+                                resp_st_q   <= RESP_REQ_TX;
+                            end
+                        end else if (rxp_type_q == PKT_REM_AXI_RD_REQ) begin
+                            last_axil_wr_valid_q <= 1'b0;
+                            resp_addr_q          <= rxp_arg0_q;
+                            resp_beats_q         <= rxp_arg1_q[7:0];
+                            if (valid_axi_chunk(rxp_arg0_q, rxp_arg1_q[15:0])) begin
+                                resp_st_q <= RESP_AXI_RD_AR;
+                            end else begin
+                                resp_beats_q <= 8'd1;
+                                resp_code_q  <= 2'b11;
+                                resp_st_q    <= RESP_REQ_TX;
+                            end
+                        end else if (rxp_type_q == PKT_REM_AXIL_REQ) begin
+                            logic        is_wr;
+                            logic [15:0] laddr;
+                            is_wr        = rxp_arg0_q[31];
+                            laddr        = rxp_arg0_q[15:0];
+                            resp_addr_q  <= {16'd0, laddr};
+                            resp_wdata_q <= rxp_arg1_q;
+                            resp_beats_q <= 8'd1;
+                            if (!is_wr) begin
+                                last_axil_wr_valid_q <= 1'b0;
+                            end
+
+                            if (laddr[1:0] != 2'b00) begin
+                                resp_code_q  <= 2'b11;
+                                resp_rdata_q <= 32'hDEAD_C0DE;
+                                resp_st_q    <= RESP_REQ_TX;
+                            end else if (is_wr && last_axil_wr_valid_q && (rxp_seq_q == last_axil_wr_id_q)) begin
+                                resp_code_q  <= last_axil_wr_resp_q;
+                                resp_rdata_q <= 32'd0;
+                                resp_st_q    <= RESP_REQ_TX;
+                            end else if (laddr[15:12] == 4'h5) begin
+                                // Internal Card #2 fwe_qsfp_0 CSR space (0x5000..0x53FF)
+                                if (!is_wr) begin
+                                    resp_code_q <= 2'b00;
+                                    if (laddr[11:10] != 2'b00) begin
+                                        resp_rdata_q <= 32'hDEAD_C0DE;
+                                    end else begin
+                                        case (laddr[9:2])
+                                            8'h00: resp_rdata_q <= CORE_ID_MAGIC;
+                                            8'h01: resp_rdata_q <= eff_ctrl_ui;
+                                            8'h02: resp_rdata_q <= reg_link_status_ui;
+                                            8'h03: resp_rdata_q <= {15'd0, rx_stat_ui.rem_rx_rdy, local_mig_stat_ui};
+                                            8'h04: resp_rdata_q <= reg_lane_map_ui;
+                                            8'h05: resp_rdata_q <= reg_err_cnts_ui;
+                                            8'h06: resp_rdata_q <= tx_pkt_cnt_q;
+                                            8'h07: resp_rdata_q <= rx_pkt_ok_cnt_q;
+                                            8'h0A: resp_rdata_q <= reg_bench_stat_ui;
+                                            8'h0E: resp_rdata_q <= reg_gpio_in_ui;
+                                            8'h0F: resp_rdata_q <= ui_cyc_q;
+                                            8'h10: resp_rdata_q <= reg_icap_wbstar_ui_q;
+                                            8'h11: resp_rdata_q <= {31'd0, icap_unlocked_ui_q};
+                                            8'h12: resp_rdata_q <= {icap_stat_ui.rem_hi16, icap_cmd_delay_ui_q};
+                                            8'h13: resp_rdata_q <= reg_icap_status_ui;
+                                            8'h14: resp_rdata_q <= icap_stat_ui.bootsts;
+                                            8'h16: resp_rdata_q <= REM_BRIDGE_CAP_MAGIC;
+                                            8'h1D: resp_rdata_q <= reg_rem_status_ui;
+                                            8'h1F: resp_rdata_q <= resp_req_cnt_q + 32'd1;
+                                            default: resp_rdata_q <= 32'hDEAD_C0DE;
+                                        endcase
+                                    end
+                                end else begin
+                                    logic valid_rem_icap_reg;
+                                    valid_rem_icap_reg = (laddr[11:10] == 2'b00) &&
+                                                         (laddr[9:2] == 8'h10 || laddr[9:2] == 8'h11 || laddr[9:2] == 8'h12);
+                                    if (laddr[11:10] == 2'b00 && laddr[9:2] == 8'h10) begin
+                                        rem_icap_wr_wbstar_p <= 1'b1;
+                                        rem_icap_wbstar_val  <= rxp_arg1_q;
+                                        resp_code_q          <= 2'b00;
+                                    end else if (laddr[11:10] == 2'b00 && laddr[9:2] == 8'h11) begin
+                                        rem_icap_wr_unlock_p <= 1'b1;
+                                        rem_icap_unlock_val  <= rxp_arg1_q;
+                                        resp_code_q          <= 2'b00;
+                                    end else if (laddr[11:10] == 2'b00 && laddr[9:2] == 8'h12) begin
+                                        rem_icap_wr_ctrl_p   <= 1'b1;
+                                        rem_icap_ctrl_val    <= rxp_arg1_q;
+                                        resp_code_q          <= 2'b00;
+                                    end else begin
+                                        resp_code_q <= 2'b10;
+                                    end
+                                    last_axil_wr_valid_q <= 1'b1;
+                                    last_axil_wr_id_q    <= rxp_seq_q;
+                                    last_axil_wr_resp_q  <= valid_rem_icap_reg ? 2'b00 : 2'b10;
+                                end
+                                resp_st_q <= RESP_REQ_TX;
+                            end else if (laddr[15:13] == 3'b011) begin
+                                // External Card #2 fwe_0 CSR space (0x6000..0x7FFF) via m_axil
+                                if (is_wr) begin
+                                    m_axil_awaddr  <= {16'd0, laddr};
+                                    m_axil_awvalid <= 1'b1;
+                                    m_axil_wdata   <= rxp_arg1_q;
+                                    m_axil_wvalid  <= 1'b1;
+                                    m_axil_bready  <= 1'b1;
+                                    resp_st_q      <= RESP_AXIL_WR;
+                                end else begin
+                                    m_axil_araddr  <= {16'd0, laddr};
+                                    m_axil_arvalid <= 1'b1;
+                                    m_axil_rready  <= 1'b1;
+                                    resp_st_q      <= RESP_AXIL_RD;
+                                end
+                            end else begin
+                                resp_code_q  <= 2'b11;
+                                resp_rdata_q <= 32'hDEAD_C0DE;
+                                resp_st_q    <= RESP_REQ_TX;
+                            end
+                        end
+                    end
+                end
+
+                RESP_AXI_WR_AW: begin
+                    if (maxi_busy_q && maxi_owner_q && m_axi_awready) begin
+                        resp_idx_q <= 8'd0;
+                        resp_st_q  <= RESP_AXI_WR_W;
+                    end
+                end
+
+                RESP_AXI_WR_W: begin
+                    if (maxi_busy_q && maxi_owner_q && m_axi_wready) begin
+                        if (resp_idx_q + 8'd1 >= resp_beats_q) begin
+                            resp_st_q <= RESP_AXI_WR_B;
+                        end else begin
+                            resp_idx_q <= resp_idx_q + 8'd1;
+                        end
+                    end
+                end
+
+                RESP_AXI_WR_B: begin
+                    if (maxi_busy_q && maxi_owner_q && m_axi_bvalid) begin
+                        maxi_busy_q <= 1'b0;
+                        resp_code_q <= m_axi_bresp;
+                        resp_st_q   <= RESP_REQ_TX;
+                    end
+                end
+
+                RESP_AXI_RD_AR: begin
+                    if (maxi_busy_q && maxi_owner_q && m_axi_arready) begin
+                        resp_idx_q <= 8'd0;
+                        resp_st_q  <= RESP_AXI_RD_R;
+                    end
+                end
+
+                RESP_AXI_RD_R: begin
+                    if (maxi_busy_q && maxi_owner_q && m_axi_rvalid) begin
+                        if (m_axi_rresp != 2'b00) begin
+                            resp_code_q <= m_axi_rresp;
+                        end
+                        if (m_axi_rlast || (resp_idx_q + 8'd1 == resp_beats_q)) begin
+                            maxi_busy_q <= 1'b0;
+                            resp_st_q   <= RESP_REQ_TX;
+                        end else begin
+                            resp_idx_q <= resp_idx_q + 8'd1;
+                        end
+                    end
+                end
+
+                RESP_AXIL_WR: begin
+                    if (m_axil_awvalid && m_axil_awready) begin
+                        m_axil_awvalid <= 1'b0;
+                    end
+                    if (m_axil_wvalid && m_axil_wready) begin
+                        m_axil_wvalid <= 1'b0;
+                    end
+                    if (m_axil_bvalid && m_axil_bready) begin
+                        m_axil_awvalid       <= 1'b0;
+                        m_axil_wvalid        <= 1'b0;
+                        m_axil_bready        <= 1'b0;
+                        resp_code_q          <= m_axil_bresp;
+                        last_axil_wr_valid_q <= 1'b1;
+                        last_axil_wr_id_q    <= resp_req_id_q;
+                        last_axil_wr_resp_q  <= m_axil_bresp;
+                        resp_st_q            <= RESP_REQ_TX;
+                    end
+                end
+
+                RESP_AXIL_RD: begin
+                    if (m_axil_arvalid && m_axil_arready) begin
+                        m_axil_arvalid <= 1'b0;
+                    end
+                    if (m_axil_rvalid && m_axil_rready) begin
+                        m_axil_arvalid <= 1'b0;
+                        m_axil_rready  <= 1'b0;
+                        resp_code_q    <= m_axil_rresp;
+                        resp_rdata_q   <= m_axil_rdata;
+                        resp_st_q      <= RESP_REQ_TX;
+                    end
+                end
+
+                RESP_REQ_TX: begin
+                    if (fifo_rst_ui || !rx_stat_ui.ch_up) begin
+                        resp_st_q <= RESP_IDLE;
+                    end else if (txp_grant_resp) begin
+                        resp_st_q <= RESP_WAIT_TX;
+                    end
+                end
+
+                RESP_WAIT_TX: begin
+                    // Wait until txp finishes reading resp_buf (or fifo_rst_ui resets txp_st_q)
+                    if (fifo_rst_ui || txp_resp_done_p) begin
+                        resp_st_q <= RESP_IDLE;
+                    end
+                end
+
+                default: resp_st_q <= RESP_IDLE;
+            endcase
+        end
+    end
+
     // -------------------------------------------------------------------------
     // 9. BAR0 + 0x5000 AXI4-Lite Slave (ui_clk = 333.25 MHz)
     // -------------------------------------------------------------------------
-    wire [31:0] reg_link_status_ui = {
+    assign reg_link_status_ui = {
         mig_tap_ok_ui,
         fr_stat_ui.gpio_pins[4], // mod_sel_l
         fr_stat_ui.gpio_pins[3], // reset_l
@@ -2045,28 +3231,28 @@ module fwe_qsfp_100g #(
         fr_stat_ui.gt_stat       // {rxcdrlock[3:0], gtpowergood[3:0], rx_cdr_stable, rx_reset_done, tx_reset_done, qpll0lock}
     };
 
-    wire [31:0] reg_lane_map_ui = {
+    assign reg_lane_map_ui = {
         rx_stat_ui.rem_mig,
         rx_stat_ui.dsk_spread,
         rx_stat_ui.auto_pol,
         rx_stat_ui.phys_lids
     };
 
-    wire [31:0] reg_err_cnts_ui = {
+    assign reg_err_cnts_ui = {
         rx_stat_ui.hard_err,
         rx_stat_ui.soft_err,
         crc_err_cnt_q
     };
 
-    wire [31:0] reg_bench_stat_ui = {
+    assign reg_bench_stat_ui = {
         last_rtt_cyc_q,
         payload_err_cnt_q,
         bench_done_q,
         bench_busy_q
     };
 
-    wire [31:0] reg_gpio_in_ui = {25'd0, fr_stat_ui.gpio_pins};
-    wire [31:0] reg_icap_status_ui = {
+    assign reg_gpio_in_ui = {25'd0, fr_stat_ui.gpio_pins};
+    assign reg_icap_status_ui = {
         icap_stat_ui.bootsts[15:0],
         9'd0,
         icap_stat_ui.fired,
@@ -2078,6 +3264,19 @@ module fwe_qsfp_100g #(
         icap_stat_ui.avail
     };
 
+    wire rem_busy_ui = (init_st_q != INIT_IDLE) || axil_rem_start_q || init_abort_pend_q || tx_init_active;
+    assign reg_rem_status_ui = {
+        init_tot_retries_q,
+        init_cmd_retries_q,
+        init_last_resp_q,
+        init_err_align_q,
+        init_err_rem_axi_q,
+        init_err_loc_axi_q,
+        init_err_timeout_q,
+        init_done_q,
+        rem_busy_ui
+    };
+
     logic         aw_lat_q  = 1'b0;
     logic [11:0]  aw_addr_q = 12'd0;
     logic         w_lat_q   = 1'b0;
@@ -2087,22 +3286,29 @@ module fwe_qsfp_100g #(
 
     always_ff @(posedge clk) begin
         if (!aresetn) begin
-            s_axil_awready     <= 1'b0;
-            s_axil_wready      <= 1'b0;
-            s_axil_bvalid      <= 1'b0;
-            s_axil_bresp       <= 2'b00;
-            s_axil_arready     <= 1'b0;
-            s_axil_rvalid      <= 1'b0;
-            s_axil_rresp       <= 2'b00;
-            s_axil_rdata       <= 32'd0;
+            s_axil_awready       <= 1'b0;
+            s_axil_wready        <= 1'b0;
+            s_axil_bvalid        <= 1'b0;
+            s_axil_bresp         <= 2'b00;
+            s_axil_arready       <= 1'b0;
+            s_axil_rvalid        <= 1'b0;
+            s_axil_rresp         <= 2'b00;
+            s_axil_rdata         <= 32'd0;
             aw_lat_q             <= 1'b0;
             w_lat_q              <= 1'b0;
-            reg_ctrl_ui_q        <= 32'h0000_0005;
+            reg_ctrl_ui_q        <= 32'h0002_0005;
             reg_icap_wbstar_ui_q <= 32'h0000_0000;
             icap_unlocked_ui_q   <= 1'b0;
             icap_arm_hold_ui_q   <= 4'd0;
             axil_bench_start_q   <= 1'b0;
             axil_utx_send_q      <= 1'b0;
+            axil_rem_start_q     <= 1'b0;
+            axil_rem_op_q        <= REM_OP_NONE;
+            axil_rem_abort_q     <= 1'b0;
+            reg_rem_loc_addr_q   <= 32'd0;
+            reg_rem_rem_addr_q   <= 32'd0;
+            reg_rem_byte_len_q   <= 32'd0;
+            reg_rem_axil_wdata_q <= 32'd0;
             utx_wr_en            <= 1'b0;
             urx_rd_en            <= 1'b0;
         end else begin
@@ -2111,6 +3317,8 @@ module fwe_qsfp_100g #(
             s_axil_arready     <= 1'b0;
             axil_bench_start_q <= 1'b0;
             axil_utx_send_q    <= 1'b0;
+            axil_rem_start_q   <= 1'b0;
+            axil_rem_abort_q   <= 1'b0;
             utx_wr_en          <= 1'b0;
             urx_rd_en          <= 1'b0;
 
@@ -2118,6 +3326,25 @@ module fwe_qsfp_100g #(
                 icap_arm_hold_ui_q <= icap_arm_hold_ui_q - 4'd1;
                 if (icap_arm_hold_ui_q == 4'd1) begin
                     icap_arm_tog_ui_q <= ~icap_arm_tog_ui_q;
+                end
+            end
+
+            // Remote ICAPE3 writes forwarded from Responder FSM (Card #2 over 100G fiber)
+            if (rem_icap_wr_wbstar_p) begin
+                reg_icap_wbstar_ui_q <= rem_icap_wbstar_val;
+            end
+            if (rem_icap_wr_unlock_p) begin
+                icap_unlocked_ui_q <= (rem_icap_unlock_val == ICAP_UNLOCK_MAGIC);
+            end
+            if (rem_icap_wr_ctrl_p) begin
+                icap_unlocked_ui_q <= 1'b0;
+                if (rem_icap_ctrl_val == 32'h0000_0000 || rem_icap_ctrl_val[31:16] == 16'h434E) begin
+                    icap_arm_hold_ui_q   <= 4'd0;
+                    icap_cancel_tog_ui_q <= ~icap_cancel_tog_ui_q;
+                end else if (icap_unlocked_ui_q && rem_icap_ctrl_val[31:16] == ICAP_GO_MAGIC && icap_arm_hold_ui_q == 4'd0) begin
+                    icap_cmd_wbstar_ui_q <= reg_icap_wbstar_ui_q;
+                    icap_cmd_delay_ui_q  <= rem_icap_ctrl_val[15:0];
+                    icap_arm_hold_ui_q   <= 4'd12;
                 end
             end
 
@@ -2162,6 +3389,18 @@ module fwe_qsfp_100g #(
                             icap_cmd_wbstar_ui_q <= reg_icap_wbstar_ui_q;
                             icap_cmd_delay_ui_q  <= w_data_q[15:0];
                             icap_arm_hold_ui_q   <= 4'd12;
+                        end
+                    end
+                    8'h17: if (!rem_busy_ui) reg_rem_loc_addr_q   <= w_data_q;
+                    8'h18: if (!rem_busy_ui) reg_rem_rem_addr_q   <= w_data_q;
+                    8'h19: if (!rem_busy_ui) reg_rem_byte_len_q   <= w_data_q;
+                    8'h1A: if (!rem_busy_ui) reg_rem_axil_wdata_q <= w_data_q;
+                    8'h1C: begin
+                        if (w_data_q[2:0] == REM_OP_ABORT_CLR) begin
+                            axil_rem_abort_q <= 1'b1;
+                        end else if (w_data_q[31] && !rem_busy_ui) begin
+                            axil_rem_op_q    <= w_data_q[2:0];
+                            axil_rem_start_q <= 1'b1;
                         end
                     end
                     8'h20, 8'h21, 8'h22, 8'h23, 8'h24, 8'h25, 8'h26, 8'h27: begin
@@ -2218,6 +3457,16 @@ module fwe_qsfp_100g #(
                     8'h12: s_axil_rdata <= {icap_stat_ui.rem_hi16, icap_cmd_delay_ui_q};
                     8'h13: s_axil_rdata <= reg_icap_status_ui;
                     8'h14: s_axil_rdata <= icap_stat_ui.bootsts;
+                    8'h16: s_axil_rdata <= REM_BRIDGE_CAP_MAGIC;
+                    8'h17: s_axil_rdata <= reg_rem_loc_addr_q;
+                    8'h18: s_axil_rdata <= reg_rem_rem_addr_q;
+                    8'h19: s_axil_rdata <= reg_rem_byte_len_q;
+                    8'h1A: s_axil_rdata <= reg_rem_axil_wdata_q;
+                    8'h1B: s_axil_rdata <= reg_rem_axil_rdata_q;
+                    8'h1C: s_axil_rdata <= {29'd0, init_op_q};
+                    8'h1D: s_axil_rdata <= reg_rem_status_ui;
+                    8'h1E: s_axil_rdata <= init_elapsed_cyc_q;
+                    8'h1F: s_axil_rdata <= resp_req_cnt_q;
                     8'h28: s_axil_rdata <= {6'd0, utx_cnt, 14'd0, utx_full, utx_empty};
                     8'h30, 8'h31, 8'h32, 8'h33, 8'h34, 8'h35, 8'h36, 8'h37: begin
                         s_axil_rdata <= urx_lat_q[s_axil_araddr[4:2]*32 +: 32];
