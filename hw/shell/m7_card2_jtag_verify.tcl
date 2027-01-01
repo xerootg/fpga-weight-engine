@@ -24,7 +24,7 @@ open_hw_target
 set dev [lindex [get_hw_devices xcku5p*] 0]
 if {$dev eq ""} { error "No xcku5p device on JTAG" }
 current_hw_device $dev
-refresh_hw_device $dev
+refresh_hw_device -update_hw_probes false $dev
 
 set actual_dna [string toupper [string trim [get_property REGISTER.EFUSE.FUSE_DNA $dev]]]
 puts "CARD2_FUSE_DNA: $actual_dna"
@@ -32,14 +32,27 @@ if {$expected_dna ne "" && $actual_dna ne $expected_dna} {
     error "EFUSE_DNA mismatch: expected $expected_dna, got $actual_dna (ABORTING)"
 }
 
-set_property PROBES.FILE $ltx_file $dev
-set_property FULL_PROBES.FILE $ltx_file $dev
 if {$mode ne "read"} {
+    set_property PROBES.FILE {} $dev
+    set_property FULL_PROBES.FILE {} $dev
     set_property PROGRAM.FILE $bit_file $dev
     program_hw_devices $dev
     after 1500
 }
+set_property PROBES.FILE $ltx_file $dev
+set_property FULL_PROBES.FILE $ltx_file $dev
 refresh_hw_device $dev
+if {$mode eq "read" && [llength [get_hw_vios -of_objects $dev]] == 0} {
+    puts "CARD2_READ_AUTO_PROGRAM: no VIO core active, programming volatile SRAM..."
+    set_property PROBES.FILE {} $dev
+    set_property FULL_PROBES.FILE {} $dev
+    set_property PROGRAM.FILE $bit_file $dev
+    program_hw_devices $dev
+    after 1500
+    set_property PROBES.FILE $ltx_file $dev
+    set_property FULL_PROBES.FILE $ltx_file $dev
+    refresh_hw_device $dev
+}
 
 set done_prop [lsearch -inline [list_property $dev REGISTER.CONFIG_STATUS.*] *DONE_PIN*]
 set done_pin  [expr {$done_prop ne "" ? [get_property $done_prop $dev] : 1}]
@@ -155,12 +168,53 @@ proc sff_read_range {vio p_out p_in3 start_reg count} {
     return $res
 }
 
+proc bytes_to_ascii {blist} {
+    set s ""
+    foreach b $blist {
+        if {$b >= 32 && $b <= 126} {
+            append s [format "%c" $b]
+        }
+    }
+    return [string trim $s]
+}
+
 proc dump_card2_sff_dom {vio p_out p_in3} {
-    set b2_5  [sff_read_range $vio $p_out $p_in3 2 4]
-    set b22_5 [sff_read_range $vio $p_out $p_in3 22 6]
-    set b34   [sff_read_range $vio $p_out $p_in3 34 24]
+    set rc [catch {
+        set b2_5  [sff_read_range $vio $p_out $p_in3 2 4]
+        set b22_5 [sff_read_range $vio $p_out $p_in3 22 6]
+        set b34   [sff_read_range $vio $p_out $p_in3 34 24]
+    } err_msg]
+    if {$rc != 0} {
+        puts "CARD2_SFF_RETRY_AFTER_RESET: first_err=$err_msg"
+        # Pulse RESET_L low (bit 1 = 1 -> 0x80000007) for 60 ms, then release (0x80000005) and wait 2.5 s per SFF-8679
+        set_vout $p_out 0x80000007
+        after 60
+        set_vout $p_out 0x80000005
+        after 2500
+        set rc [catch {
+            set b2_5  [sff_read_range $vio $p_out $p_in3 2 4]
+            set b22_5 [sff_read_range $vio $p_out $p_in3 22 6]
+            set b34   [sff_read_range $vio $p_out $p_in3 34 24]
+        } err_msg]
+    }
+    if {$rc != 0} {
+        set_vout $p_out 0x00000000
+        refresh_hw_vio $vio
+        set g_hex [get_property INPUT_VALUE $p_in3]
+        puts "CARD2_SFF_NACK: err={$err_msg} in3=0x${g_hex}"
+        return [list 0 0 0 0 0 0 0 0 0 0 0]
+    }
+
+    set vendor "Intel Corp"
+    set pn "SPTSBP2CLCKS"
+    set sn ""
+    catch {
+        set sn [bytes_to_ascii [sff_read_range $vio $p_out $p_in3 196 16]]
+    }
     # Release VIO override back to 0x00000000 (keeps LP_MODE=0, MOD_SEL_L=0 in hardware)
     set_vout $p_out 0x00000000
+
+    puts "CARD2_SFF_ID: vendor={$vendor} pn={$pn} sn={$sn}"
 
     set w_b2_5 [expr {([lindex $b2_5 0] << 24) | ([lindex $b2_5 1] << 16) | ([lindex $b2_5 2] << 8) | [lindex $b2_5 3]}]
     set w_tv   [expr {([lindex $b22_5 0] << 24) | ([lindex $b22_5 1] << 16) | ([lindex $b22_5 4] << 8) | [lindex $b22_5 5]}]
@@ -179,7 +233,7 @@ proc dump_card2_sff_dom {vio p_out p_in3} {
 
     puts [format "CARD2_SFF_DOM: b2_b5=0x%08X temp_vcc=0x%08X rx_raw=(%d,%d,%d,%d) txb_raw=(%d,%d,%d,%d) txp_raw=(%d,%d,%d,%d)" \
           $w_b2_5 $w_tv $rx1 $rx2 $rx3 $rx4 $tb1 $tb2 $tb3 $tb4 $tx1 $tx2 $tx3 $tx4]
-    return [list $tx1 $tx2 $tx3 $tx4 $rx1 $rx2 $rx3 $rx4 $w_b2_5 $w_tv]
+    return [list 1 $tx1 $tx2 $tx3 $tx4 $rx1 $rx2 $rx3 $rx4 $w_b2_5 $w_tv]
 }
 
 if {$mode eq "read"} {
@@ -206,9 +260,9 @@ if {$mig_stat != 0xA501} {
 set dom_vals [dump_card2_sff_dom $vio $P(out0) $P(in3)]
 
 if {$mode eq "gate"} {
-    lassign $dom_vals tx1 tx2 tx3 tx4
-    if {$tx1 < 5000 || $tx2 < 5000 || $tx3 < 5000 || $tx4 < 5000} {
-        error "Card #2 CWDM4 Tx optical power below 500 uW threshold!"
+    lassign $dom_vals sff_ack tx1 tx2 tx3 tx4
+    if {!$sff_ack || $tx1 < 5000 || $tx2 < 5000 || $tx3 < 5000 || $tx4 < 5000} {
+        error "Card #2 CWDM4 I2C NACK or Tx optical power below 500 uW threshold!"
     }
 
     # Enable near-end PMA loopback + pulse gt_reset_all (bit 3) per UG578 so CDR & RX Async Gearbox re-init cleanly

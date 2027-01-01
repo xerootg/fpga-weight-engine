@@ -75,6 +75,8 @@ def parse_card2_vio_log(path: str | None) -> dict[str, Any] | None:
     txt = open(path, "r", encoding="utf-8", errors="replace").read()
     vlines = [ln for ln in txt.splitlines() if "CARD2_LIVE_FIBER_STATUS:" in ln or "CARD2_OPTICAL_DEFAULT:" in ln]
     dlines = [ln for ln in txt.splitlines() if "CARD2_SFF_DOM:" in ln]
+    idlines = [ln for ln in txt.splitlines() if "CARD2_SFF_ID:" in ln]
+    nacklines = [ln for ln in txt.splitlines() if "CARD2_SFF_NACK:" in ln]
     out: dict[str, Any] = {}
     if vlines:
         last = vlines[-1]
@@ -115,6 +117,13 @@ def parse_card2_vio_log(path: str | None) -> dict[str, Any] | None:
                 tb_raw=[int(g[6]), int(g[7]), int(g[8]), int(g[9])],
                 tp_raw=[int(g[10]), int(g[11]), int(g[12]), int(g[13])],
             )
+            out["dom"]["i2c_ack"] = True
+    elif nacklines:
+        out["dom"] = {"i2c_ack": False, "raw_nack": nacklines[-1]}
+    if idlines:
+        idm = re.search(r"vendor=\{(.*?)\}\s+pn=\{(.*?)\}\s+sn=\{(.*?)\}", idlines[-1])
+        if idm:
+            out["transceiver"] = {"vendor": idm.group(1), "pn": idm.group(2), "sn": idm.group(3)}
     return out or None
 
 
@@ -298,6 +307,7 @@ def main() -> int:
     ap.add_argument("--dev", default="/dev/xdma0_user")
     ap.add_argument("--card2-vio-log", default="")
     ap.add_argument("--out-json", default="")
+    ap.add_argument("--skip-qsfp-reset", action="store_true")
     args = ap.parse_args()
 
     q = Bar0Qsfp(args.dev)
@@ -311,35 +321,50 @@ def main() -> int:
         if core_id != 0x51534650:
             raise RuntimeError(f"Expected QSFP CORE_ID 0x51534650 at BAR0+0x5000, got 0x{core_id:08X}")
 
-        # Ensure default optical fiber mode (LP_MODE=0, MOD_SEL_L=0, loopback=0)
-        q.qwr(0x004, 0x00000005)
-        time.sleep(0.5)
-        q.reset_qsfp_i2c_if_needed()
+        # Ensure default optical fiber mode with auto-polarity frozen at 0x0 (bit 17=1, LP_MODE=0, MOD_SEL_L=0)
+        # and reset GTY BEFORE any RESET_L pulse so SPTSBP2CLCKS boots onto a steady 4x25.78125G TX clock.
+        q.qwr(0x004, 0x0002000D)
+        time.sleep(0.05)
+        q.qwr(0x004, 0x00020005)
+        time.sleep(0.2)
+        if not args.skip_qsfp_reset:
+            q.reset_qsfp_i2c_if_needed()
 
         c1_i2c_ok = True
         c1_i2c_err = ""
         c1_vendor, c1_pn, c1_sn = "", "", ""
         try:
             c1_dom = q.read_card1_dom()
-        except RuntimeError as exc:
-            c1_i2c_ok = False
-            c1_i2c_err = str(exc)
-            c1_dom = {
-                "i2c_ack": False,
-                "i2c_error": c1_i2c_err,
-                "rx_uw": [0.0, 0.0, 0.0, 0.0],
-                "rx_dbm": [-40.0, -40.0, -40.0, -40.0],
-                "tx_uw": [0.0, 0.0, 0.0, 0.0],
-                "tx_dbm": [-40.0, -40.0, -40.0, -40.0],
-                "byte3_los": "NACK",
-                "tx_los_mask": 0xF,
-                "rx_los_mask": 0xF,
-                "byte5_lol": "NACK",
-                "tx_lol_mask": 0xF,
-                "rx_lol_mask": 0xF,
-                "temp_c": 0.0,
-                "vcc_v": 0.0,
-            }
+        except RuntimeError as first_exc:
+            if not args.skip_qsfp_reset:
+                # Hot-swapped module may need an explicit SFF-8679 RESET_L pulse + 3.0 s initialization
+                q.qwr(0x004, 0x00020007)
+                time.sleep(0.06)
+                q.qwr(0x004, 0x00020005)
+                time.sleep(3.0)
+            try:
+                if args.skip_qsfp_reset:
+                    raise first_exc
+                c1_dom = q.read_card1_dom()
+            except RuntimeError as exc:
+                c1_i2c_ok = False
+                c1_i2c_err = str(exc)
+                c1_dom = {
+                    "i2c_ack": False,
+                    "i2c_error": c1_i2c_err,
+                    "rx_uw": [0.0, 0.0, 0.0, 0.0],
+                    "rx_dbm": [-40.0, -40.0, -40.0, -40.0],
+                    "tx_uw": [0.0, 0.0, 0.0, 0.0],
+                    "tx_dbm": [-40.0, -40.0, -40.0, -40.0],
+                    "byte3_los": "NACK",
+                    "tx_los_mask": 0xF,
+                    "rx_los_mask": 0xF,
+                    "byte5_lol": "NACK",
+                    "tx_lol_mask": 0xF,
+                    "rx_lol_mask": 0xF,
+                    "temp_c": 0.0,
+                    "vcc_v": 0.0,
+                }
 
         c1_rx_lit = c1_i2c_ok and all(v > 100.0 for v in c1_dom["rx_uw"])
         lstat_pre = q.qrd(0x008)
@@ -359,6 +384,7 @@ def main() -> int:
         mig_loc = q.qrd(0x00C)
         lmap = q.qrd(0x010)
         errs = q.qrd(0x014)
+        gpio_in_raw = q.qrd(0x038)
 
         if c1_i2c_ok:
             c1_dom = q.read_card1_dom()
@@ -416,11 +442,14 @@ def main() -> int:
                 "remote_channel_up": rem_channel_up,
                 "remote_lane_up_hex": f"0x{rem_lane_up:X}",
                 "gpio": {
-                    "mod_prsn_l": (lstat >> 26) & 1,
-                    "interrupt_l": (lstat >> 27) & 1,
-                    "lp_mode": (lstat >> 28) & 1,
-                    "reset_l": (lstat >> 29) & 1,
-                    "mod_sel_l": (lstat >> 30) & 1,
+                    "gpio_in_hex": f"0x{gpio_in_raw:02X}",
+                    "mod_prsn_l": gpio_in_raw & 1,
+                    "interrupt_l": (gpio_in_raw >> 1) & 1,
+                    "lp_mode": (gpio_in_raw >> 2) & 1,
+                    "reset_l": (gpio_in_raw >> 3) & 1,
+                    "mod_sel_l": (gpio_in_raw >> 4) & 1,
+                    "scl_in": (gpio_in_raw >> 5) & 1,
+                    "sda_in": (gpio_in_raw >> 6) & 1,
                 },
                 "lane_map_hex": f"0x{lmap:08X}",
                 "remote_mig_status_hex": f"0x{(lmap >> 16) & 0xFFFF:04X}",
