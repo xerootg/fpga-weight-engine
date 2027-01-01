@@ -10,7 +10,7 @@ Source tags as in [README.md](README.md). Pin facts come from the
 | FPGA | xcku5p-ffvb676-2-i | [measured: part string in `~/fpga-build/fwe/build.log`, 2026-12-10] |
 | DDR4 | 2 × Micron MT40A512M16TB-062E (8 Gb x16), 32-bit bus, 2 GiB, DDR4-2666 | [measured: MIG `.xci` in the `fwe` build, 2026-12-10] |
 | PCIe (edge) | Gen3 x8 wired: GTY quads 225 (lanes 4–7) and 226 (lanes 0–3), refclk on P7, PERST# on K9 | [measured: fpga_sio `XCKU5P_SINGLE_QSFP/constraints/pcie.xdc`] |
-| PCIe as trained in seattle-4 | **Gen3 x4** (8 GT/s): "31.504 Gb/s available PCIe bandwidth, limited by 8.0 GT/s PCIe x4 link at 0000:00:1c.0 (capable of 63.008 Gb/s with 8.0 GT/s PCIe x8 link)" | [measured: seattle-4 kernel log, 2026-12-10 00:58] |
+| PCIe as trained in seattle-4 | **Gen3 x8** (`8 GT/s x8`, `0000:01:00.0` under CPU PEG root port `0000:00:01.0` since 2026-12-25; trained **Gen3 x4** when earlier fitted in PCH slot `0000:00:1c.0`) | [measured: `lspci -vv -s 01:00.0`, 2026-12-25; earlier PCH x4 kernel log, 2026-12-10] |
 | PCIe hard block | PCIE40E4_X0Y0, clock region X3Y0 | [measured: Vivado site query `~/lab/sitequery/q.log`, 2026-12-10] |
 | QSFP28 cage | 1; **GTY Quad 227** (`GTYE4_CHANNEL_X0Y12..X0Y15` in clock region `X3Y3`), **`156.250000 MHz` refclk on `MGTREFCLK0_227` (`K7`/`K6`, measured `156.249712 MHz`)**; 3.3V management pins on HD Banks 86/87: `SCL=A9`, `SDA=H9`, `MOD_SEL_L=J9`, `RESET_L=A10`, `LP_MODE=E11`, `INTERRUPT_L=C9`, `MOD_PRSN_L=C14` (`hw/shell/xcku5p_single_qsfp.xdc`) | [measured: volatile-JTAG refclk counter + open-drain SFF-8636 I2C/GPIO probes, 2026-12-30] |
 | JTAG | Digilent FT232H cable to `hw_server` (`localhost:3121`) | [measured: hardware manager session] |
@@ -89,6 +89,7 @@ Unlike `XCKU5P_DUAL_QSFP` (which places Port A control pins in Bank 84), `XCKU5P
      countdown (`BAR0 + 0x5040..0x5048`, magic `"IPRG"` + `"GO"`), unmaps `BAR0` and removes the PCIe device via sysfs
      in `< 1 ms`, rescans PCIe after `51 MHz SPIx4` reload + MIG calibration, restores root-port AER masks and
      `power/control`, reloads `xdma`, and verifies `Gen3 x8` + `MIG_STATUS = 0xA501` + `BOOTSTS.INTERNAL_PROG_0 = 1`
-     (`BAR0 + 0x5050`).
+     (`BAR0 + 0x5050`). Full register map, `STARTUPE3`/`ICAPE3` rules, Linux `pcieport` runtime-PM details, and
+     Vivado 2026.1 synthesis/`xsim` notes: [qspi-icap-hotreload.md](qspi-icap-hotreload.md).
   2. **Volatile JTAG reload:** when JTAG is attached directly to the card, `rmmod xdma`, batch `program_hw_devices`,
      `echo 1 > /sys/bus/pci/rescan`, and `load-xdma.sh` reloads volatile SRAM without touching QSPI flash.

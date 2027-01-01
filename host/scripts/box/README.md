@@ -53,6 +53,14 @@ fwe-box run -l "m4 ILA build" -t 10800 -- bash ~/fpga-build/build-m4.sh
 # board tests that open the card
 fwe-box run -l "H0-H5 on m4" --card -- bash ~/fwe-run/m4_test.sh
 
+# program + 100% SHA-256 verify MT25QU128 QSPI flash and zero-reboot ICAPE3 hot-reload (~2 s, no host reboot;
+# see docs/hw-library/qspi-icap-hotreload.md)
+fwe-box run -l "flash and hot-reload PCIe card" --card -- bash -c '
+  fwe-box card-check &&
+  ./fwe_qspi_flash program-and-verify /dev/xdma0_user /path/to/image.mcs &&
+  host/scripts/qsfp/fwe-hot-reload --bdf 0000:01:00.0 --image /path/to/image.mcs
+'
+
 # a micro-bench that can share the GPU with the service
 fwe-box run -l "qsa kernel microbench" --keep-serve -- ~/fwe-pr2/target/release/fwe bench-qsa-kernel
 ```
